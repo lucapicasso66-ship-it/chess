@@ -196,3 +196,30 @@ details.card summary{cursor:pointer;font-weight:750;min-height:32px}
 .seg button{flex:1;min-height:44px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:inherit;font:inherit;cursor:pointer;padding:8px}
 .seg button.on{background:var(--accent);color:var(--on-accent);font-weight:800}
 .pv-line{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9rem;word-break:break-word}
+/* temi scacchiera e pezzi */
+.board.theme-marrone{--sq-light:#f0d9b5;--sq-dark:#946f51}
+.board.theme-grigio{--sq-light:#e8e8e8;--sq-dark:#8a8f98}
+.board.theme-viola{--sq-light:#e6def2;--sq-dark:#7d6ba8}
+.board.theme-notte{--sq-light:#9db4c8;--sq-dark:#2e4055}
+.board.pieces-contorno .piece.w{color:#fff;text-shadow:0 1px 2px #000,0 0 4px #000}
+.board.pieces-contorno .piece.b{color:#222;text-shadow:0 1px 2px rgba(255,255,255,.8),0 0 4px rgba(255,255,255,.6)}
+.board.pieces-pieno .piece{font-weight:900}
+.board.pieces-pieno .piece.w{color:#fff;text-shadow:0 2px 3px #000,0 0 5px #000,-1px 0 2px #000,1px 0 2px #000}
+.board.pieces-pieno .piece.b{color:#050505;text-shadow:0 1px 2px rgba(255,255,255,.75),0 0 4px rgba(255,255,255,.5)}
+.theme-preview{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:8px 0}
+.theme-swatch{border:2px solid var(--border);border-radius:12px;padding:6px;background:var(--card2);color:inherit;cursor:pointer;text-align:center;font-weight:700}
+.theme-swatch.on{outline:2px solid var(--accent);border-color:var(--accent)}
+.theme-swatch .mini{display:grid;grid-template-columns:repeat(4,1fr);border-radius:7px;overflow:hidden;margin-bottom:5px;aspect-ratio:2/1}
+.theme-swatch .mini i{display:block}
+.piece-preview{font-size:1.7rem;letter-spacing:.15em;line-height:1.2}
+/* bot, import, live */
+.bot-grid{display:grid;gap:8px}
+.bot-card{display:flex;gap:12px;align-items:center;width:100%;text-align:left;background:var(--card2);border:1px solid var(--border);border-radius:14px;padding:12px;color:inherit;cursor:pointer}
+.bot-card.locked{opacity:.48;cursor:not-allowed}
+.bot-card.beaten{border-color:var(--accent)}
+.bot-avatar{font-size:2.2rem;line-height:1}
+.bot-meta{flex:1}.bot-name{font-weight:850}.bot-sub{color:var(--muted);font-size:.9rem}
+.live-code{font-size:2rem;font-weight:900;letter-spacing:.18em;text-align:center;padding:10px}
+.chat-log{max-height:150px;overflow:auto;background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:10px;margin:8px 0}
+.chat-log p{margin:.25rem 0;word-break:break-word}
+.import-summary .bar-row{grid-template-columns:150px 1fr 64px}

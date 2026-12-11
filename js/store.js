@@ -183,6 +183,45 @@
     return out;
   }
 
+  /* Temi scacchiera/pezzi, username import e scala bot: whitelist
+   * strette, valori ostili o di vecchie versioni migrati ai default. */
+  var BOARD_THEMES = ['verde', 'marrone', 'blu', 'grigio', 'viola', 'notte'];
+  var PIECE_THEMES = ['classico', 'contorno', 'pieno'];
+  var LEGACY_BOARD_THEMES = { legno: 'marrone', contrasto: 'grigio' };
+
+  function cleanBoardTheme(v) {
+    if (typeof v !== 'string') return null;
+    var s = v.trim().toLowerCase();
+    if (LEGACY_BOARD_THEMES[s]) s = LEGACY_BOARD_THEMES[s];
+    return BOARD_THEMES.indexOf(s) >= 0 ? s : null;
+  }
+
+  function cleanPieceTheme(v) {
+    if (typeof v !== 'string') return null;
+    var s = v.trim().toLowerCase();
+    return PIECE_THEMES.indexOf(s) >= 0 ? s : null;
+  }
+
+  function cleanUsername(v) {
+    if (typeof v !== 'string') return '';
+    return v.trim().replace(/^@+/, '').slice(0, 40)
+      .replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+  }
+
+  function sanitizeBotLadder(v) {
+    var src = isPlainObject(v) ? v : {};
+    var beaten = [];
+    (Array.isArray(src.beaten) ? src.beaten : []).forEach(function (id) {
+      if (typeof id !== 'string' || beaten.length >= 16) return;
+      var clean = id.trim().slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '');
+      if (clean && beaten.indexOf(clean) < 0) beaten.push(clean);
+    });
+    return {
+      unlocked: clampInt(src.unlocked, 1, 8, 1),
+      beaten: beaten
+    };
+  }
+
   /* ---------------- stato di default ---------------- */
 
   function defaultState() {
@@ -190,8 +229,14 @@
       version: VERSION,
       recovered: false,
       settings: {
-        theme: 'auto',
+        /* theme era la stringa UI ('auto'/'chiaro'/'scuro'): ora è
+         * l'oggetto {board,pieces}; il tema UI vive in uiTheme e
+         * sanitize migra i vecchi salvataggi senza perderlo. */
+        uiTheme: 'auto',
+        theme: { board: 'verde', pieces: 'classico' },
         boardTheme: 'verde',
+        piecesTheme: 'classico',
+        importUsernames: { chesscom: '', lichess: '' },
         sound: true,
         vibrate: true,
         coords: true,
@@ -220,6 +265,7 @@
       studies: [],
       personalPuzzles: [],
       friendGames: [],
+      botLadder: { unlocked: 1, beaten: [] },
       currentGame: null,
       stats: {
         gamesPlayed: 0,
@@ -603,14 +649,32 @@
     var sessionMin = [5, 15, 30].indexOf(settings.sessionMin) >= 0
       ? settings.sessionMin : 15;
 
+    /* settings.theme: oggetto {board,pieces} (nuovo) oppure stringa
+     * tema UI (vecchi salvataggi/backup). La stringa migra in uiTheme;
+     * board/pieces ricadono su boardTheme/piecesTheme legacy o default. */
+    var themeObj = isPlainObject(settings.theme) ? settings.theme : {};
+    var boardTheme = cleanBoardTheme(themeObj.board) ||
+      cleanBoardTheme(settings.boardTheme) || d.settings.theme.board;
+    var piecesTheme = cleanPieceTheme(themeObj.pieces) ||
+      cleanPieceTheme(settings.piecesTheme) || d.settings.theme.pieces;
+    var uiThemeRaw = typeof settings.uiTheme === 'string' ? settings.uiTheme
+      : (typeof settings.theme === 'string' ? settings.theme : null);
+    var importUsernames = isPlainObject(settings.importUsernames)
+      ? settings.importUsernames : {};
+
     return {
       version: VERSION,
       recovered: cleanBool(src.recovered, false),
       settings: {
-        theme: ['auto', 'chiaro', 'scuro', 'light', 'dark'].indexOf(settings.theme) >= 0
-          ? settings.theme : d.settings.theme,
-        boardTheme: cleanStr(settings.boardTheme, 30, d.settings.boardTheme)
-          .replace(/[^a-zA-Z0-9_-]/g, '') || d.settings.boardTheme,
+        uiTheme: ['auto', 'chiaro', 'scuro', 'light', 'dark'].indexOf(uiThemeRaw) >= 0
+          ? uiThemeRaw : d.settings.uiTheme,
+        theme: { board: boardTheme, pieces: piecesTheme },
+        boardTheme: boardTheme,
+        piecesTheme: piecesTheme,
+        importUsernames: {
+          chesscom: cleanUsername(importUsernames.chesscom),
+          lichess: cleanUsername(importUsernames.lichess)
+        },
         sound: cleanBool(settings.sound, d.settings.sound),
         vibrate: cleanBool(settings.vibrate, d.settings.vibrate),
         coords: cleanBool(settings.coords, d.settings.coords),
@@ -650,6 +714,7 @@
       friendGames: (Array.isArray(src.friendGames)
         ? src.friendGames.slice(-MAX_FRIEND_GAMES) : [])
         .map(sanitizeFriendGame).filter(Boolean),
+      botLadder: sanitizeBotLadder(src.botLadder),
       currentGame: sanitizeCurrentGame(src.currentGame),
       stats: {
         gamesPlayed: clampInt(stats.gamesPlayed, 0, 1000000, 0),
@@ -929,7 +994,7 @@
     if (version < 1) {
       throw new Error('Backup non valido: versione ' + version + ' non riconosciuta.');
     }
-    ['settings', 'profile', 'puzzles', 'openings', 'endgames', 'stats', 'studyProgress']
+    ['settings', 'profile', 'puzzles', 'openings', 'endgames', 'stats', 'studyProgress', 'botLadder']
       .forEach(function (f) { checkObjectField(raw, f); });
     ['games', 'mistakes', 'studies', 'personalPuzzles', 'friendGames']
       .forEach(function (f) { checkArrayField(raw, f); });
@@ -938,7 +1003,7 @@
      * Un backup vecchio/parziale con anche una sola sezione resta valido. */
     var knownSections = ['settings', 'profile', 'games', 'puzzles',
       'openings', 'endgames', 'mistakes', 'stats', 'currentGame',
-      'studyProgress', 'studies', 'personalPuzzles', 'friendGames'];
+      'studyProgress', 'studies', 'personalPuzzles', 'friendGames', 'botLadder'];
     var hasData = knownSections.some(function (f) {
       return raw[f] !== undefined && raw[f] !== null;
     });

@@ -12,7 +12,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+86bfdd589bd8';
+var APP_VERSION = '1.0.0+770ef8e752a9';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -49,6 +49,11 @@ var PRECACHE = [
  * data/study.js è qui per robustezza: se una build non lo include,
  * l'app si installa comunque senza la biblioteca. */
 var PRECACHE_OPTIONAL = [
+  /* PeerJS (partita live): richiede rete per segnalazione/WebRTC,
+   * ma precaricarlo rende l'avvio live istantaneo e coerente con
+   * la versione pubblicata. Optional: se una build non lo include,
+   * l'installazione offline non deve fallire per questo. */
+  './vendor/peerjs.min.js',
   './vendor/stockfish-19-lite-single.wasm',
   './vendor/stockfish-19-lite-single.wasm.b64.txt',
   './icons/icon-192.png',

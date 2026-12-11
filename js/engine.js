@@ -1097,7 +1097,272 @@
     return winPct(turn === 'w' ? line.cp : -line.cp);
   }
 
-  function pickWeakMove(result, fen, level) {
+  /* ================================================================
+   * Personalita' bot: bias di stile dentro la fascia di perdita.
+   * La fascia (buona/imprecisione/errore/blunder) viene estratta
+   * come sempre dal livello; lo stile sposta solo la scelta DENTRO
+   * la fascia, come bonus in punti win% equivalenti nella softmax.
+   * Cosi' un aggressivo 1800 resta un 1800: sceglie tra le mosse
+   * buone quella che da' scacco, non regala pezzi per "stile".
+   * Bias piu' forte ai bassi livelli, dove la personalita' deve
+   * vedersi; quasi invisibile ai livelli alti.
+   * ================================================================ */
+  var STYLES = ['aggressivo', 'posizionale', 'difensivo', 'tricky', 'finalista'];
+  var STYLE_STRENGTH = [[600, 10], [1000, 9], [1300, 7], [1800, 4.5], [2400, 2.5]];
+
+  function validStyle(style) {
+    return STYLES.indexOf(style) >= 0 ? style : null;
+  }
+
+  function sqFromName(name) {
+    return (8 - Number(name[1])) * 8 + FILES.indexOf(name[0]);
+  }
+
+  function moveFromUci(st, uci) {
+    if (typeof uci !== 'string' || uci.length < 4) return null;
+    var from = sqFromName(uci.slice(0, 2)), to = sqFromName(uci.slice(2, 4));
+    var promo = uci[4] ? 'nbrq'.indexOf(uci[4]) + 2 : 0;
+    var moves = legalMoves(st);
+    for (var i = 0; i < moves.length; i++) {
+      if (moves[i].from === from && moves[i].to === to &&
+          (moves[i].promo || 0) === promo) return moves[i];
+    }
+    return null;
+  }
+
+  /* Caselle attaccate dal pezzo in sq (pseudo-legali: basta per
+     forchette, controllo centro, zona del re). */
+  function attacksFrom(st, sq) {
+    var b = st.board, p = b[sq], out = [];
+    if (!p) return out;
+    var a = Math.abs(p), r = sq >> 3, f = sq & 7, i, nr, nf, q;
+    if (a === 1) {
+      nr = r + (p > 0 ? -1 : 1);
+      for (i = -1; i <= 1; i += 2) {
+        nf = f + i;
+        if (nr >= 0 && nr < 8 && nf >= 0 && nf < 8) out.push(nr * 8 + nf);
+      }
+    } else if (a === 2 || a === 6) {
+      var offs = a === 2 ? KNIGHT_D : KING_D;
+      for (i = 0; i < 8; i++) {
+        nr = r + offs[i][0]; nf = f + offs[i][1];
+        if (nr >= 0 && nr < 8 && nf >= 0 && nf < 8) out.push(nr * 8 + nf);
+      }
+    } else {
+      var dirs = a === 3 ? BISHOP_D : (a === 4 ? ROOK_D : KING_D);
+      for (var d = 0; d < dirs.length; d++) {
+        nr = r; nf = f;
+        while (true) {
+          nr += dirs[d][0]; nf += dirs[d][1];
+          if (nr < 0 || nr > 7 || nf < 0 || nf > 7) break;
+          out.push(nr * 8 + nf);
+          q = b[nr * 8 + nf];
+          if (q) break;
+        }
+      }
+    }
+    return out;
+  }
+
+  /* Valore dei pezzi di `color` attaccati e non difesi (in presa). */
+  function hangingValue(st, color) {
+    var total = 0;
+    for (var sq = 0; sq < 64; sq++) {
+      var p = st.board[sq];
+      if (!p || (p > 0) !== (color > 0) || Math.abs(p) === 6) continue;
+      if (isAttacked(st, sq, -color) && !isAttacked(st, sq, color)) {
+        total += VAL[Math.abs(p)];
+      }
+    }
+    return total;
+  }
+
+  /* Valore dei pezzi nemici attaccati da `color`, x1.5 se indifesi. */
+  function threatenedValue(st, color) {
+    var total = 0;
+    for (var sq = 0; sq < 64; sq++) {
+      var p = st.board[sq];
+      if (!p || (p > 0) === (color > 0) || Math.abs(p) === 6) continue;
+      if (isAttacked(st, sq, color)) {
+        total += VAL[Math.abs(p)] * (isAttacked(st, sq, -color) ? 1 : 1.5);
+      }
+    }
+    return total;
+  }
+
+  function materialOf(st, color) {
+    var total = 0;
+    for (var sq = 0; sq < 64; sq++) {
+      var p = st.board[sq];
+      if (p && (p > 0) === (color > 0) && Math.abs(p) !== 6) {
+        total += VAL[Math.abs(p)];
+      }
+    }
+    return total;
+  }
+
+  function kingShield(st, color) {
+    var ksq = kingSq(st, color), kr = ksq >> 3, kf = ksq & 7, n = 0;
+    for (var dr = -1; dr <= 1; dr++) for (var df = -1; df <= 1; df++) {
+      var r = kr + dr, f = kf + df;
+      if (r < 0 || r > 7 || f < 0 || f > 7) continue;
+      if (st.board[r * 8 + f] === color * 1) n++;
+    }
+    return n;
+  }
+
+  function isPassedPawn(st, sq, color) {
+    var r = sq >> 3, f = sq & 7;
+    var step = color > 0 ? -1 : 1;
+    for (var nr = r + step; nr >= 0 && nr < 8; nr += step) {
+      for (var df = -1; df <= 1; df++) {
+        var nf = f + df;
+        if (nf < 0 || nf > 7) continue;
+        if (st.board[nr * 8 + nf] === -color * 1) return false;
+      }
+    }
+    return true;
+  }
+
+  function distSq(a, b) {
+    return Math.max(Math.abs((a >> 3) - (b >> 3)), Math.abs((a & 7) - (b & 7)));
+  }
+
+  /* Punteggio grezzo di coerenza con lo stile, circa [-10, 10]. */
+  function styleScoreMove(st, m, style) {
+    var mover = st.turn, enemy = -mover, b = st.board;
+    var piece = b[m.from], a = Math.abs(piece);
+    var captured = m.captured || 0;
+    var enemyKing = kingSq(st, enemy), ownKing = kingSq(st, mover);
+    var hangBefore = hangingValue(st, mover);
+    var threatBefore = threatenedValue(st, mover);
+    var shieldBefore = kingShield(st, mover);
+    var matBefore = materialOf(st, mover) - materialOf(st, enemy);
+    var wasAttacked = isAttacked(st, m.from, enemy) && a !== 6;
+    var pstGain = pstVal(st, m.promo ? mover * m.promo : piece, m.to) -
+                  pstVal(st, piece, m.from);
+    var homeRow = mover > 0 ? 7 : 0;
+    var development = (a === 2 || a === 3) && (m.from >> 3) === homeRow;
+    var castling = !!(m.flags & 4);
+    var info = materialInfo(st);
+    var endgame = info.nonPawn <= 2600 || info.queens === 0;
+
+    var undo = makeMove(st, m);
+    var givesCheck = inCheck(st, enemy);
+    var destAttacked = isAttacked(st, m.to, enemy);
+    var hangAfter = hangingValue(st, mover);
+    var threatAfter = threatenedValue(st, mover);
+    var shieldAfter = kingShield(st, mover);
+    var movedAttacks = attacksFrom(st, m.to);
+    var forkTargets = 0, forkValue = 0, kingZone = 0, centerCtrl = 0;
+    var center = [27, 28, 35, 36]; /* d5 e5 d4 e4 */
+    for (var i = 0; i < movedAttacks.length; i++) {
+      var tsq = movedAttacks[i], tp = b[tsq];
+      if (tp && (tp > 0) !== (mover > 0) && Math.abs(tp) !== 6) {
+        forkTargets++; forkValue += VAL[Math.abs(tp)];
+      }
+      if (distSq(tsq, enemyKing) <= 1) kingZone++;
+      if (center.indexOf(tsq) >= 0) centerCtrl++;
+    }
+    var onCenter = center.indexOf(m.to) >= 0;
+    /* colonna aperta/semiaperta per torre o donna */
+    var openFile = false;
+    if (a === 4 || a === 5) {
+      openFile = true;
+      for (var r = 0; r < 8; r++) {
+        if (b[r * 8 + (m.to & 7)] === mover * 1) { openFile = false; break; }
+      }
+    }
+    var passed = a === 1 && isPassedPawn(st, m.to, mover);
+    var pawnWeak = false;
+    if (a === 1) {
+      var doubled = false, isolated = true;
+      for (var r2 = 0; r2 < 8; r2++) {
+        if (r2 !== (m.to >> 3) && b[r2 * 8 + (m.to & 7)] === mover * 1) doubled = true;
+        for (var df2 = -1; df2 <= 1; df2 += 2) {
+          var nf2 = (m.to & 7) + df2;
+          if (nf2 >= 0 && nf2 < 8 && b[r2 * 8 + nf2] === mover * 1) isolated = false;
+        }
+      }
+      pawnWeak = doubled || isolated;
+    }
+    var pawnShieldPush = a === 1 && distSq(m.from, ownKing) <= 1;
+    var sacrifice = destAttacked && VAL[a] > (captured ? VAL[captured] : 0) + 50;
+    var discoveredCheck = givesCheck &&
+      movedAttacks.indexOf(enemyKing) < 0;
+    var kingToCenter = a === 6 &&
+      distSq(m.to, 27) + distSq(m.to, 36) < distSq(m.from, 27) + distSq(m.from, 36);
+    var proximityGain = distSq(m.from, enemyKing) - distSq(m.to, enemyKing);
+    var kingFlankPawn = a === 1 &&
+      Math.abs((m.to & 7) - (enemyKing & 7)) <= 1 &&
+      ((mover > 0 && (m.to >> 3) <= 3) || (mover < 0 && (m.to >> 3) >= 4));
+    unmakeMove(st, m, undo);
+
+    var s = 0;
+    if (style === 'aggressivo') {
+      if (givesCheck) s += 3;
+      if (captured) s += Math.min(2, VAL[captured] / 100 * 0.5);
+      if (sacrifice && (givesCheck || forkTargets > 0 || kingZone > 0)) s += 2;
+      s += Math.max(-1.5, Math.min(2.5, proximityGain * 0.7));
+      s += Math.min(2, kingZone * 0.5);
+      if (kingFlankPawn) s += 1.5;
+      if (m.promo) s += 1;
+      if (castling) s -= 0.5;
+    } else if (style === 'posizionale') {
+      if (development) s += 2;
+      if (castling) s += 2.5;
+      if (onCenter) s += 1.5;
+      s += Math.min(1.5, centerCtrl * 0.4);
+      if (openFile) s += 1.5;
+      s += Math.max(-1.5, Math.min(2, pstGain / 50));
+      if (captured && VAL[captured] >= VAL[a]) s += 0.5;
+      else if (captured) s -= 0.4; /* non aprire linee gratis */
+      if (sacrifice) s -= 2;
+      if (pawnWeak) s -= 1;
+    } else if (style === 'difensivo') {
+      s += Math.max(-2, Math.min(4, (hangBefore - hangAfter) / 100 * 1.5));
+      if (wasAttacked && !destAttacked) s += 1.5;
+      if (castling) s += 2;
+      s += (shieldAfter - shieldBefore) * 1.2;
+      if (captured && matBefore >= 100) s += 2; /* scambia da vantaggio */
+      if (pawnWeak) s -= 2;
+      if (pawnShieldPush) s -= 1.5;
+      if (sacrifice) s -= 2.5;
+      if (givesCheck) s += 0.5;
+    } else if (style === 'tricky') {
+      s += Math.max(-1, Math.min(3.5, (threatAfter - threatBefore) / 100));
+      if (forkTargets >= 2) s += 2.5 + Math.min(1.5, forkValue / 400);
+      if (discoveredCheck) s += 3;
+      else if (givesCheck) s += 1.5;
+      if (sacrifice && (forkTargets > 0 || givesCheck || threatAfter > threatBefore)) s += 1.5;
+      if (captured) s += 0.5;
+    } else if (style === 'finalista') {
+      if (captured === 5) s += 4; /* via le donne */
+      else if (captured && matBefore >= -50) s += 1.5; /* semplifica */
+      if (kingToCenter) s += endgame ? 2.5 : 0.5;
+      if (passed) s += 2.5;
+      if (a === 1 && ((mover > 0 && (m.to >> 3) <= 2) ||
+                      (mover < 0 && (m.to >> 3) >= 5))) s += 1;
+      if (openFile) s += 1;
+      if (a === 5 && !captured && !endgame) s -= 0.5;
+      if (m.promo) s += 2;
+    }
+    return Math.max(-10, Math.min(10, s));
+  }
+
+  function styleBonus(fen, uci, style, level) {
+    style = validStyle(style);
+    if (!style) return 0;
+    try {
+      var st = parseFen(fen);
+      var m = moveFromUci(st, uci);
+      if (!m) return 0;
+      var raw = styleScoreMove(st, m, style);
+      return raw / 10 * interp(STYLE_STRENGTH, level);
+    } catch (e) { return 0; }
+  }
+
+  function pickWeakMove(result, fen, level, style) {
     var turn = turnOfFen(fen);
     var lines = (result.lines || []).filter(function (l) {
       return l.pv && l.pv.length;
@@ -1141,11 +1406,30 @@
     var inBand = bands[bandIdx];
 
     /* 2) dentro la fascia, softmax sulla perdita: preferisce gli
-       errori "umani" (appena sopra soglia) alle catastrofi */
+       errori "umani" (appena sopra soglia) alle catastrofi.
+       Con personalita', la perdita effettiva si riduce del bonus
+       di stile (punti win% equivalenti): la fascia estratta non
+       cambia mai, cambia solo quale mossa della fascia esce. */
     var temp = interp(TEMP, level);
-    var bandMin = Math.min.apply(null, inBand.map(function (s) { return s.loss; }));
+    style = validStyle(style);
+    var stForStyle = null;
+    if (style) {
+      try { stForStyle = parseFen(fen); } catch (e) { stForStyle = null; }
+    }
+    inBand.forEach(function (s) {
+      s.effLoss = s.loss;
+      if (style && stForStyle) {
+        var m = moveFromUci(stForStyle, s.uci);
+        if (m) {
+          s.effLoss = s.loss -
+            styleScoreMove(stForStyle, m, style) / 10 *
+            interp(STYLE_STRENGTH, level);
+        }
+      }
+    });
+    var bandMin = Math.min.apply(null, inBand.map(function (s) { return s.effLoss; }));
     var weights = inBand.map(function (s) {
-      var w = Math.exp(-(s.loss - bandMin) / temp);
+      var w = Math.exp(-(s.effLoss - bandMin) / temp);
       if (s.moverMate === -1) w *= 0.12; /* matto regalato: rarissimo */
       return w;
     });
@@ -1158,18 +1442,23 @@
     return inBand[inBand.length - 1].uci;
   }
 
-  async function bestMoveRaw(fen, levelElo) {
+  async function bestMoveRaw(fen, levelElo, style) {
     var level = clamp(Math.round(isNum(levelElo) ? levelElo : 1300), 600, 2800);
+    style = validStyle(style);
     var pre = preCheck(fen);
     if (pre) return null;
     var mode = await init();
 
-    if (mode === 'stockfish' && level >= 1400) {
+    /* Senza personalita' i livelli alti usano l'Elo nativo Stockfish
+       (multipv 1). Con personalita' serve un pool di candidate anche
+       li': MultiPV 20 a tempo/profondita' da livello alto, poi la
+       stessa selezione a fasce (a 2000+: 98% fascia buona). */
+    if (mode === 'stockfish' && level >= 1400 && !style) {
       var mt = level >= 2400 ? 1000 : (level >= 2000 ? 700 : 500);
       var res = await analyzeRaw(fen, { movetime: mt, multipv: 1, elo: level });
       return res.bestmove || null;
     }
-    if (mode === 'fallback' && level >= 2000) {
+    if (mode === 'fallback' && level >= 2000 && !style) {
       var resF = await analyzeRaw(fen, { multipv: 1 });
       return resF.bestmove || null;
     }
@@ -1182,8 +1471,10 @@
     if (mode === 'stockfish') {
       var depthCap = level < 800 ? 6 : (level < 1000 ? 7 :
                      (level < 1100 ? 8 : (level < 1200 ? 9 :
-                     (level < 1300 ? 10 : 11))));
-      var movetime = level < 900 ? 150 : (level < 1200 ? 250 : 350);
+                     (level < 1300 ? 10 : (level < 1800 ? 11 :
+                     (level < 2200 ? 14 : 17))))));
+      var movetime = level < 900 ? 150 : (level < 1200 ? 250 :
+                     (level < 1800 ? 350 : (level < 2200 ? 600 : 900)));
       weak = await analyzeRaw(fen, {
         movetime: movetime, multipv: 20, depth: depthCap
       });
@@ -1199,11 +1490,11 @@
       }
     }
     if (!weak.bestmove && !(weak.lines && weak.lines.length)) return null;
-    return pickWeakMove(weak, fen, level);
+    return pickWeakMove(weak, fen, level, style);
   }
 
-  function bestMoveForLevel(fen, levelElo) {
-    return enqueue(function () { return bestMoveRaw(fen, levelElo); }, null);
+  function bestMoveForLevel(fen, levelElo, style) {
+    return enqueue(function () { return bestMoveRaw(fen, levelElo, style); }, null);
   }
 
   /* ================================================================
@@ -1249,6 +1540,7 @@
     },
     _fallbackPerft: fallbackPerft,
     _pickWeakMove: pickWeakMove,
+    _styleBonus: styleBonus,
     _bandProbs: bandProbs,
     _winPct: winPct,
     _mode: function () { return engineMode; }
