@@ -156,11 +156,11 @@
   }
 
   function cleanMode(v) {
-    return (v === 'seria' || v === 'importata' || v === 'allenamento') ? v : 'allenamento';
+    return (v === 'seria' || v === 'importata' || v === 'allenamento' || v === 'amico') ? v : 'allenamento';
   }
 
   function cleanLevel(v) {
-    if (v === 'importata') return 'importata';
+    if (v === 'importata' || v === 'amico') return v;
     return clampInt(v, 600, 2800, null);
   }
 
@@ -199,7 +199,8 @@
         sessionMin: 15,
         autoQueen: false,
         antiBlunder: true,
-        showEval: false
+        showEval: false,
+        analysisMs: 300
       },
       profile: {
         puzzleRating: 1300,
@@ -218,6 +219,7 @@
       studyProgress: { games: {}, lessons: {} },
       studies: [],
       personalPuzzles: [],
+      friendGames: [],
       currentGame: null,
       stats: {
         gamesPlayed: 0,
@@ -264,7 +266,58 @@
       blunders: clampInt(g.blunders, 0, 10000, 0),
       reliable: cleanBool(g.reliable, true),
       significantMoves: clampInt(g.significantMoves, 0, MAX_MOVES, 0),
+      elo: clampInt(g.elo, 300, 3100, null),
+      eloLow: clampInt(g.eloLow, 300, 3100, null),
+      eloHigh: clampInt(g.eloHigh, 300, 3100, null),
       moves: clampInt(g.moves, 0, MAX_MOVES, 0)
+    };
+  }
+
+
+  /* Cache analisi Premium: per mossa solo l'essenziale per riaprire la
+   * pagella senza rianalizzare (cp/mate/classe/best/wp/pv corta).
+   * Cap rigidi: max 600 semimosse, pv max 6; in quota piena viene
+   * scartata PRIMA delle partite (vedi writeNow). */
+  var CLS_KEYS = ['brillante','ottima','migliore','buona','imprecisione',
+    'errore','blunder','sconosciuta'];
+  function sanitizeAnalysisCache(c) {
+    if (!isPlainObject(c) || !Array.isArray(c.moves)) return null;
+    var moves = [];
+    for (var i = 0; i < c.moves.length && i < 600; i++) {
+      var m = c.moves[i];
+      if (!isPlainObject(m)) return null;
+      moves.push({
+        cp: clampInt(m.cp, -2000, 2000, 0),
+        cpAfter: clampInt(m.cpAfter, -2000, 2000, 0),
+        mate: clampInt(m.mate, -100, 100, null),
+        mateAfter: clampInt(m.mateAfter, -100, 100, null),
+        best: isUci(m.best) ? m.best : null,
+        second: clampInt(m.second, -2000, 2000, null),
+        cls: CLS_KEYS.indexOf(m.cls) >= 0 ? m.cls : 'sconosciuta',
+        wp: clampNum(m.wp, 0, 100, 0),
+        sac: clampInt(m.sac, 0, 2000, 0),
+        book: cleanBool(m.book, false),
+        forced: cleanBool(m.forced, false),
+        pv: cleanUciList(m.pv).slice(0, 6)
+      });
+    }
+    if (!moves.length) return null;
+    var eco = null;
+    if (isPlainObject(c.eco)) {
+      eco = {
+        code: (cleanStr(c.eco.code, 10, '') || '').replace(/[^A-Za-z0-9]/g, ''),
+        name: (cleanStr(c.eco.name, 120, '') || '').replace(/[<>]/g, ''),
+        plies: clampInt(c.eco.plies, 0, 600, 0),
+        outPly: clampInt(c.eco.outPly, 0, 600, null)
+      };
+      if (!eco.code && !eco.name) eco = null;
+    }
+    return {
+      v: 1,
+      ms: [300, 1000].indexOf(c.ms) >= 0 ? c.ms : 300,
+      at: clampNum(c.at, 0, 4102444800000, Date.now()),
+      eco: eco,
+      moves: moves
     };
   }
 
@@ -278,8 +331,8 @@
         eco: cleanStr(g.opening.eco, 10, '')
       };
     }
-    /* moveAnalyses NON viene persistita: è ricalcolabile dal PGN e
-     * gonfierebbe la quota a ogni partita analizzata. */
+    /* moveAnalyses grezze NON persistite; analysisCache slim sì,
+     * con cap rigidi e scarto prioritario in quota piena. */
     return {
       id: (cleanStr(g.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('game'),
       date: clampNum(g.date, 0, 4102444800000, Date.now()),
@@ -290,6 +343,11 @@
       pgn: cleanStr(g.pgn, MAX_PGN_CHARS, ''),
       movesUci: cleanUciList(g.movesUci),
       grade: sanitizeGrade(g.grade),
+      gradeW: sanitizeGrade(g.gradeW),
+      gradeB: sanitizeGrade(g.gradeB),
+      analysisCache: sanitizeAnalysisCache(g.analysisCache),
+      white: (cleanStr(g.white, 60, '') || '').replace(/[<>"]/g, '') || null,
+      black: (cleanStr(g.black, 60, '') || '').replace(/[<>"]/g, '') || null,
       opening: opening,
       startFen: cleanFen(g.startFen),
       fromFenStart: cleanFen(g.fromFenStart),
@@ -426,6 +484,34 @@
     };
   }
 
+  /* Partite con un amico via link: nomi e mosse arrivano da un URL
+   * potenzialmente manomesso: whitelist stretta, cap 50 partite. */
+  var MAX_FRIEND_GAMES = 50;
+  var MAX_FRIEND_MOVES = 600;
+
+  function sanitizeFriendGame(g) {
+    if (!isPlainObject(g)) return null;
+    var id = (cleanStr(g.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    if (!id) return null;
+    var names = isPlainObject(g.names) ? g.names : {};
+    function cleanName(v, fallback) {
+      var n = (cleanStr(v, 24, '') || '').replace(/[<>"']/g, '').trim();
+      return n || fallback;
+    }
+    return {
+      id: id,
+      names: { w: cleanName(names.w, 'Bianco'), b: cleanName(names.b, 'Nero') },
+      moves: cleanUciList(g.moves).slice(0, MAX_FRIEND_MOVES),
+      myColor: (g.myColor === 'w' || g.myColor === 'b') ? g.myColor : null,
+      offerDraw: cleanBool(g.offerDraw, false),
+      offerBy: (g.offerBy === 'w' || g.offerBy === 'b') ? g.offerBy : null,
+      drawAgreed: cleanBool(g.drawAgreed, false),
+      resigned: (g.resigned === 'w' || g.resigned === 'b') ? g.resigned : null,
+      createdAt: clampNum(g.createdAt, 0, 4102444800000, Date.now()),
+      updatedAt: clampNum(g.updatedAt, 0, 4102444800000, Date.now())
+    };
+  }
+
   /* Ricostruisce lo stato dai soli campi noti e validati: campi extra,
    * tipi sbagliati e stringhe enormi non sopravvivono a load/import/save.
    * I cap si applicano PRIMA della validazione record-per-record (tieni i
@@ -532,7 +618,8 @@
         sessionMin: sessionMin,
         autoQueen: cleanBool(settings.autoQueen, d.settings.autoQueen),
         antiBlunder: cleanBool(settings.antiBlunder, d.settings.antiBlunder),
-        showEval: cleanBool(settings.showEval, d.settings.showEval)
+        showEval: cleanBool(settings.showEval, d.settings.showEval),
+        analysisMs: [300, 1000].indexOf(settings.analysisMs) >= 0 ? settings.analysisMs : 300
       },
       profile: {
         puzzleRating: clampInt(profile.puzzleRating, 400, 3000, 1300),
@@ -560,6 +647,9 @@
       personalPuzzles: (Array.isArray(src.personalPuzzles)
         ? src.personalPuzzles.slice(-MAX_PERSONAL_PUZZLES) : [])
         .map(sanitizePersonalPuzzle).filter(Boolean),
+      friendGames: (Array.isArray(src.friendGames)
+        ? src.friendGames.slice(-MAX_FRIEND_GAMES) : [])
+        .map(sanitizeFriendGame).filter(Boolean),
       currentGame: sanitizeCurrentGame(src.currentGame),
       stats: {
         gamesPlayed: clampInt(stats.gamesPlayed, 0, 1000000, 0),
@@ -652,9 +742,10 @@
        * lastSaveInfo segnala trimmed + quanti record sono caduti, così
        * la UI può avvisare l'utente. */
       var attempts = [
-        { games: 50, mistakes: 200, seen: false, review: true, studies: 20, personalPuzzles: 100 },
-        { games: 10, mistakes: 50, seen: false, review: false, studies: 5, personalPuzzles: 20 },
-        { games: 0, mistakes: 0, seen: false, review: false, studies: 0, personalPuzzles: 0 }
+        { games: 500, mistakes: 1000, seen: true, review: true, studies: 100, personalPuzzles: 500, friendGames: 50, stripCache: true },
+        { games: 50, mistakes: 200, seen: false, review: true, studies: 20, personalPuzzles: 100, friendGames: 20 },
+        { games: 10, mistakes: 50, seen: false, review: false, studies: 5, personalPuzzles: 20, friendGames: 5 },
+        { games: 0, mistakes: 0, seen: false, review: false, studies: 0, personalPuzzles: 0, friendGames: 0 }
       ];
       for (var i = 0; i < attempts.length; i++) {
         var a = attempts[i];
@@ -681,6 +772,17 @@
             trimmed.personalPuzzles = a.personalPuzzles === 0 ? []
               : trimmed.personalPuzzles.slice(-a.personalPuzzles);
           }
+          var droppedCaches = 0;
+          if (a.stripCache !== false && Array.isArray(trimmed.games)) {
+            trimmed.games = trimmed.games.map(function (g) {
+              if (g && g.analysisCache) { droppedCaches++; var c2 = clone(g); delete c2.analysisCache; return c2; }
+              return g;
+            });
+          }
+          if (Array.isArray(trimmed.friendGames)) {
+            trimmed.friendGames = a.friendGames === 0 ? []
+              : trimmed.friendGames.slice(-a.friendGames);
+          }
           storageSet(serialize(trimmed));
           // Allinea la memoria a ciò che è davvero su disco.
           if (Array.isArray(state.games)) state.games = trimmed.games;
@@ -689,6 +791,9 @@
           if (Array.isArray(state.personalPuzzles)) {
             state.personalPuzzles = trimmed.personalPuzzles;
           }
+          if (Array.isArray(state.friendGames)) {
+            state.friendGames = trimmed.friendGames;
+          }
           if (state.puzzles && isPlainObject(state.puzzles)) {
             if (!a.seen) state.puzzles.seen = {};
             if (!a.review) state.puzzles.review = [];
@@ -696,6 +801,7 @@
           lastError = e;
           lastSaveInfo = { ok: true, trimmed: true,
             droppedGames: droppedGames, droppedMistakes: droppedMistakes,
+            droppedAnalysisCaches: droppedCaches,
             reason: 'quota', at: Date.now() };
           return true;
         } catch (e2) {
@@ -825,14 +931,14 @@
     }
     ['settings', 'profile', 'puzzles', 'openings', 'endgames', 'stats', 'studyProgress']
       .forEach(function (f) { checkObjectField(raw, f); });
-    ['games', 'mistakes', 'studies', 'personalPuzzles']
+    ['games', 'mistakes', 'studies', 'personalPuzzles', 'friendGames']
       .forEach(function (f) { checkArrayField(raw, f); });
     /* Deve esserci almeno una sezione dati vera: {"version":1} da solo (file
      * troncato/sbagliato) non è un backup e non deve azzerare nulla.
      * Un backup vecchio/parziale con anche una sola sezione resta valido. */
     var knownSections = ['settings', 'profile', 'games', 'puzzles',
       'openings', 'endgames', 'mistakes', 'stats', 'currentGame',
-      'studyProgress', 'studies', 'personalPuzzles'];
+      'studyProgress', 'studies', 'personalPuzzles', 'friendGames'];
     var hasData = knownSections.some(function (f) {
       return raw[f] !== undefined && raw[f] !== null;
     });

@@ -229,7 +229,9 @@ function validateFenStrict(fen) {
 }
 function slimGrade(graded) {
   if (!graded) return null;
+  var elo = graded.eloEst || null;
   return { grade: graded.grade, accuracy: graded.accuracy, acpl: graded.acpl || 0,
+    elo: elo ? elo.elo : null, eloLow: elo ? elo.low : null, eloHigh: elo ? elo.high : null,
     counts: graded.counts || {}, phases: graded.phases || {},
     critical: (graded.critical || []).slice(0, 8),
     cappedByBlunder: !!graded.cappedByBlunder, reliable: graded.reliable !== false,
@@ -238,11 +240,11 @@ function slimGrade(graded) {
 
 /* ---------- stato ---------- */
 function fallbackDefault() {
-  return { version: 1, settings: { theme: 'auto', boardTheme: 'verde', sound: true, vibrate: true, coords: true, level: 1300, sessionMin: 15, autoQueen: false, antiBlunder: true },
+  return { version: 1, settings: { theme: 'auto', boardTheme: 'verde', sound: true, vibrate: true, coords: true, level: 1300, sessionMin: 15, autoQueen: false, antiBlunder: true, analysisMs: 300 },
     profile: { puzzleRating: 1300, themeRatings: {}, sessions: 0, lastDay: null, streak: 0 },
     games: [], puzzles: { attempts: 0, solved: 0, byTheme: {}, review: [], seen: {} },
     openings: { progress: {} }, endgames: { done: {} }, mistakes: [],
-    studyProgress: { games: {}, lessons: {} }, studies: [], personalPuzzles: [],
+    studyProgress: { games: {}, lessons: {} }, studies: [], personalPuzzles: [], friendGames: [],
     currentGame: null, stats: {} };
 }
 var state = fallbackDefault();
@@ -271,6 +273,7 @@ function repairState(st) {
   s.sessionMin = [5, 15, 30].indexOf(s.sessionMin) >= 0 ? s.sessionMin : 15;
   if (['auto', 'scuro', 'chiaro', 'dark', 'light'].indexOf(s.theme) < 0) s.theme = 'auto';
   if (['verde', 'legno', 'blu', 'contrasto'].indexOf(s.boardTheme) < 0) s.boardTheme = 'verde';
+  s.analysisMs = [300, 1000].indexOf(s.analysisMs) >= 0 ? s.analysisMs : 300;
   ['sound', 'vibrate', 'coords', 'autoQueen', 'antiBlunder'].forEach(function (k) { s[k] = !!s[k]; });
   var pr = st.profile;
   pr.puzzleRating = clamp(Math.round(numOr(pr.puzzleRating, 1300)), 400, 3200);
@@ -346,6 +349,23 @@ function repairState(st) {
     });
   });
   st.personalPuzzles = st.personalPuzzles.filter(function (p) { return p.moves.length > 0; });
+  if (!Array.isArray(st.friendGames)) st.friendGames = [];
+  st.friendGames = st.friendGames.filter(function (g) {
+    return isObj(g) && typeof g.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(g.id);
+  }).slice(0, 50);
+  st.friendGames.forEach(function (g) {
+    if (!isObj(g.names)) g.names = {};
+    g.names.w = cleanFriendName(g.names.w, 'Bianco');
+    g.names.b = cleanFriendName(g.names.b, 'Nero');
+    g.moves = (Array.isArray(g.moves) ? g.moves : []).filter(function (u) {
+      return typeof u === 'string' && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(u);
+    }).slice(0, 600);
+    if (g.myColor !== 'w' && g.myColor !== 'b') g.myColor = null;
+    g.offerDraw = !!g.offerDraw; g.drawAgreed = !!g.drawAgreed;
+    if (g.offerBy !== 'w' && g.offerBy !== 'b') g.offerBy = null;
+    if (g.resigned !== 'w' && g.resigned !== 'b') g.resigned = null;
+    g.createdAt = numOr(g.createdAt, now()); g.updatedAt = numOr(g.updatedAt, g.createdAt);
+  });
   if (st.currentGame !== null && !isObj(st.currentGame)) st.currentGame = null;
   if (isObj(st.currentGame)) {
     var cg = st.currentGame;
@@ -677,8 +697,12 @@ function go(screen, arg) {
   var navFor = { analisi: 'gioca', studio: 'allenati', studioPartita: 'allenati',
     studioLezione: 'allenati', puzzlePersonale: 'allenati', puzzle: 'allenati',
     aperture: 'allenati', apertura: 'allenati', finali: 'allenati', finale: 'allenati',
-    strategia: 'allenati', errori: 'allenati', posizione: 'progressi', licenze: 'progressi' };
+    strategia: 'allenati', errori: 'allenati', posizione: 'progressi', licenze: 'progressi', amico: 'gioca' };
   $$('#bottomnav button').forEach(function (b) { b.classList.toggle('on', b.dataset.nav === (navFor[screen] || screen)); });
+  if (screen !== 'amico' && /^#amico=/.test(String(location.hash || ''))) {
+    lastFriendHash = '';
+    try { history.replaceState(null, '', location.href.split('#')[0]); } catch (e) {}
+  }
   var view = $('#view'); view.innerHTML = ''; window.scrollTo(0, 0);
   var fn = SCREENS[screen] || SCREENS.oggi;
   try { fn(view, arg); } catch (e) {
@@ -2156,12 +2180,543 @@ function renderPersonalPuzzle(container, puzzle) {
 
 /* ---------- GIOCA ---------- */
 var TIME_CONTROLS = { nessuno: null, '10+5': { base: 600000, inc: 5000 }, '5+3': { base: 300000, inc: 3000 }, '3+2': { base: 180000, inc: 2000 } };
+/* ---------- gioca con un amico via link (nessun server) ----------
+ * Lo stato completo della partita viaggia nel fragment URL:
+ *   #amico=<base64url(JSON {v:1,id,names:{w,b},moves:[uci...],
+ *          offerDraw:bool,offerBy:'w'|'b'|null,drawAgreed:bool,
+ *          resigned:'w'|'b'|null})>
+ * Chi riceve il link apre, fa una mossa e rimanda il link aggiornato
+ * (WhatsApp ecc.). Android e iOS, browser o PWA installata: il fragment
+ * non viene mai mandato a un server. */
+var FRIEND_MAX_MOVES = 600;
+var lastFriendHash = '';
+
+function cleanFriendName(v, fallback) {
+  var n = String(v == null ? '' : v).replace(/[<>"']/g, '').trim().slice(0, 24);
+  return n || fallback || 'Amico';
+}
+function b64urlEncode(str) {
+  var bytes;
+  if (typeof TextEncoder !== 'undefined') bytes = new TextEncoder().encode(str);
+  else {
+    var utf8 = unescape(encodeURIComponent(str));
+    bytes = new Uint8Array(utf8.length);
+    for (var i = 0; i < utf8.length; i++) bytes[i] = utf8.charCodeAt(i);
+  }
+  var bin = '';
+  for (var j = 0; j < bytes.length; j += 8192)
+    bin += String.fromCharCode.apply(null, bytes.subarray(j, j + 8192));
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64urlDecode(s) {
+  var b64 = String(s).replace(/-/g, '+').replace(/_/g, '/');
+  while (b64.length % 4) b64 += '=';
+  var bin = atob(b64); /* lancia se non è base64 valido */
+  var bytes = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  if (typeof TextDecoder !== 'undefined') return new TextDecoder().decode(bytes);
+  return decodeURIComponent(escape(bin));
+}
+function friendPayload(fg) {
+  return b64urlEncode(JSON.stringify({
+    v: 1, id: fg.id,
+    names: { w: fg.names.w, b: fg.names.b },
+    moves: fg.moves,
+    offerDraw: !!fg.offerDraw,
+    offerBy: fg.offerBy || null,
+    drawAgreed: !!fg.drawAgreed,
+    resigned: fg.resigned || null
+  }));
+}
+function friendLink(fg) {
+  var base = String(location.href || '').split('#')[0];
+  return base + '#amico=' + friendPayload(fg);
+}
+/* Valida un payload da link: struttura, cap, nomi ripuliti e soprattutto
+ * sequenza di mosse interamente legale. Lancia Error con messaggio chiaro. */
+function friendDecode(payload) {
+  if (typeof payload !== 'string' || !payload || payload.length > 30000)
+    throw new Error('Link partita troppo lungo o vuoto.');
+  var obj;
+  try { obj = JSON.parse(b64urlDecode(payload)); }
+  catch (e) { throw new Error('Link partita non valido: non riesco a leggerlo. Chiedi all’amico di rimandartelo.'); }
+  if (!isObj(obj) || obj.v !== 1)
+    throw new Error('Link partita di una versione non riconosciuta.');
+  if (typeof obj.id !== 'string' || !/^[A-Za-z0-9_-]{4,64}$/.test(obj.id))
+    throw new Error('Link partita non valido: identificativo mancante.');
+  if (!Array.isArray(obj.moves) || obj.moves.length > FRIEND_MAX_MOVES)
+    throw new Error('Link partita non valido: troppe mosse.');
+  var names = isObj(obj.names) ? obj.names : {};
+  var fg = {
+    id: obj.id,
+    names: { w: cleanFriendName(names.w, 'Bianco'), b: cleanFriendName(names.b, 'Nero') },
+    moves: [],
+    myColor: null,
+    offerDraw: obj.offerDraw === true,
+    offerBy: (obj.offerBy === 'w' || obj.offerBy === 'b') ? obj.offerBy : null,
+    drawAgreed: obj.drawAgreed === true,
+    resigned: (obj.resigned === 'w' || obj.resigned === 'b') ? obj.resigned : null,
+    createdAt: now(), updatedAt: now()
+  };
+  var chess = newChess();
+  for (var i = 0; i < obj.moves.length; i++) {
+    var u = obj.moves[i];
+    if (typeof u !== 'string' || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(u))
+      throw new Error('Link partita danneggiato: mossa ' + (i + 1) + ' illeggibile.');
+    try { applyUci(chess, u); }
+    catch (e) { throw new Error('Link partita danneggiato: la mossa ' + (i + 1) + ' non è legale in quella posizione.'); }
+    fg.moves.push(u);
+  }
+  return fg;
+}
+function friendChess(fg) {
+  var chess = newChess(), hist = [];
+  fg.moves.forEach(function (u) { hist.push(applyUci(chess, u)); });
+  return { chess: chess, hist: hist };
+}
+function friendResult(fg, chess) {
+  if (fg.resigned) return fg.resigned === 'w' ? '0-1' : '1-0';
+  if (fg.drawAgreed) return '1/2-1/2';
+  if (chess.isCheckmate()) return chess.turn() === 'w' ? '0-1' : '1-0';
+  if (chess.isStalemate() || chess.isDraw() || chess.isThreefoldRepetition() ||
+      chess.isInsufficientMaterial()) return '1/2-1/2';
+  return '*';
+}
+function friendStatus(fg, chess) {
+  var res = friendResult(fg, chess);
+  if (fg.resigned) return { over: true, result: res,
+    text: fg.names[fg.resigned] + ' ha abbandonato. Vince ' +
+      fg.names[fg.resigned === 'w' ? 'b' : 'w'] + ' (' + res + ').' };
+  if (fg.drawAgreed) return { over: true, result: res, text: 'Patta concordata (1/2-1/2).' };
+  if (chess.isCheckmate()) return { over: true, result: res,
+    text: 'Scacco matto! Vince ' + fg.names[chess.turn() === 'w' ? 'b' : 'w'] + ' (' + res + ').' };
+  if (res === '1/2-1/2') return { over: true, result: res,
+    text: chess.isStalemate() ? 'Stallo: patta (1/2-1/2).' : 'Patta (1/2-1/2).' };
+  var turn = chess.turn();
+  return { over: false, result: '*', turn: turn,
+    text: 'Tocca a ' + fg.names[turn] + ' (' + (turn === 'w' ? 'Bianco' : 'Nero') + ')' +
+      (chess.inCheck() ? ' — scacco!' : '') + '.' };
+}
+function friendGames() {
+  if (!Array.isArray(state.friendGames)) state.friendGames = [];
+  return state.friendGames;
+}
+/* Salva/aggiorna la partita locale: un link con più mosse (o stessa
+ * lunghezza ma flag nuovi: patta/abbandono) sostituisce la copia vecchia;
+ * un link vecchio non fa mai retrocedere la partita. myColor locale resta. */
+function upsertFriendGame(fg) {
+  var list = friendGames();
+  var idx = -1;
+  list.forEach(function (g, i) { if (g.id === fg.id) idx = i; });
+  if (idx >= 0) {
+    var old = list[idx];
+    if (!fg.myColor && old.myColor) fg.myColor = old.myColor;
+    if (fg.moves.length < old.moves.length) {
+      fg.moves = old.moves; fg.offerDraw = old.offerDraw; fg.offerBy = old.offerBy;
+      fg.drawAgreed = old.drawAgreed; fg.resigned = old.resigned;
+    }
+    fg.createdAt = old.createdAt || fg.createdAt;
+    list.splice(idx, 1);
+  }
+  fg.updatedAt = now();
+  list.unshift(fg);
+  state.friendGames = list.slice(0, 50);
+  save(true);
+  return fg;
+}
+function copyText(text, okMsg) {
+  function done() { toast(okMsg || 'Copiato negli appunti.'); return true; }
+  if (navigator.clipboard && navigator.clipboard.writeText)
+    return navigator.clipboard.writeText(text).then(done).catch(function () { return copyFallback(); });
+  return Promise.resolve(copyFallback());
+  function copyFallback() {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      var ok = document.execCommand && document.execCommand('copy');
+      ta.remove();
+      if (ok) return done();
+    } catch (e) {}
+    var m = modal('<h2 style="margin-top:0">Copia il link</h2>' +
+      '<p class="muted">Copia tutto il testo qui sotto e mandalo all’amico.</p>' +
+      '<textarea id="copy-fallback" readonly>' + esc(text) + '</textarea>' +
+      '<button class="btn primary block" id="copy-fallback-ok" style="margin-top:12px">Fatto</button>');
+    var ta2 = $('#copy-fallback', m); if (ta2) { ta2.focus(); ta2.select(); }
+    $('#copy-fallback-ok', m).onclick = closeModal;
+    return true;
+  }
+}
+/* Condividi il link: foglio di condivisione del sistema (WhatsApp ecc.)
+ * se disponibile, altrimenti appunti. Ritorna true se l'utente ha
+ * condiviso/copiato, false se ha annullato il foglio. */
+function shareFriendLink(fg, text) {
+  var url = friendLink(fg);
+  if (navigator.share) {
+    return navigator.share({ title: 'Scacchi Coach — partita con un amico', text: text, url: url })
+      .then(function () { return true; })
+      .catch(function (e) {
+        if (e && e.name === 'AbortError') return false;
+        return copyText(text + '\n' + url, 'Link copiato: incollalo nella chat con l’amico.');
+      });
+  }
+  return copyText(text + '\n' + url, 'Link copiato: incollalo nella chat con l’amico.');
+}
+function friendShareText(fg, chess, hist, kind) {
+  var st = friendStatus(fg, chess);
+  var last = hist.length ? hist[hist.length - 1] : null;
+  var lastLabel = last
+    ? (Math.floor((hist.length - 1) / 2) + 1) + ((hist.length - 1) % 2 === 0 ? '. ' : '… ') + sanIt(last.san)
+    : null;
+  if (kind === 'invite')
+    return '♟️ Ti sfido a scacchi su Scacchi Coach! Giochi col ' +
+      (chess.turn() === 'w' ? 'Bianco' : 'Nero') + ': apri il link e fai la tua mossa.';
+  if (kind === 'resign')
+    return '🏳️ ' + fg.names[fg.resigned] + ' ha abbandonato: hai vinto tu. Apri il link per la rivincita!';
+  if (kind === 'drawAccept')
+    return '🤝 Patta accettata. Apri il link per vedere la partita e chiedere la rivincita.';
+  if (st.over)
+    return '♟️ ' + (lastLabel ? 'Ho giocato ' + lastLabel + '. ' : '') + st.text +
+      ' Apri il link per vedere la partita.';
+  var t = '♟️ Scacchi Coach: ' + (lastLabel ? 'ho giocato ' + lastLabel + '. ' : '');
+  if (fg.offerDraw) t += 'Ti propongo patta. ';
+  t += 'Tocca a te, ' + fg.names[chess.turn()] + ': apri il link e rispondi!';
+  return t;
+}
+function friendPgn(fg) {
+  var built = friendChess(fg), chess = built.chess;
+  try {
+    chess.header('Event', 'Scacchi Coach — partita con un amico');
+    chess.header('Site', 'Link a turni');
+    chess.header('White', fg.names.w);
+    chess.header('Black', fg.names.b);
+    chess.header('Result', friendResult(fg, chess));
+    return chess.pgn();
+  } catch (e) { return ''; }
+}
+
+function screenAmico(view, arg) {
+  if (arg && arg.payload) {
+    var fg;
+    try { fg = friendDecode(arg.payload); }
+    catch (e) {
+      view.innerHTML = backBtn('gioca', 'Gioca') +
+        '<div class="card"><h1>Link non valido</h1><p>' + esc(e.message || e) + '</p>' +
+        '<p class="muted">Nessun dato è stato modificato. Chiedi all’amico di rimandarti il link completo, senza tagliarlo.</p>' +
+        '<button class="btn primary block" id="amico-err-back">Vai a Gioca</button></div>';
+      bindBack(view);
+      $('#amico-err-back', view).onclick = function () { go('gioca'); };
+      return;
+    }
+    upsertFriendGame(fg);
+    renderFriendGame(view, fg);
+    return;
+  }
+  if (arg && arg.game) { renderFriendGame(view, arg.game); return; }
+
+  var sel = { color: 'w' };
+  var list = friendGames();
+  view.innerHTML = backBtn('gioca', 'Gioca') +
+    header('👥 Con un amico (link)',
+      'Partita a turni senza server e senza account: fai una mossa, manda il link aggiornato su WhatsApp, l’amico apre e risponde. Funziona Android e iOS, browser o app installata.') +
+    '<div class="card"><h3 style="margin-top:0">Nuova partita</h3>' +
+    '<label class="field"><span>Il tuo nome</span>' +
+    '<input type="text" id="amico-name" maxlength="24" placeholder="Io" autocomplete="name"></label>' +
+    '<label class="field"><span>Giochi col</span></label><div class="seg" id="amico-color">' +
+    '<button type="button" data-v="w" class="on">♔ Bianco</button>' +
+    '<button type="button" data-v="random">Casuale</button>' +
+    '<button type="button" data-v="b">♚ Nero</button></div>' +
+    '<p class="muted small">Col Bianco fai subito la prima mossa e poi condividi il link. Col Nero condividi l’invito e l’amico apre col Bianco.</p>' +
+    '<button class="btn primary block" id="amico-create">Crea partita</button></div>' +
+    '<h2>Le tue partite con amici</h2>' +
+    (list.length ? list.map(function (g) {
+      var st;
+      try { st = friendStatus(g, friendChess(g).chess); }
+      catch (e) { st = { text: 'Partita danneggiata' }; }
+      var mine = g.myColor && !st.over && st.turn === g.myColor;
+      return '<div class="list-item"><button type="button" class="li-main" data-open="' + esc(g.id) + '">' +
+        '<div class="li-title">' + esc(g.names.w) + ' ♔ vs ♚ ' + esc(g.names.b) +
+        (mine ? ' <span class="chip good">tocca a te</span>' : '') + '</div>' +
+        '<div class="li-sub">' + esc(st.text) + ' · ' + g.moves.length + ' semimosse · ' +
+        esc(fmtDate(g.updatedAt)) + '</div></button>' +
+        '<button type="button" class="btn small danger" data-del="' + esc(g.id) + '" aria-label="Elimina partita">✕</button></div>';
+    }).join('')
+      : '<div class="card"><p class="muted" style="margin:0">Nessuna partita ancora: creane una e manda il link a un amico.</p></div>');
+  bindBack(view);
+  $$('#amico-color button', view).forEach(function (b) {
+    b.onclick = function () {
+      sel.color = b.dataset.v;
+      $$('#amico-color button', view).forEach(function (x) { x.classList.toggle('on', x === b); });
+    };
+  });
+  $('#amico-create', view).onclick = function () {
+    var myColor = sel.color === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : sel.color;
+    var myName = cleanFriendName($('#amico-name', view).value, 'Io');
+    var fg = {
+      id: uid().replace(/[^A-Za-z0-9_-]/g, ''),
+      names: { w: 'Amico', b: 'Amico' },
+      moves: [], myColor: myColor,
+      offerDraw: false, offerBy: null, drawAgreed: false, resigned: null,
+      createdAt: now(), updatedAt: now()
+    };
+    fg.names[myColor] = myName;
+    upsertFriendGame(fg);
+    renderFriendGame(view, fg);
+  };
+  $$('[data-open]', view).forEach(function (b) {
+    b.onclick = function () {
+      var g = friendGames().filter(function (x) { return x.id === b.dataset.open; })[0];
+      if (g) renderFriendGame(view, g);
+    };
+  });
+  $$('[data-del]', view).forEach(function (b) {
+    b.onclick = function () {
+      confirmModal('Eliminare la partita?',
+        'La copia salvata su questo telefono viene rimossa. I link già mandati all’amico continuano a funzionare.',
+        'Elimina').then(function (ok) {
+        if (!ok) return;
+        state.friendGames = friendGames().filter(function (x) { return x.id !== b.dataset.del; });
+        save(true); go('amico');
+      });
+    };
+  });
+}
+
+function renderFriendGame(view, fg) {
+  var ct = compToken(view);
+  var built = friendChess(fg);
+  var chess = built.chess, hist = built.hist;
+  var pending = false;   /* cambiamento locale non ancora condiviso */
+  var pendingMove = false; /* mossa locale annullabile prima dell'invio */
+  var sent = false;      /* già condiviso in questa apertura: niente doppia mossa */
+  var orientation = fg.myColor || chess.turn();
+  var board = null;
+
+  function status() { return friendStatus(fg, chess); }
+  function myTurn() {
+    var st = status();
+    return !st.over && !!fg.myColor && chess.turn() === fg.myColor;
+  }
+  function canMove() { return myTurn() && !pending && !sent; }
+  function incomingOffer() {
+    return fg.offerDraw && !fg.drawAgreed && !status().over &&
+      fg.myColor && fg.offerBy && fg.offerBy !== fg.myColor;
+  }
+
+  function draw() {
+    if (!ct.alive()) return;
+    var st = status();
+    var opp = orientation === 'w' ? 'b' : 'w';
+    var last = hist.length ? hist[hist.length - 1] : null;
+    var movesHtml = hist.map(function (m, i) {
+      return (i % 2 === 0 ? '<span class="num">' + (i / 2 + 1) + '.</span> ' : '') +
+        '<span class="mv' + (i === hist.length - 1 ? ' cur' : '') + '">' + esc(sanIt(m.san)) + '</span>';
+    }).join(' ');
+
+    var banner = '';
+    if (!fg.myColor && !st.over) {
+      banner = '<div class="feedback warn"><div class="fb-title">Chi sei in questa partita?</div>' +
+        '<label class="field"><span>Il tuo nome (opzionale)</span>' +
+        '<input type="text" id="amico-myname" maxlength="24" placeholder="Io"></label>' +
+        '<div class="grid2"><button class="btn primary" id="amico-iam-w">♔ Sono il Bianco</button>' +
+        '<button class="btn primary" id="amico-iam-b">♚ Sono il Nero</button></div></div>';
+    } else if (incomingOffer() && !pending && !sent) {
+      banner = '<div class="feedback warn"><div class="fb-title">🤝 ' +
+        esc(fg.names[fg.offerBy]) + ' ti propone patta</div>' +
+        '<div class="grid2"><button class="btn primary" id="amico-draw-accept">Accetta patta</button>' +
+        '<button class="btn" id="amico-draw-reject">Rifiuta e gioca</button></div></div>';
+    } else if (pending) {
+      banner = '<div class="feedback good"><div class="fb-title">' +
+        (pendingMove ? 'Mossa pronta' + (last ? ': ' + esc(sanIt(last.san)) : '')
+          : fg.resigned ? 'Abbandono pronto da inviare'
+          : fg.drawAgreed ? 'Patta accettata, da inviare'
+          : 'Proposta di patta pronta da inviare') + '</div>' +
+        (pendingMove ? 'Controllala: puoi annullarla, oppure inviala all’amico col pulsante qui sotto.'
+          : 'Inviala all’amico col pulsante qui sotto perché la veda.') + '</div>';
+    } else if (sent) {
+      banner = '<div class="feedback"><div class="fb-title">✅ Mossa inviata, in attesa</div>' +
+        'Ora tocca all’amico: quando ti rimanda il link aggiornato, aprilo per rispondere.</div>';
+    } else if (!st.over && fg.myColor && !myTurn()) {
+      banner = '<div class="feedback"><div class="fb-title">In attesa dell’amico</div>' +
+        'Tocca a ' + esc(fg.names[chess.turn()]) + '. Se non ha ricevuto il link, rimandaglielo col pulsante qui sotto.</div>';
+    }
+
+    var mainBtn = '';
+    if (pending || (fg.resigned && pending) || fg.drawAgreed && pending)
+      mainBtn = '<button class="btn primary block" id="amico-send">📤 Invia mossa all’amico</button>';
+    else if (!st.over && fg.myColor && !myTurn() && !sent)
+      mainBtn = '<button class="btn primary block" id="amico-send">' +
+        (fg.moves.length ? '📤 Rimanda il link all’amico' : '📤 Invia invito all’amico') + '</button>';
+    else if (st.over && pending)
+      mainBtn = '<button class="btn primary block" id="amico-send">📤 Invia esito all’amico</button>';
+
+    view.innerHTML = backBtn('amico', 'Con un amico') +
+      header('👥 ' + fg.names.w + ' vs ' + fg.names.b,
+        'Partita a turni via link · ' + hist.length + ' semimosse') +
+      '<div class="player-row"><span class="player-name">' + (opp === 'w' ? '♔' : '♚') + ' ' +
+        esc(fg.names[opp]) + ' <span class="captured">' + capturedHtml(chess, opp) + '</span></span></div>' +
+      '<div class="board-wrap"><div class="board-shell"><div id="amico-board" style="flex:1"></div></div></div>' +
+      '<div class="player-row"><span class="player-name">' + (orientation === 'w' ? '♔' : '♚') + ' ' +
+        esc(fg.names[orientation]) + ' <span class="captured">' + capturedHtml(chess, orientation) + '</span></span></div>' +
+      '<div class="feedback' + (st.over ? ' good' : '') + '" id="amico-status">' +
+        '<div class="fb-title">' + esc(st.text) + '</div>' +
+        (fg.offerDraw && !st.over && fg.offerBy
+          ? '<span class="muted">Proposta di patta di ' + esc(fg.names[fg.offerBy]) + ' in sospeso.</span>' : '') +
+      '</div>' + banner + mainBtn +
+      '<div class="controls">' +
+      (pendingMove && hist.length && !fg.resigned && !fg.drawAgreed
+        ? '<button class="btn" id="amico-undo">↩ Annulla mossa</button>' : '') +
+      '<button class="btn" id="amico-flip">⇅ Capovolgi</button>' +
+      (!st.over && fg.myColor && !sent
+        ? '<button class="btn" id="amico-offer" ' + (fg.offerDraw ? 'disabled' : '') + '>½ Proponi patta</button>' +
+          '<button class="btn danger" id="amico-resign">🏳 Abbandona</button>' : '') +
+      (st.over ? '<button class="btn primary" id="amico-rematch">🔁 Rivincita</button>' +
+        '<button class="btn primary" id="amico-analyze">📊 Analizza partita</button>' : '') +
+      '<button class="btn" id="amico-pgn">📋 Copia PGN</button>' +
+      '<button class="btn" id="amico-copy-link">🔗 Copia link</button>' +
+      '</div>' +
+      '<div class="move-list" id="amico-moves">' +
+        (movesHtml || '<span class="muted">Nessuna mossa ancora.</span>') + '</div>';
+    bindBack(view);
+
+    if (board) board.destroy();
+    board = new Board($('#amico-board', view), {
+      chess: chess, orientation: orientation,
+      movableColor: fg.myColor,
+      interactive: function () { return canMove(); },
+      lastMove: last,
+      onMove: function (from, to, promo) {
+        if (!canMove()) return false;
+        var m;
+        try { m = chess.move({ from: from, to: to, promotion: promo }); }
+        catch (e) { return false; }
+        if (!m) return false;
+        hist.push(m);
+        fg.moves.push(moveUci(m));
+        /* Muovere rifiuta implicitamente una proposta di patta avversaria. */
+        if (fg.offerDraw && fg.offerBy !== fg.myColor) { fg.offerDraw = false; fg.offerBy = null; }
+        pending = true; pendingMove = true;
+        feedback(m.captured ? 'capture' : (chess.inCheck() ? 'check' : 'good'));
+        draw();
+        return true;
+      }
+    });
+    onCleanup(function () { if (board) board.destroy(); });
+
+    var iamW = $('#amico-iam-w', view), iamB = $('#amico-iam-b', view);
+    function chooseColor(c) {
+      fg.myColor = c;
+      var nm = $('#amico-myname', view);
+      if (nm && nm.value.trim()) fg.names[c] = cleanFriendName(nm.value, fg.names[c]);
+      orientation = c;
+      upsertFriendGame(fg);
+      draw();
+    }
+    if (iamW) iamW.onclick = function () { chooseColor('w'); };
+    if (iamB) iamB.onclick = function () { chooseColor('b'); };
+
+    var sendBtn = $('#amico-send', view);
+    if (sendBtn) sendBtn.onclick = function () {
+      var kind = fg.resigned && fg.resigned === fg.myColor ? 'resign'
+        : fg.drawAgreed ? 'drawAccept'
+        : (!fg.moves.length ? 'invite' : 'move');
+      shareFriendLink(fg, friendShareText(fg, chess, hist, kind)).then(function (shared) {
+        if (!shared || !ct.alive()) return;
+        upsertFriendGame(fg);
+        pending = false; pendingMove = false; sent = true;
+        lastFriendHash = '#amico=' + friendPayload(fg);
+        try { history.replaceState(null, '', lastFriendHash); } catch (e) {}
+        draw();
+      });
+    };
+    var undoBtn = $('#amico-undo', view);
+    if (undoBtn) undoBtn.onclick = function () {
+      if (!hist.length) return;
+      chess.undo(); hist.pop(); fg.moves.pop();
+      pendingMove = false;
+      if (!fg.offerDraw) pending = false;
+      draw();
+    };
+    $('#amico-flip', view).onclick = function () {
+      orientation = orientation === 'w' ? 'b' : 'w'; draw();
+    };
+    var offerBtn = $('#amico-offer', view);
+    if (offerBtn) offerBtn.onclick = function () {
+      fg.offerDraw = true; fg.offerBy = fg.myColor;
+      pending = true;
+      toast('Proposta di patta pronta: inviala col pulsante di invio (con o senza mossa).');
+      draw();
+    };
+    var resignBtn = $('#amico-resign', view);
+    if (resignBtn) resignBtn.onclick = function () {
+      confirmModal('Abbandonare la partita?',
+        'Perdi la partita contro ' + esc(fg.names[fg.myColor === 'w' ? 'b' : 'w']) +
+        '. Dovrai inviare il link aggiornato perché l’amico lo veda.',
+        'Abbandona').then(function (ok) {
+        if (!ok || !ct.alive()) return;
+        fg.resigned = fg.myColor;
+        pending = true;
+        draw();
+      });
+    };
+    var acceptBtn = $('#amico-draw-accept', view);
+    if (acceptBtn) acceptBtn.onclick = function () {
+      fg.drawAgreed = true; fg.offerDraw = false; fg.offerBy = null;
+      pending = true;
+      draw();
+    };
+    var rejectBtn = $('#amico-draw-reject', view);
+    if (rejectBtn) rejectBtn.onclick = function () {
+      fg.offerDraw = false; fg.offerBy = null;
+      toast('Patta rifiutata: fai la tua mossa e inviala.');
+      draw();
+    };
+    var rematchBtn = $('#amico-rematch', view);
+    if (rematchBtn) rematchBtn.onclick = function () {
+      var myColor = fg.myColor === 'w' ? 'b' : 'w';
+      var ng = {
+        id: uid().replace(/[^A-Za-z0-9_-]/g, ''),
+        names: { w: fg.names.b, b: fg.names.w },
+        moves: [], myColor: fg.myColor ? myColor : null,
+        offerDraw: false, offerBy: null, drawAgreed: false, resigned: null,
+        createdAt: now(), updatedAt: now()
+      };
+      upsertFriendGame(ng);
+      renderFriendGame(view, ng);
+    };
+    var analyzeBtn = $('#amico-analyze', view);
+    if (analyzeBtn) analyzeBtn.onclick = function () {
+      go('analisi', { game: { id: 'friend-' + fg.id, date: fg.updatedAt || now(),
+        playerColor: fg.myColor || 'w', level: 'amico', mode: 'amico',
+        result: friendResult(fg, chess), pgn: friendPgn(fg),
+        movesUci: fg.moves.slice(), grade: null, opening: null, hintsUsed: 0,
+        white: fg.names.w, black: fg.names.b } });
+    };
+    $('#amico-pgn', view).onclick = function () {
+      copyText(friendPgn(fg), 'PGN copiato negli appunti.');
+    };
+    $('#amico-copy-link', view).onclick = function () {
+      copyText(friendLink(fg), 'Link partita copiato.');
+    };
+  }
+  draw();
+}
+function friendHashPayload() {
+  var h = String(location.hash || '');
+  var m = h.match(/^#amico=(.*)$/);
+  return m ? (m[1] || ' ') : null;
+}
+
+
 function screenGioca(view, arg) {
   if (arg && arg.resume && state.currentGame) { renderGame(view, state.currentGame); return; }
   if (arg && arg.fromFen) { renderGame(view, arg.fromFen); return; }
   var s = settings();
   var sel = { color: 'w', level: clamp(Math.round(numOr(s.level, 1300)), 600, 2800), tc: 'nessuno', mode: 'allenamento' };
   view.innerHTML = header('Gioca', 'Contro il motore, offline. In allenamento hai consigli e avvisi; in partita seria, nessun aiuto fino alla fine.') +
+    '<div class="card"><h3 style="margin-top:0">👥 Con un amico (link)</h3>' +
+    '<p class="muted">Partita a turni senza server: fai una mossa e manda il link aggiornato su WhatsApp. Funziona Android e iOS.</p>' +
+    '<button class="btn primary block" id="g-friend">Gioca con un amico</button></div>' +
     (state.currentGame ? '<div class="card"><h3 style="margin-top:0">Hai una partita in corso</h3><div class="grid2"><button class="btn primary" id="g-resume">Riprendi</button><button class="btn danger" id="g-discard">Scarta e ricomincia</button></div></div>' : '') +
     '<div class="card"><label class="field"><span>Colore</span></label><div class="seg" id="g-color">' +
     '<button type="button" data-v="w" class="on">♔ Bianco</button><button type="button" data-v="random">Casuale</button><button type="button" data-v="b">♚ Nero</button></div>' +
@@ -2178,6 +2733,7 @@ function screenGioca(view, arg) {
       b.onclick = function () { sel[key] = b.dataset.v; $$('#' + id + ' button', view).forEach(function (x) { x.classList.toggle('on', x === b); }); if (after) after(); };
     });
   }
+  $('#g-friend', view).onclick = function () { go('amico'); };
   seg('g-color', 'color'); seg('g-tc', 'tc');
   seg('g-mode', 'mode', function () {
     $('#g-mode-desc').textContent = sel.mode === 'seria'
@@ -2568,6 +3124,150 @@ function gradeSafe(analyses, color) {
     critical: analyses.map(function (a, i) { return a.color === color && a.wpLoss > 12 ? i : -1; }).filter(function (i) { return i >= 0; }),
     cappedByBlunder: blunders > 0, reliable: mine.length >= 8, significantMoves: mine.length };
 }
+/* ---------- ANALISI PREMIUM: helper ---------- */
+var CLS_ICON = { brillante: '!!', ottima: '!', migliore: '★', buona: '✓',
+  imprecisione: '?!', errore: '?', blunder: '??', sconosciuta: '–' };
+var CLS_LABEL = { brillante: 'Brillante', ottima: 'Ottima', migliore: 'Migliore',
+  buona: 'Buona', imprecisione: 'Imprecisione', errore: 'Errore',
+  blunder: 'Blunder', sconosciuta: 'Non valutata' };
+function ecoMatch(movesUci) {
+  /* CC.eco = [[eco, nome, "uci uci ..."], ...] ordinato per lunghezza
+     decrescente; calcoliamo comunque il prefisso più lungo. Assente = null. */
+  var list = (CC.eco && Array.isArray(CC.eco)) ? CC.eco : null;
+  if (!list || !movesUci || movesUci.length < 2) return null;
+  var best = null;
+  for (var i = 0; i < list.length; i++) {
+    var e = list[i];
+    if (!Array.isArray(e) || typeof e[2] !== 'string') continue;
+    var seq = e[2].split(/\s+/).filter(Boolean);
+    if (seq.length < 2 || seq.length > movesUci.length) continue;
+    if (best && seq.length <= best.plies) continue;
+    var ok = true;
+    for (var k = 0; k < seq.length; k++) if (seq[k] !== movesUci[k]) { ok = false; break; }
+    if (ok) best = { code: String(e[0] || ''), name: String(e[1] || ''),
+      plies: seq.length, outPly: seq.length < movesUci.length ? seq.length : null };
+  }
+  return best;
+}
+function estimateEloSafe(graded) {
+  if (!graded || graded.significantMoves === 0) return null;
+  if (CC.coach && CC.coach.estimateElo) {
+    try { return CC.coach.estimateElo(graded.accuracy, graded.acpl, graded.significantMoves || graded.moves || 20); } catch (e) {}
+  }
+  return null;
+}
+function analysisNames(game) {
+  var imported = game.mode === 'importata' || game.level === 'importata';
+  var engineName = 'Motore' + (typeof game.level === 'number' ? ' ' + game.level : '');
+  var w = game.white || pgnHeaderOf(game, 'White') || null;
+  var b = game.black || pgnHeaderOf(game, 'Black') || null;
+  if (!w) w = imported ? 'Bianco' : (game.playerColor === 'b' ? engineName : 'Tu');
+  if (!b) b = imported ? 'Nero' : (game.playerColor === 'b' ? 'Tu' : engineName);
+  return { w: String(w).slice(0, 40), b: String(b).slice(0, 40) };
+}
+function defaultAnalysisSide(game, names) {
+  if (game.mode === 'amico' && (game.playerColor === 'w' || game.playerColor === 'b')) return game.playerColor;
+  var mine = /^(tu|io)$/i;
+  if (mine.test(names.w)) return 'w';
+  if (mine.test(names.b)) return 'b';
+  if (game.mode !== 'importata' && game.level !== 'importata' &&
+      (game.playerColor === 'w' || game.playerColor === 'b')) return game.playerColor;
+  return 'w';
+}
+function slimAnalysisCache(analyses, ms, eco) {
+  return { v: 1, ms: ms, at: now(), eco: eco || null,
+    moves: analyses.slice(0, 600).map(function (a) {
+      return { cp: Math.round(a.cpBefore || 0), cpAfter: Math.round(a.cpAfter || 0),
+        mate: a.mateBest != null ? a.mateBest : null,
+        mateAfter: a.mateAfter != null ? a.mateAfter : null,
+        best: a.bestUci || null,
+        second: a.secondBestCp != null ? Math.round(a.secondBestCp) : null,
+        cls: (a.classification && a.classification.key) || 'sconosciuta',
+        wp: Math.round((a.wpLoss || 0) * 10) / 10,
+        sac: Math.round(a.sacrificedValue || 0),
+        book: !!a.book, forced: !!a.forced,
+        pv: (a.pvBest || []).slice(0, 6) };
+    }) };
+}
+function analysesFromCache(game, moves) {
+  var c = game && game.analysisCache;
+  if (!c || !Array.isArray(c.moves) || c.moves.length !== moves.length) return null;
+  var analyses = [], evals = [];
+  for (var ply = 0; ply < moves.length; ply++) {
+    var m = moves[ply], s = c.moves[ply];
+    if (!s || typeof s.cp !== 'number') return null;
+    var phase = 'mediogioco';
+    if (CC.coach && CC.coach.detectPhase) { try { phase = CC.coach.detectPhase(m.before, ply); } catch (e) {} }
+    var a = { ply: ply, color: m.color, san: m.san, uci: moveUci(m), playedUci: moveUci(m),
+      fenBefore: m.before, fenAfter: m.after,
+      cpBefore: s.cp, cpBest: s.cp, cpAfter: s.cpAfter,
+      bestUci: s.best || null, phase: phase,
+      wpLoss: numOr(s.wp, 0), isBest: !!(s.best && s.best === moveUci(m)),
+      secondBestCp: s.second != null ? s.second : null,
+      sacrificedValue: numOr(s.sac, 0), forced: !!s.forced, onlyMove: !!s.forced,
+      book: !!s.book, mateBest: s.mate != null ? s.mate : null,
+      mateAfter: s.mateAfter != null ? s.mateAfter : null,
+      wasMateMissed: false,
+      accuracy: clamp(103.1668 * Math.exp(-0.04354 * numOr(s.wp, 0)) - 3.1669, 0, 100),
+      pvBest: Array.isArray(s.pv) ? s.pv : [], pvPlayed: [moveUci(m)] };
+    a.classification = { key: s.cls || 'sconosciuta',
+      label: CLS_LABEL[s.cls] || 'Non valutata', symbol: CLS_ICON[s.cls] || '–',
+      wpLoss: a.wpLoss, accuracy: a.accuracy };
+    analyses.push(a);
+    evals.push({ cp: s.cp, mate: s.mate != null ? s.mate : null,
+      bestmove: s.best || null, pv: a.pvBest, secondBestCp: a.secondBestCp });
+    if (ply === moves.length - 1)
+      evals.push({ cp: s.cpAfter, mate: s.mateAfter != null ? s.mateAfter : null, bestmove: null, pv: [] });
+  }
+  return { analyses: analyses, evals: evals, eco: c.eco || null, ms: c.ms || 300 };
+}
+function evalText(cp, mate) {
+  if (mate != null && mate !== 0) return (mate > 0 ? '+M' : '−M') + Math.abs(mate);
+  var v = (cp || 0) / 100;
+  return (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(2).replace('.', ',');
+}
+function pvSanLine(fen, pv, max) {
+  var c = tryChess(fen); if (!c || !pv || !pv.length) return '';
+  var out = [];
+  try {
+    pv.slice(0, max || 8).forEach(function (u) {
+      var turn = c.turn(), num = Math.floor(c.history().length / 2) + 1;
+      var mv = applyUci(c, u);
+      out.push((turn === 'w' ? num + '. ' : '') + sanIt(mv.san));
+    });
+  } catch (e) {}
+  return out.join(' ');
+}
+function annotatedPgn(game, moves, analyses, eco, names) {
+  var head = ['[Event "Scacchi Coach — analisi"]', '[Site "Offline"]',
+    '[White "' + String(names.w).replace(/"/g, '') + '"]',
+    '[Black "' + String(names.b).replace(/"/g, '') + '"]',
+    '[Result "' + (game.result || '*') + '"]'];
+  if (eco) { head.push('[ECO "' + eco.code + '"]'); head.push('[Opening "' + String(eco.name).replace(/"/g, '') + '"]'); }
+  var sf = startFenOf(game);
+  if (sf) { head.push('[SetUp "1"]'); head.push('[FEN "' + sf + '"]'); }
+  var parts = [];
+  analyses.forEach(function (a, i) {
+    if (i % 2 === 0) parts.push((i / 2 + 1) + '.');
+    var cls = a.classification || {};
+    var ev = a.mateAfter != null && a.mateAfter !== 0
+      ? '#' + a.mateAfter : ((a.cpAfter || 0) / 100).toFixed(2);
+    var comment = '[%eval ' + ev + '] ' + (cls.label || '') + ' ' + (cls.symbol || '');
+    if (a.bestUci && a.bestUci !== a.uci) comment += '; migliore ' + sanOfUci(a.fenBefore, a.bestUci);
+    if (eco && eco.outPly === i) comment += '; prima mossa fuori teoria';
+    parts.push(moves[i].san + ' {' + comment + '}');
+  });
+  parts.push(game.result || '*');
+  return head.join('\n') + '\n\n' + parts.join(' ') + '\n';
+}
+function shareText(title, text) {
+  if (navigator.share) {
+    return navigator.share({ title: title, text: text })
+      .then(function () { return true; })
+      .catch(function () { return copyText(text, 'Testo copiato negli appunti.'); });
+  }
+  return copyText(text, 'Testo copiato negli appunti.');
+}
 function screenAnalisi(view, arg) {
   var game = arg && arg.game;
   if (!game) { view.innerHTML = header('Analisi', 'Nessuna partita selezionata.') + '<button class="btn primary block" id="an-go">Vai a Gioca</button>'; $('#an-go').onclick = function () { go('gioca'); }; return; }
@@ -2597,22 +3297,72 @@ function screenAnalisi(view, arg) {
     $('#an-exit-prog', view).onclick = function () { go('progressi'); };
     return;
   }
-  if (!engineReady()) {
-    view.innerHTML = header('Analisi', '') + '<div class="feedback bad"><div class="fb-title">Motore non disponibile</div>Senza motore non posso dare un voto onesto. Ricarica l’app e riprova.</div>' +
-      '<button class="btn primary block" id="an-exit-prog">Progressi</button>';
-    $('#an-exit-prog', view).onclick = function () { go('progressi'); };
-    return;
+  var names = analysisNames(game);
+  var side = (arg && (arg.side === 'w' || arg.side === 'b')) ? arg.side : defaultAnalysisSide(game, names);
+  var depthMs = [300, 1000].indexOf(settings().analysisMs) >= 0 ? settings().analysisMs : 300;
+  var eco = ecoMatch(moves.map(moveUci));
+  var storedGame = (state.games || []).filter(function (g) { return g.id === game.id; })[0];
+  if (storedGame && storedGame.analysisCache && !game.analysisCache) game.analysisCache = storedGame.analysisCache;
+  /* Cache: riapertura istantanea senza motore. */
+  if (!(arg && (arg.reanalyze || arg.setup))) {
+    var cached = analysesFromCache(game, moves);
+    if (cached) {
+      var gW = gradeSafe(cached.analyses, 'w'), gB = gradeSafe(cached.analyses, 'b');
+      gW.eloEst = estimateEloSafe(gW); gB.eloEst = estimateEloSafe(gB);
+      renderReport(view, game, moves, cached.analyses, side === 'w' ? gW : gB, cached.evals,
+        { side: side, names: names, eco: cached.eco || eco, ms: cached.ms, cached: true, gradedW: gW, gradedB: gB });
+      return;
+    }
   }
   var positions = [moves[0].before].concat(moves.map(function (m) { return m.after; }));
   var cancelled = false;
   onCleanup(function () { cancelled = true; });
-  view.innerHTML = header('Analisi in corso', 'Il motore esamina ogni posizione: ci vuole un po’, ma il voto sarà onesto.') +
-    '<div class="card"><div class="progress"><i id="an-bar" style="width:0%"></i></div>' +
-    '<p class="muted" id="an-status">Posizione 0 di ' + positions.length + '</p>' +
-    '<button class="btn danger block" id="an-cancel">Annulla analisi</button></div>';
-  $('#an-cancel', view).onclick = function () { cancelled = true; if (CC.engine.stop) CC.engine.stop(); go('progressi'); };
   var evals = [];
   var i = 0;
+  var needsSetup = !!(arg && arg.setup) || game.mode === 'importata' ||
+    game.level === 'importata' || game.mode === 'amico';
+  function startAnalysis() {
+    if (!engineReady()) {
+      view.innerHTML = header('Analisi', '') + '<div class="feedback bad"><div class="fb-title">Motore non disponibile</div>Senza motore non posso dare un voto onesto. Ricarica l’app e riprova.</div>' +
+        '<button class="btn primary block" id="an-exit-prog">Progressi</button>';
+      $('#an-exit-prog', view).onclick = function () { go('progressi'); };
+      return;
+    }
+    settings().analysisMs = depthMs; save();
+    view.innerHTML = header('Analisi in corso', 'Il motore esamina ogni posizione (' +
+      (depthMs === 1000 ? 'profonda, 1 s' : 'rapida, 0,3 s') + ' a posizione): il voto sarà onesto.') +
+      '<div class="card"><div class="progress"><i id="an-bar" style="width:0%"></i></div>' +
+      '<p class="muted" id="an-status">Posizione 0 di ' + positions.length + '</p>' +
+      '<button class="btn danger block" id="an-cancel">Annulla analisi</button></div>';
+    $('#an-cancel', view).onclick = function () { cancelled = true; if (CC.engine.stop) CC.engine.stop(); go('progressi'); };
+    next();
+  }
+  if (needsSetup) {
+    var est300 = Math.max(1, Math.round(positions.length * 0.3));
+    var est1000 = Math.max(1, Math.round(positions.length * 1.0));
+    view.innerHTML = backBtn('progressi', 'Progressi') +
+      header('Analisi Premium', esc(names.w) + ' ♔ vs ♚ ' + esc(names.b) + ' · ' + (game.result || '') +
+        (eco ? ' · ' + esc(eco.code + ' ' + eco.name) : '')) +
+      '<div class="card"><h3 style="margin-top:0">Dal punto di vista di chi?</h3>' +
+      '<div class="seg" id="an-side">' +
+      '<button type="button" data-v="w" class="' + (side === 'w' ? 'on' : '') + '">♔ ' + esc(names.w) + '</button>' +
+      '<button type="button" data-v="b" class="' + (side === 'b' ? 'on' : '') + '">♚ ' + esc(names.b) + '</button></div>' +
+      '<p class="muted small">La pagella confronta comunque entrambi i giocatori: questo sceglie voto principale, lezioni e momenti critici.</p>' +
+      '<h3>Profondità</h3><div class="seg" id="an-depth">' +
+      '<button type="button" data-v="300" class="' + (depthMs === 300 ? 'on' : '') + '">Rapida · 0,3 s/pos<br><span class="small">≈ ' + est300 + ' s totali</span></button>' +
+      '<button type="button" data-v="1000" class="' + (depthMs === 1000 ? 'on' : '') + '">Profonda · 1 s/pos<br><span class="small">≈ ' + est1000 + ' s totali</span></button></div>' +
+      '<button class="btn primary block" id="an-start" style="margin-top:14px">Avvia analisi</button></div>';
+    bindBack(view);
+    $$('#an-side button', view).forEach(function (b) { b.onclick = function () {
+      side = b.dataset.v;
+      $$('#an-side button', view).forEach(function (x) { x.classList.toggle('on', x === b); });
+    }; });
+    $$('#an-depth button', view).forEach(function (b) { b.onclick = function () {
+      depthMs = Number(b.dataset.v);
+      $$('#an-depth button', view).forEach(function (x) { x.classList.toggle('on', x === b); });
+    }; });
+    $('#an-start', view).onclick = function () { startAnalysis(); };
+  }
   function next() {
     if (cancelled) return;
     if (i >= positions.length) { buildReport(); return; }
@@ -2625,7 +3375,7 @@ function screenAnalisi(view, arg) {
       var cp = probe.isCheckmate() ? (probe.turn() === 'w' ? -1500 : 1500) : 0;
       evals.push({ cp: cp, bestmove: null, pv: [] }); i++; next(); return;
     }
-    analyze(fen, { movetime: 300, multipv: 3 }).then(function (r) {
+    analyze(fen, { movetime: depthMs, multipv: 3 }).then(function (r) {
       if (cancelled) return;
       var lines = (r && r.lines) || [];
       var line = lines[0] || {};
@@ -2644,7 +3394,7 @@ function screenAnalisi(view, arg) {
       '<div class="feedback bad"><div class="fb-title">Il motore si è fermato a metà analisi</div>' +
       'Nessun voto è stato salvato: un voto inventato sarebbe peggio di nessun voto. ' + esc((err && err.message) || '') + '</div>' +
       '<div class="grid2"><button class="btn primary" id="an-retry">Riprova analisi</button><button class="btn" id="an-exit-prog">Progressi</button></div>';
-    $('#an-retry', view).onclick = function () { go('analisi', { game: game }); };
+    $('#an-retry', view).onclick = function () { go('analisi', { game: game, reanalyze: true, side: side }); };
     $('#an-exit-prog', view).onclick = function () { go('progressi'); };
   }
   function sacrificedValueOf(m) {
@@ -2667,6 +3417,7 @@ function screenAnalisi(view, arg) {
   }
   var bookPrefixes = null;
   function isBookMove(ply) {
+    if (eco && ply < eco.plies) return true;
     if (ply >= 16) return false;
     if (!bookPrefixes) {
       bookPrefixes = {};
@@ -2711,13 +3462,36 @@ function screenAnalisi(view, arg) {
       a.classification = classifySafe(a);
       return a;
     });
-    var graded = gradeSafe(analyses, game.playerColor);
-    /* salva voto + errori gravi per ripasso */
+    var gradedW = gradeSafe(analyses, 'w'), gradedB = gradeSafe(analyses, 'b');
+    gradedW.eloEst = estimateEloSafe(gradedW); gradedB.eloEst = estimateEloSafe(gradedB);
+    var graded = side === 'w' ? gradedW : gradedB;
+    /* salva voti entrambi i lati + cache analisi + errori gravi del lato scelto */
     var stored = (state.games || []).filter(function (g) { return g.id === game.id; })[0];
-    if (stored) { stored.grade = slimGrade(graded); delete stored.moveAnalyses; var sf = startFenOf(game); if (sf) { stored.startFen = sf; stored.fromFenStart = sf; if (!stored.pgn) stored.pgn = pgnOfGame(stored); } }
-    if (game !== stored) game.grade = graded;
+    if (!stored && game.id) {
+      var toStore = { id: game.id, date: game.date || now(), playerColor: side,
+        level: game.level, mode: game.mode, result: game.result || '*',
+        startFen: startFenOf(game), fromFenStart: startFenOf(game),
+        pgn: game.pgn || '', movesUci: moves.map(moveUci), grade: null,
+        opening: eco ? { eco: eco.code, name: eco.name } : null,
+        hintsUsed: game.hintsUsed || 0, white: names.w, black: names.b };
+      if (!toStore.pgn) toStore.pgn = pgnOfGame(toStore);
+      if (CC.store && CC.store.addGame) { try { stored = CC.store.addGame(state, toStore); } catch (e) {} }
+      if (!stored) { state.games.push(toStore); stored = toStore; }
+    }
+    var cache = slimAnalysisCache(analyses, depthMs, eco);
+    if (stored) {
+      stored.grade = slimGrade(graded);
+      stored.gradeW = slimGrade(gradedW); stored.gradeB = slimGrade(gradedB);
+      stored.analysisCache = cache;
+      stored.white = names.w; stored.black = names.b;
+      if (eco) stored.opening = { eco: eco.code, name: eco.name };
+      delete stored.moveAnalyses;
+      var sf = startFenOf(game);
+      if (sf) { stored.startFen = sf; stored.fromFenStart = sf; if (!stored.pgn) stored.pgn = pgnOfGame(stored); }
+    }
+    game.grade = graded; game.analysisCache = cache;
     analyses.forEach(function (a) {
-      if (a.color === game.playerColor && a.wpLoss > 10 && a.bestUci && a.bestUci !== a.uci) {
+      if (a.color === side && a.wpLoss > 10 && a.bestUci && a.bestUci !== a.uci) {
         var expl = explainSafe(a);
         var mistake = { id: uid(), fen: a.fenBefore, playedUci: a.uci, bestUci: a.bestUci,
           sanPlayed: a.san, sanBest: sanOfUci(a.fenBefore, a.bestUci),
@@ -2729,47 +3503,117 @@ function screenAnalisi(view, arg) {
       }
     });
     save(true);
-    renderReport(view, game, moves, analyses, graded, evals);
+    renderReport(view, game, moves, analyses, graded, evals,
+      { side: side, names: names, eco: eco, ms: depthMs, cached: false, gradedW: gradedW, gradedB: gradedB });
   }
-  next();
+  if (!needsSetup) startAnalysis();
 }
-function renderReport(view, game, moves, analyses, graded, evals) {
+function renderReport(view, game, moves, analyses, graded, evals, opts) {
+  opts = opts || {};
+  var names = opts.names || analysisNames(game);
+  var side = opts.side || defaultAnalysisSide(game, names);
+  var eco = opts.eco || ecoMatch(moves.map(moveUci));
+  var gradedW = opts.gradedW || gradeSafe(analyses, 'w');
+  var gradedB = opts.gradedB || gradeSafe(analyses, 'b');
+  if (!gradedW.eloEst) gradedW.eloEst = estimateEloSafe(gradedW);
+  if (!gradedB.eloEst) gradedB.eloEst = estimateEloSafe(gradedB);
+  graded = side === 'w' ? gradedW : gradedB;
   var counts = graded.counts || {};
-  var countChips = [['brillante', 'Brillanti'], ['ottima', 'Ottime'], ['migliore', 'Migliori'], ['buona', 'Buone'], ['imprecisione', 'Imprecisioni'], ['errore', 'Errori'], ['blunder', 'Blunder']]
-    .filter(function (p) { return counts[p[0]]; })
-    .map(function (p) { return '<span class="chip cls-' + p[0] + '">' + p[1] + ': ' + counts[p[0]] + '</span>'; }).join('');
+  function countChipsFor(g) {
+    return [['brillante', 'Brillanti'], ['ottima', 'Ottime'], ['migliore', 'Migliori'],
+      ['buona', 'Buone'], ['imprecisione', 'Imprecisioni'], ['errore', 'Errori'], ['blunder', 'Blunder']]
+      .filter(function (p) { return (g.counts || {})[p[0]]; })
+      .map(function (p) { return '<span class="chip cls-' + p[0] + '">' + CLS_ICON[p[0]] + ' ' + p[1] + ': ' + g.counts[p[0]] + '</span>'; }).join('');
+  }
+  function eloTxt(g) {
+    return g.eloEst ? '≈ ' + g.eloEst.low + '–' + g.eloEst.high : '—';
+  }
+  function sideCard(color, g) {
+    var noG = g.significantMoves === 0;
+    return '<div class="card' + (side === color ? ' side-on' : '') + '">' +
+      '<div class="muted small">' + (color === 'w' ? '♔ Bianco' : '♚ Nero') + '</div>' +
+      '<strong>' + esc(names[color]) + '</strong>' +
+      '<div class="stat-num">' + (noG ? '—' : Number(g.grade).toFixed(1).replace('.', ',')) + '</div>' +
+      '<div class="vs-row"><span>Accuracy</span><strong>' + Math.round(g.accuracy) + '%</strong></div>' +
+      '<div class="vs-row"><span>Perdita media</span><strong>' + Math.round(g.acpl || 0) + ' cp</strong></div>' +
+      '<div class="vs-row"><span>Elo stimato*</span><strong>' + eloTxt(g) + '</strong></div>' +
+      '<div style="margin-top:6px">' + countChipsFor(g) + '</div></div>';
+  }
   function phaseCard(name, ph) {
     return '<div class="card"><div class="muted small">' + name + '</div>' +
       (ph && ph.grade != null ? '<div class="stat-num">' + Number(ph.grade).toFixed(1).replace('.', ',') + '</div><div class="muted small">' + Math.round(ph.accuracy || 0) + '% accuracy</div>'
         : '<div class="stat-num">—</div><div class="muted small">troppe poche mosse</div>') + '</div>';
   }
   var lessons = [];
-  if (CC.coach && CC.coach.lessonsFromGame) { try { lessons = CC.coach.lessonsFromGame(graded, analyses) || []; } catch (e) {} }
+  if (CC.coach && CC.coach.lessonsFromGame) { try { lessons = CC.coach.lessonsFromGame(graded, analyses, side) || []; } catch (e) {} }
   var criticalIdx = (graded.critical && graded.critical.length ? graded.critical :
-    analyses.map(function (a, i) { return a.color === game.playerColor && a.wpLoss > 12 ? i : -1; }).filter(function (i) { return i >= 0; })).slice(0, 8);
+    analyses.map(function (a, i) { return a.color === side && a.wpLoss > 12 ? i : -1; }).filter(function (i) { return i >= 0; })).slice(0, 8);
   var noGrade = graded.significantMoves === 0;
-  var levelTxt = typeof game.level === 'number' ? 'contro livello ' + game.level : 'partita importata';
-  view.innerHTML = backBtn('progressi', 'Progressi') + header('Pagella', 'Risultato ' + (game.result || '') + ' · ' + levelTxt + (game.hintsUsed ? ' · consigli usati: ' + game.hintsUsed : '')) +
-    '<div class="card center"><div class="muted">Voto</div><div class="grade-big">' + (noGrade ? '—' : Number(graded.grade).toFixed(1).replace('.', ',')) + '</div>' +
+  var levelTxt = typeof game.level === 'number' ? 'contro livello ' + game.level
+    : game.mode === 'amico' || game.level === 'amico' ? 'partita con un amico' : 'partita importata';
+  var ecoHtml = eco
+    ? '<div class="card"><div class="muted small">Apertura</div><strong>' + esc(eco.code + ' ' + eco.name) + '</strong>' +
+      '<div class="muted small">Teoria seguita per ' + eco.plies + ' semimosse' +
+      (eco.outPly != null && analyses[eco.outPly]
+        ? ' · prima mossa fuori teoria: <strong>' + Math.floor(eco.outPly / 2 + 1) +
+          (analyses[eco.outPly].color === 'w' ? '. ' : '… ') + esc(sanIt(analyses[eco.outPly].san)) + '</strong>'
+        : ' · tutta la partita in teoria nota') + '</div></div>'
+    : '';
+  view.innerHTML = backBtn('progressi', 'Progressi') +
+    header('Pagella Premium', esc(names.w) + ' ♔ vs ♚ ' + esc(names.b) + ' · Risultato ' +
+      (game.result || '') + ' · ' + levelTxt + (game.hintsUsed ? ' · consigli usati: ' + game.hintsUsed : '') +
+      (opts.cached ? ' · analisi salvata' : '') + (opts.ms ? ' · ' + (opts.ms === 1000 ? 'profonda' : 'rapida') : '')) +
+    ecoHtml +
+    '<div class="seg" id="an-side-toggle">' +
+    '<button type="button" data-v="w" class="' + (side === 'w' ? 'on' : '') + '">♔ ' + esc(names.w) + '</button>' +
+    '<button type="button" data-v="b" class="' + (side === 'b' ? 'on' : '') + '">♚ ' + esc(names.b) + '</button></div>' +
+    '<div class="card center"><div class="muted">Voto di ' + esc(names[side]) + '</div>' +
+    '<div class="grade-big">' + (noGrade ? '—' : Number(graded.grade).toFixed(1).replace('.', ',')) + '</div>' +
     (noGrade
-      ? '<div><strong>Voto non affidabile</strong>: nessuna mossa significativa da valutare (mosse forzate o partita troppo breve).</div>'
-      : '<div>Accuracy <strong>' + Math.round(graded.accuracy) + '%</strong>' + (graded.acpl ? ' · perdita media ' + Math.round(graded.acpl) + ' cp' : '') + '</div>') +
-    (!noGrade && graded.cappedByBlunder ? '<p class="small" style="color:var(--warn)">Voto limitato da un blunder decisivo: senza quell’errore sarebbe stato più alto.</p>' : '') +
+      ? '<div><strong>Voto non affidabile</strong>: nessuna mossa significativa da valutare.</div>'
+      : '<div>Accuracy <strong>' + Math.round(graded.accuracy) + '%</strong> · perdita media ' +
+        Math.round(graded.acpl || 0) + ' cp · Elo stimato <strong>' + eloTxt(graded) + '</strong>*</div>') +
+    (!noGrade && graded.cappedByBlunder ? '<p class="small" style="color:var(--warn)">Voto limitato da un blunder decisivo.</p>' : '') +
     (!noGrade && graded.reliable === false ? '<p class="small muted">Campione ridotto: voto indicativo, partita breve.</p>' : '') +
-    '<div style="margin-top:8px">' + countChips + '</div></div>' +
-    '<div class="phase-grid">' + phaseCard('Apertura', graded.phases && graded.phases.apertura) + phaseCard('Mediogioco', graded.phases && graded.phases.mediogioco) + phaseCard('Finale', graded.phases && graded.phases.finale) + '</div>' +
-    '<h2>Andamento</h2><div class="chart-wrap" id="an-chart"></div><p class="kbd-hint">Probabilità di vittoria del Bianco. Tocca un punto per vedere quella posizione.</p>' +
-    (lessons.length ? '<h2>Le tue 3 lezioni</h2>' + lessons.slice(0, 3).map(function (l) {
-      return '<div class="lesson"><strong>' + esc(l.title) + '</strong><p>' + esc(l.body) + '</p>' + (l.action ? '<p class="small muted">' + esc(l.action) + '</p>' : '') + '</div>';
+    '<p class="small muted">*Stima da questa sola partita (accuracy + perdita media): intervallo indicativo, non un rating ufficiale.</p></div>' +
+    '<h2>Confronto</h2><div class="vs-grid">' + sideCard('w', gradedW) + sideCard('b', gradedB) + '</div>' +
+    '<div class="phase-grid" style="margin-top:10px">' + phaseCard('Apertura', graded.phases && graded.phases.apertura) +
+    phaseCard('Mediogioco', graded.phases && graded.phases.mediogioco) + phaseCard('Finale', graded.phases && graded.phases.finale) + '</div>' +
+    '<h2>Andamento</h2><div class="chart-wrap" id="an-chart"></div>' +
+    '<p class="kbd-hint">Probabilità di vittoria del Bianco. Tocca un punto per vedere quella posizione.</p>' +
+    (lessons.length ? '<h2>Le 3 lezioni per ' + esc(names[side]) + '</h2>' + lessons.slice(0, 3).map(function (l) {
+      return '<div class="lesson"><strong>' + esc(l.title) + '</strong><p>' + esc(l.body) + '</p>' +
+        (l.action ? '<p class="small muted">' + esc(l.action) + '</p>' : '') + '</div>';
     }).join('') : '') +
     '<h2>Momenti critici</h2><div id="an-critical"></div>' +
-    '<h2>Revisione</h2><div class="board-wrap"><div id="an-board"></div></div>' +
-    '<div id="an-detail" class="feedback">Tocca un momento critico o usa le frecce per rivedere le mosse.</div>' +
+    '<h2>Revisione Premium</h2>' +
+    '<div class="eval-wrap"><span class="small muted">♚</span><div class="eval-bar"><i id="an-eval-fill" style="width:50%"></i></div>' +
+    '<span class="eval-num" id="an-eval-num">0,00</span></div>' +
+    '<div class="board-wrap"><div id="an-board"></div></div>' +
+    '<div id="an-detail" class="feedback">Tocca una mossa nella lista o usa le frecce.</div>' +
     '<div class="controls"><button class="btn" id="an-prev">‹ Mossa</button><button class="btn" id="an-next">Mossa ›</button>' +
-    '<button class="btn" id="an-flip">⇅ Capovolgi</button><button class="btn primary" id="an-retry">Riprova i miei errori</button></div>' +
-    '<details class="card"><summary>Perché questo voto?</summary><p class="small muted">Il voto deriva dall’accuracy calcolata sulla probabilità di vittoria, non sul risultato: puoi vincere giocando male e perdere giocando bene. Le mosse forzate e di libro pesano poco, le posizioni già decise pesano meno, e un blunder decisivo limita il voto massimo. Accuracy ' + Math.round(graded.accuracy) + '%, blunder ' + (counts.blunder || 0) + ', errori ' + (counts.errore || 0) + '.</p></details>' +
-    '<div class="grid2"><button class="btn primary" id="an-again">Nuova partita</button><button class="btn" id="an-home">Oggi</button></div>';
+    '<button class="btn" id="an-flip">⇅ Capovolgi</button><button class="btn" id="an-try">🎯 Prova tu</button></div>' +
+    '<div class="controls"><button class="btn" id="an-pv-prev">‹ Variante</button>' +
+    '<button class="btn" id="an-pv-next">Linea migliore ›</button>' +
+    '<button class="btn primary" id="an-retry">Riprova gli errori</button></div>' +
+    '<h3>Tutte le mosse</h3><div class="move-list an-moves" id="an-moves"></div>' +
+    '<details class="card"><summary>Perché questo voto?</summary><p class="small muted">' +
+    'Il voto deriva dall’accuracy sulla probabilità di vittoria, non dal risultato. Mosse forzate e di libro (repertorio + teoria ECO) pesano poco, un blunder decisivo limita il voto. ' +
+    'Accuracy ' + Math.round(graded.accuracy) + '%, blunder ' + (counts.blunder || 0) + ', errori ' + (counts.errore || 0) +
+    '. Elo stimato da accuracy e perdita media, mostrato come intervallo perché una partita sola non misura un rating.</p></details>' +
+    '<div class="grid2"><button class="btn" id="an-export-pgn">📋 PGN annotato</button>' +
+    '<button class="btn" id="an-share">📤 Condividi pagella</button>' +
+    '<button class="btn" id="an-reanalyze">🔄 Rianalizza</button>' +
+    '<button class="btn primary" id="an-again">Nuova partita</button></div>' +
+    '<button class="btn ghost block" id="an-home">Oggi</button>';
   bindBack(view);
+  $$('#an-side-toggle button', view).forEach(function (b) {
+    b.onclick = function () {
+      if (b.dataset.v === side) return;
+      renderReport(view, game, moves, analyses, null, evals,
+        { side: b.dataset.v, names: names, eco: eco, ms: opts.ms, cached: opts.cached, gradedW: gradedW, gradedB: gradedB });
+    };
+  });
   /* grafico win% */
   var W = 640, H = 190, pad = 14;
   var pts = evals.map(function (e, i) {
@@ -2780,56 +3624,208 @@ function renderReport(view, game, moves, analyses, graded, evals) {
   var critSet = {}; criticalIdx.forEach(function (i) { critSet[i] = true; });
   $('#an-chart', view).innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Grafico probabilità di vittoria">' +
     '<line x1="' + pad + '" y1="' + H / 2 + '" x2="' + (W - pad) + '" y2="' + H / 2 + '" stroke="var(--border)" stroke-dasharray="5 5"/>' +
-    '<polyline fill="none" stroke="var(--accent2)" stroke-width="3" points="' + pts.map(function (p) { return p[0].toFixed(1) + ',' + p[1].toFixed(1); }).join(' ') + '"/>' +
+    '<polyline fill="none" stroke="var(--accent2)" stroke-width="3" points="' +
+    pts.map(function (p) { return p[0].toFixed(1) + ',' + p[1].toFixed(1); }).join(' ') + '"/>' +
     pts.map(function (p, i) {
-      return '<circle data-ply="' + Math.max(0, i - 1) + '" cx="' + p[0] + '" cy="' + p[1] + '" r="' + (critSet[i - 1] ? 8 : 10) + '" fill="' + (critSet[i - 1] ? 'var(--danger)' : 'transparent') + '" style="cursor:pointer"><title>Mossa ' + Math.ceil(i / 2) + '</title></circle>';
+      return '<circle data-ply="' + Math.max(0, i - 1) + '" cx="' + p[0] + '" cy="' + p[1] +
+        '" r="' + (critSet[i - 1] ? 8 : 10) + '" fill="' + (critSet[i - 1] ? 'var(--danger)' : 'transparent') +
+        '" style="cursor:pointer"><title>Mossa ' + Math.ceil(i / 2) + '</title></circle>';
     }).join('') + '</svg>';
-  /* revisione */
+
+  /* revisione: lista mosse, eval bar, PV passo-passo, prova tu */
   var reviewPly = criticalIdx.length ? criticalIdx[0] : 0;
-  var board = new Board($('#an-board', view), { chess: tryChess(analyses[reviewPly].fenBefore), orientation: game.playerColor, interactive: false });
+  var pvStep = 0;       /* 0 = posizione prima della mossa; >0 = dentro la linea migliore */
+  var tryMode = false;
+  var board = new Board($('#an-board', view), {
+    chess: tryChess(analyses[reviewPly].fenBefore), orientation: side,
+    movableColor: null, interactive: function () { return tryMode; },
+    onMove: function (from, to, promo) { return tryUserMove(from, to, promo); }
+  });
   onCleanup(function () { board.destroy(); });
+  var movesEl = $('#an-moves', view);
+  movesEl.innerHTML = analyses.map(function (a, i) {
+    var cls = a.classification || {};
+    return (i % 2 === 0 ? '<span class="num">' + (i / 2 + 1) + '.</span>' : '') +
+      '<button type="button" class="mv-btn cls-' + esc(cls.key || '') +
+      (eco && eco.outPly === i ? ' out-theory' : '') + '" data-ply="' + i + '" title="' +
+      esc(cls.label || '') + (eco && eco.outPly === i ? ' · fuori teoria' : '') + '">' +
+      esc(sanIt(a.san)) + ' ' + esc(cls.symbol || CLS_ICON[cls.key] || '') + '</button>';
+  }).join(' ');
+  $$('#an-moves .mv-btn', view).forEach(function (b) {
+    b.onclick = function () { showPly(Number(b.dataset.ply)); };
+  });
+  function setEvalBar(cp, mate) {
+    var fill = $('#an-eval-fill', view), num = $('#an-eval-num', view);
+    if (fill) fill.style.width = clamp(winPct(cp), 0, 100) + '%';
+    if (num) num.textContent = evalText(cp, mate);
+  }
   function showPly(ply) {
     reviewPly = clamp(ply, 0, analyses.length - 1);
+    pvStep = 0; tryMode = false;
+    var a = analyses[reviewPly];
+    board.movableColor = null;
+    board.setPosition(tryChess(a.fenBefore), { from: a.uci.slice(0, 2), to: a.uci.slice(2, 4) });
+    var arrows = [{ from: a.uci.slice(0, 2), to: a.uci.slice(2, 4),
+      color: a.wpLoss > 10 ? 'rgba(224,90,60,.9)' : 'rgba(120,120,120,.8)' }];
+    if (a.bestUci && a.bestUci !== a.uci)
+      arrows.push({ from: a.bestUci.slice(0, 2), to: a.bestUci.slice(2, 4), color: 'rgba(70,170,80,.9)' });
+    board.setArrows(arrows);
+    setEvalBar(a.cpAfter, a.mateAfter);
+    $$('#an-moves .mv-btn', view).forEach(function (b) {
+      b.classList.toggle('cur', Number(b.dataset.ply) === reviewPly);
+    });
+    var expl = explainSafe(a);
+    var cls = a.classification || {};
+    var pvTxt = pvSanLine(a.fenBefore, a.pvBest, 8);
+    $('#an-detail', view).innerHTML =
+      '<div class="fb-title">' + Math.floor(a.ply / 2 + 1) + (a.color === 'w' ? '. ' : '… ') +
+      esc(sanIt(a.san)) + ' <span class="cls-' + esc(cls.key || '') + '">' +
+      esc(cls.symbol || CLS_ICON[cls.key] || '') + ' ' + esc(cls.label || '') + '</span>' +
+      ' <span class="muted small">(' + esc(names[a.color]) + ')</span></div>' +
+      '<p class="small muted">Fase: ' + esc(a.phase) + ' · eval dopo: <strong>' +
+      evalText(a.cpAfter, a.mateAfter) + '</strong> · probabilità persa: ' + Math.round(a.wpLoss) + '%' +
+      (a.book ? ' · mossa di libro' : '') +
+      (eco && eco.outPly === a.ply ? ' · <strong>prima mossa fuori teoria</strong>' : '') +
+      (a.bestUci && a.bestUci !== a.uci
+        ? ' · migliore: <strong>' + esc(sanOfUci(a.fenBefore, a.bestUci)) + '</strong> (freccia verde)'
+        : ' · era la mossa migliore') + '</p>' +
+      (pvTxt ? '<p class="small">Linea migliore: <span class="pv-line">' + esc(pvTxt) + '</span></p>' : '') +
+      (expl ? '<p>' + esc(expl.body || expl.title || '') + '</p>' +
+        (expl.rule ? '<p class="small"><strong>Regola:</strong> ' + esc(expl.rule) + '</p>' : '') : '');
+  }
+  function showPvStep(step) {
+    var a = analyses[reviewPly];
+    var pv = (a.pvBest || []).slice(0, 10);
+    pvStep = clamp(step, 0, pv.length);
+    tryMode = false; board.movableColor = null;
+    var c = tryChess(a.fenBefore), last = null;
+    try {
+      for (var k = 0; k < pvStep; k++) last = applyUci(c, pv[k]);
+    } catch (e) { pvStep = k; }
+    board.setPosition(c, last);
+    board.setArrows(pvStep < pv.length
+      ? [{ from: pv[pvStep].slice(0, 2), to: pv[pvStep].slice(2, 4), color: 'rgba(70,170,80,.9)' }] : []);
+    setEvalBar(a.cpBefore, a.mateBest);
+    $('#an-detail', view).innerHTML =
+      '<div class="fb-title">Linea migliore · passo ' + pvStep + ' di ' + pv.length + '</div>' +
+      '<p class="pv-line">' + esc(pvSanLine(a.fenBefore, pv, 10)) + '</p>' +
+      '<p class="small muted">' + (pvStep === 0
+        ? 'Posizione prima di ' + esc(sanIt(a.san)) + '. Avanti per seguire la variante del motore.'
+        : 'Eval della linea: ' + evalText(a.cpBefore, a.mateBest) +
+          '. Indietro fino a 0 per tornare alla revisione.') + '</p>';
+  }
+  function tryUserMove(from, to, promo) {
     var a = analyses[reviewPly];
     var c = tryChess(a.fenBefore);
-    board.setPosition(c, { from: a.uci.slice(0, 2), to: a.uci.slice(2, 4) });
-    var arrows = [{ from: a.uci.slice(0, 2), to: a.uci.slice(2, 4), color: a.color === game.playerColor && a.wpLoss > 10 ? 'rgba(224,90,60,.9)' : 'rgba(120,120,120,.8)' }];
-    if (a.bestUci && a.bestUci !== a.uci) arrows.push({ from: a.bestUci.slice(0, 2), to: a.bestUci.slice(2, 4), color: 'rgba(70,170,80,.9)' });
-    board.setArrows(arrows);
-    var expl = a.color === game.playerColor ? explainSafe(a) : null;
-    var cls = a.classification || {};
+    var mv;
+    try { mv = c.move({ from: from, to: to, promotion: promo }); } catch (e) { return Promise.resolve(false); }
+    if (!mv) return Promise.resolve(false);
+    var uci = moveUci(mv);
+    board.setPosition(c, mv); board.setArrows([]);
+    var detail = $('#an-detail', view);
+    detail.innerHTML = '<div class="fb-title">🎯 ' + esc(sanIt(mv.san)) + '</div>' +
+      '<p><span class="spin"></span> Il motore giudica la tua mossa…</p>';
+    var probe = tryChess(c.fen());
+    var finishTry = function (cpAfter, mateAfter) {
+      var wpB = a.color === 'w' ? winPct(a.cpBefore) : 100 - winPct(a.cpBefore);
+      var wpA = a.color === 'w' ? winPct(cpAfter) : 100 - winPct(cpAfter);
+      var loss = Math.max(0, wpB - wpA);
+      var isBest = a.bestUci && uci === a.bestUci;
+      if (isBest) loss = Math.min(loss, 1);
+      var cls = classifySafe({ color: a.color, cpBefore: a.cpBefore, cpBest: a.cpBefore,
+        cpAfter: cpAfter, wpLoss: loss, isBest: !!isBest,
+        secondBestCp: a.secondBestCp, fenBefore: a.fenBefore, uci: uci,
+        mateBest: a.mateBest, mateAfter: mateAfter });
+      setEvalBar(cpAfter, mateAfter);
+      detail.innerHTML =
+        '<div class="fb-title">🎯 ' + esc(sanIt(mv.san)) + ' <span class="cls-' + esc(cls.key) + '">' +
+        esc(cls.symbol || CLS_ICON[cls.key] || '') + ' ' + esc(cls.label) + '</span></div>' +
+        '<p class="small muted">Eval dopo la tua mossa: <strong>' + evalText(cpAfter, mateAfter) +
+        '</strong> · probabilità persa: ' + Math.round(loss) + '%' +
+        (isBest ? ' · è la mossa migliore del motore ✓'
+          : loss <= 1 ? ' · pari alla migliore del motore ✓'
+          : a.bestUci ? ' · migliore era <strong>' + esc(sanOfUci(a.fenBefore, a.bestUci)) +
+            '</strong> (' + evalText(a.cpBefore, a.mateBest) + ')' : '') +
+        ' · in partita fu giocata ' + esc(sanIt(a.san)) + '.</p>' +
+        '<button class="btn primary" id="an-try-back">Torna alla revisione</button> ' +
+        '<button class="btn" id="an-try-again">Prova un’altra mossa</button>';
+      $('#an-try-back', view).onclick = function () { showPly(reviewPly); };
+      $('#an-try-again', view).onclick = function () { startTry(); };
+    };
+    if (probe && (probe.isCheckmate() || probe.isStalemate() || probe.isDraw())) {
+      finishTry(probe.isCheckmate() ? (probe.turn() === 'w' ? -1500 : 1500) : 0, null);
+      return Promise.resolve(true);
+    }
+    analyze(c.fen(), { movetime: 600, multipv: 1 }).then(function (r) {
+      var line = r && r.lines && r.lines[0];
+      if (!line || (line.cp == null && line.mate == null)) throw new Error('motore');
+      finishTry(cpOfLine(line), line.mate != null ? line.mate : null);
+    }).catch(function () {
+      detail.innerHTML = '<div class="fb-title">Motore non disponibile</div>' +
+        '<p>Non posso giudicare la mossa ora.</p>' +
+        '<button class="btn primary" id="an-try-back">Torna alla revisione</button>';
+      var b = $('#an-try-back', view);
+      if (b) b.onclick = function () { showPly(reviewPly); };
+    });
+    return Promise.resolve(true);
+  }
+  function startTry() {
+    var a = analyses[reviewPly];
+    pvStep = 0; tryMode = true;
+    board.movableColor = a.color;
+    board.setPosition(tryChess(a.fenBefore), null);
+    board.setArrows([]);
+    setEvalBar(a.cpBefore, a.mateBest);
     $('#an-detail', view).innerHTML =
-      '<div class="fb-title">' + Math.floor(a.ply / 2 + 1) + (a.color === 'w' ? '. ' : '… ') + esc(sanIt(a.san)) +
-      ' <span class="cls-' + esc(cls.key || '') + '">' + esc(cls.label || '') + ' ' + esc(cls.symbol || '') + '</span></div>' +
-      '<p class="small muted">Fase: ' + esc(a.phase) + ' · probabilità persa: ' + Math.round(a.wpLoss) + '%' +
-      (a.bestUci && a.bestUci !== a.uci ? ' · migliore: <strong>' + esc(sanOfUci(a.fenBefore, a.bestUci)) + '</strong> (freccia verde)' : ' · era la mossa migliore') + '</p>' +
-      (expl ? '<p>' + esc(expl.body || expl.title || '') + '</p>' + (expl.rule ? '<p class="small"><strong>Regola:</strong> ' + esc(expl.rule) + '</p>' : '') : '');
+      '<div class="fb-title">🎯 Prova tu</div><p>Tocca a ' + esc(names[a.color]) +
+      ' (' + (a.color === 'w' ? 'Bianco' : 'Nero') + '): fai una mossa sulla scacchiera. ' +
+      'Il motore la giudica senza toccare la partita. In partita fu giocata ' +
+      esc(sanIt(a.san)) + '.</p>' +
+      '<button class="btn" id="an-try-cancel">Annulla</button>';
+    $('#an-try-cancel', view).onclick = function () { showPly(reviewPly); };
   }
   var critEl = $('#an-critical', view);
-  if (!criticalIdx.length) critEl.innerHTML = '<div class="feedback good">Nessun momento critico: partita solida, senza crolli.</div>';
+  if (!criticalIdx.length) critEl.innerHTML = '<div class="feedback good">Nessun momento critico per ' + esc(names[side]) + ': partita solida, senza crolli.</div>';
   criticalIdx.forEach(function (i) {
     var a = analyses[i], cls = a.classification || {};
     var b = document.createElement('button'); b.className = 'critical-item'; b.type = 'button';
     b.innerHTML = '<strong>' + Math.floor(a.ply / 2 + 1) + (a.color === 'w' ? '. ' : '… ') + esc(sanIt(a.san)) + '</strong> ' +
-      '<span class="cls-' + esc(cls.key || '') + '">' + esc(cls.label || '') + '</span>' +
-      '<span class="muted small"> · −' + Math.round(a.wpLoss) + '% probabilità' + (a.bestUci ? ' · meglio ' + esc(sanOfUci(a.fenBefore, a.bestUci)) : '') + '</span>';
+      '<span class="cls-' + esc(cls.key || '') + '">' + esc(cls.symbol || '') + ' ' + esc(cls.label || '') + '</span>' +
+      '<span class="muted small"> · −' + Math.round(a.wpLoss) + '% probabilità' +
+      (a.bestUci ? ' · meglio ' + esc(sanOfUci(a.fenBefore, a.bestUci)) : '') + '</span>';
     b.onclick = function () { showPly(i); $('#an-board', view).scrollIntoView({ behavior: 'smooth', block: 'center' }); };
     critEl.appendChild(b);
   });
-  $$('#an-chart circle', view).forEach(function (c) { c.addEventListener('click', function () { showPly(Number(c.dataset.ply)); }); });
+  $$('#an-chart circle', view).forEach(function (c) {
+    c.addEventListener('click', function () { showPly(Number(c.dataset.ply)); });
+  });
   $('#an-prev', view).onclick = function () { showPly(reviewPly - 1); };
   $('#an-next', view).onclick = function () { showPly(reviewPly + 1); };
   $('#an-flip', view).onclick = function () { board.flip(); };
+  $('#an-try', view).onclick = function () { startTry(); };
+  $('#an-pv-next', view).onclick = function () { showPvStep(pvStep + 1); };
+  $('#an-pv-prev', view).onclick = function () {
+    if (pvStep <= 0) showPly(reviewPly); else showPvStep(pvStep - 1);
+  };
   $('#an-retry', view).onclick = function () {
-    var mine = criticalIdx.filter(function (i) { return analyses[i].color === game.playerColor; });
+    var mine = criticalIdx.filter(function (i) { return analyses[i].color === side; });
     if (!mine.length) { toast('Nessun errore grave da riprovare in questa partita.'); return; }
     var queue = mine.slice(), qi = 0;
     (function step() {
       bumpGen(); runCleanups();
-      var v = $('#view'); v.innerHTML = header('Riprova i tuoi errori', (qi + 1) + ' di ' + queue.length) + '<div id="retry-slot"></div>' +
-        '<button class="btn ghost block" id="retry-quit">Torna alla pagella</button>';
-      $('#retry-quit').onclick = function () { renderReport(v, game, moves, analyses, graded, evals); };
-      if (qi >= queue.length) { v.innerHTML = header('Fatto ✓', 'Errori riprovati: ora entrano anche nel ripasso dilazionato.') + '<button class="btn primary block" id="retry-home">Torna a Oggi</button>'; $('#retry-home').onclick = function () { go('oggi'); }; return; }
+      var v = $('#view');
+      if (qi >= queue.length) {
+        v.innerHTML = header('Fatto ✓', 'Errori riprovati: ora entrano anche nel ripasso dilazionato.') +
+          '<button class="btn primary block" id="retry-home">Torna a Oggi</button>';
+        $('#retry-home').onclick = function () { go('oggi'); };
+        return;
+      }
+      v.innerHTML = header('Riprova gli errori', (qi + 1) + ' di ' + queue.length) +
+        '<div id="retry-slot"></div><button class="btn ghost block" id="retry-quit">Torna alla pagella</button>';
+      $('#retry-quit').onclick = function () {
+        renderReport(v, game, moves, analyses, graded, evals,
+          { side: side, names: names, eco: eco, ms: opts.ms, cached: opts.cached, gradedW: gradedW, gradedB: gradedB });
+      };
       var a = analyses[queue[qi]];
       var expl = explainSafe(a);
       renderMistake($('#retry-slot', v), {
@@ -2840,6 +3836,23 @@ function renderReport(view, game, moves, analyses, graded, evals) {
         due: now(), intervalDays: 1, reps: 0, createdAt: now()
       }, { compact: true, onDone: function () { qi++; step(); } });
     })();
+  };
+  $('#an-export-pgn', view).onclick = function () {
+    copyText(annotatedPgn(game, moves, analyses, eco, names),
+      'PGN annotato copiato: eval e classificazioni inclusi.');
+  };
+  $('#an-share', view).onclick = function () {
+    var text = '♟️ Scacchi Coach — Pagella\n' + names.w + ' ♔ vs ♚ ' + names.b +
+      ' · ' + (game.result || '') + (eco ? '\n' + eco.code + ' ' + eco.name : '') +
+      '\n♔ ' + names.w + ': voto ' + Number(gradedW.grade).toFixed(1).replace('.', ',') +
+      ', accuracy ' + Math.round(gradedW.accuracy) + '%, Elo stimato ' + eloTxt(gradedW) +
+      '\n♚ ' + names.b + ': voto ' + Number(gradedB.grade).toFixed(1).replace('.', ',') +
+      ', accuracy ' + Math.round(gradedB.accuracy) + '%, Elo stimato ' + eloTxt(gradedB) +
+      '\n(Elo stimato da una sola partita, non ufficiale)';
+    shareText('Pagella Scacchi Coach', text);
+  };
+  $('#an-reanalyze', view).onclick = function () {
+    go('analisi', { game: game, reanalyze: true, setup: true, side: side });
   };
   $('#an-again', view).onclick = function () { go('gioca'); };
   $('#an-home', view).onclick = function () { go('oggi'); };
@@ -2951,7 +3964,7 @@ function screenProgressi(view) {
       (duplicates ? ', ' + duplicates + ' duplicati saltati' : '') +
       (skipped + invalid ? ', ' + (skipped + invalid) + ' saltate' : '') + '.';
     if (imported.length === 1) {
-      confirmModal('PGN importato', note + ' Analizzo la partita dal punto di vista del Bianco?', 'Analizza').then(function (ok) {
+      confirmModal('PGN importato', note + ' Vuoi analizzarla ora? Potrai scegliere lato e profondità.', 'Analizza').then(function (ok) {
         if (ok) go('analisi', { game: imported[0] }); else go('progressi');
       });
     } else { toast(note); go('progressi'); }
@@ -3071,7 +4084,8 @@ var SCREENS = {
   finale: screenFinale, strategia: screenStrategia, errori: screenErrori, analisi: screenAnalisi,
   posizione: screenPosizione, licenze: screenLicenze,
   studio: screenStudio, studioPartita: screenStudioPartita,
-  studioLezione: screenStudioLezione, puzzlePersonale: screenPuzzlePersonale
+  studioLezione: screenStudioLezione, puzzlePersonale: screenPuzzlePersonale,
+  amico: screenAmico
 };
 function moduleCheck() {
   var missing = [];
@@ -3129,7 +4143,18 @@ function init() {
       toast('Modalità offline installata non attiva in questo browser: l’app funziona, ma serve connessione per ricaricarla.', 5000);
     });
   }
-  go('oggi');
+  window.addEventListener('hashchange', function () {
+    var payload = friendHashPayload();
+    if (payload && location.hash !== lastFriendHash) {
+      lastFriendHash = location.hash;
+      go('amico', { payload: payload });
+    }
+  });
+  var friendPayload = friendHashPayload();
+  if (friendPayload) {
+    lastFriendHash = location.hash;
+    go('amico', { payload: friendPayload });
+  } else go('oggi');
   setTimeout(warnNotPersistent, 600);
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

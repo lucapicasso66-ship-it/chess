@@ -12,7 +12,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+528b87a2910b';
+var APP_VERSION = '1.0.0+86bfdd589bd8';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -32,6 +32,7 @@ var PRECACHE = [
   './data/content.js',
   './data/puzzles.js',
   './data/study.js',
+  './data/openings-eco.js',
   './vendor/chess.global.js',
   './vendor/stockfish-19-lite-single.js',
   './manifest.webmanifest',

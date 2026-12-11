@@ -1593,6 +1593,34 @@
     return 'Cerca nell\'ordine: scacchi, catture, minacce. C\'e\' una mossa nettamente migliore delle altre.';
   }
 
+
+  /* Elo di prestazione stimato da accuracy/ACPL: modello onesto a
+     interpolazione su punti di riferimento osservati nelle partite
+     umane (accuracy 50% ~900, 70% ~1300, 85% ~1750, 95% ~2300),
+     corretto dall'ACPL e restituito come INTERVALLO: una sola
+     partita non misura un rating, e l'intervallo si allarga con
+     poche mosse significative. Non e' un rating ufficiale. */
+  function estimateElo(accuracy, acpl, moves) {
+    if (!isNum(accuracy)) return null;
+    var pts = [[30,600],[40,750],[50,900],[60,1100],[70,1300],[80,1550],
+               [85,1750],[90,2000],[95,2300],[98,2600],[100,2850]];
+    var acc = clamp(accuracy, 0, 100), elo = pts[pts.length-1][1];
+    for (var i = 1; i < pts.length; i++) {
+      if (acc <= pts[i][0]) {
+        var a = pts[i-1], b = pts[i];
+        elo = a[1] + (b[1]-a[1]) * (acc-a[0]) / (b[0]-a[0]);
+        break;
+      }
+    }
+    if (isNum(acpl)) elo += clamp((45 - acpl) * 1.5, -120, 120);
+    elo = clamp(Math.round(elo / 10) * 10, 400, 3000);
+    var n = isNum(moves) ? moves : 20;
+    var width = clamp(260 - n * 4, 90, 230);
+    return { elo: elo,
+      low: Math.max(300, Math.round((elo - width/2) / 10) * 10),
+      high: Math.min(3100, Math.round((elo + width/2) / 10) * 10) };
+  }
+
   /* ---------------- export ---------------- */
   root.CC = root.CC || {};
   root.CC.coach = {
@@ -1607,6 +1635,7 @@
     // extra utili alla UI
     accuracyForWpLoss: accuracyForWpLoss,
     gradeFromAccuracy: gradeFromAccuracy,
+    estimateElo: estimateElo,
     sacrificedValueOf: sacrificedValueOf,
     sanIt: sanIt,
     pvToSan: pvToSan
