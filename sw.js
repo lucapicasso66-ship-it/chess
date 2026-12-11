@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+338372068474';
+var APP_VERSION = '1.0.0+1f2722146d6e';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 

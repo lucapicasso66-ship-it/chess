@@ -128,3 +128,19 @@ dell'interfaccia sono contenuti originali creati per questa app.
    TIPO. In nessun caso gli autori saranno responsabili per danni
    derivanti dall'uso del software.
    Progetto: https://github.com/microsoft/onnxruntime
+
+----------------------------------------------------------------------
+7. PeerJS 1.5.5 (client WebRTC per la partita live con un amico)
+   File: vendor/peerjs.min.js (incluso senza modifiche)
+   Licenza: MIT
+   Copyright (c) PeerJS contributors
+
+   Il permesso e' concesso gratuitamente a chiunque ottenga una
+   copia del software di usarlo, copiarlo, modificarlo, fonderlo,
+   pubblicarlo, distribuirlo, sublicenziarlo e/o venderlo, a
+   condizione che l'avviso di copyright e questo avviso di permesso
+   siano inclusi in tutte le copie o parti sostanziali.
+   IL SOFTWARE E' FORNITO "COSI' COM'E'", SENZA GARANZIE DI ALCUN
+   TIPO. In nessun caso gli autori saranno responsabili per danni
+   derivanti dall'uso del software.
+   Progetto: https://peerjs.com — https://github.com/peers/peerjs

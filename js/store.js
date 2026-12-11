@@ -159,7 +159,43 @@
   }
 
   function cleanMode(v) {
-    return (v === 'seria' || v === 'importata' || v === 'allenamento' || v === 'amico') ? v : 'allenamento';
+    /* 'live' è una modalità vera (partita live con amico salvata in
+       cronologia): non deve degradare ad 'allenamento' al reload. */
+    return (v === 'seria' || v === 'importata' || v === 'allenamento' ||
+      v === 'amico' || v === 'live') ? v : 'allenamento';
+  }
+
+  /* Identità avversario / provenienza partita: campi che la cronologia
+   * (badge, nomi analisi) usa dopo il reload. Vanno persistiti con
+   * whitelist strette, non ricostruiti da id codificati o header PGN. */
+  function cleanBotName(v) {
+    var n = (cleanStr(v, 60, '') || '').replace(/[<>"']/g, '').trim();
+    return n || null;
+  }
+  function cleanBotId(v) {
+    var id = (cleanStr(v, 40, '') || '').replace(/[^A-Za-z0-9_-]/g, '');
+    return id || null;
+  }
+  function cleanSource(v) {
+    return (typeof v === 'string' && /^[a-z0-9_-]{1,30}$/.test(v)) ? v : null;
+  }
+  function cleanSourceId(v) {
+    var id = (cleanStr(v, 300, '') || '').replace(/[<>"'\s]/g, '').trim();
+    return id || null;
+  }
+  function cleanTimeClass(v) {
+    var tc = (cleanStr(v, 30, '') || '').replace(/[^A-Za-z0-9_-]/g, '');
+    return tc || null;
+  }
+  function cleanMaiaElo(v) {
+    var elo = clampInt(v, 600, 2600, null);
+    return elo === null ? null : Math.round(elo / 100) * 100;
+  }
+  function cleanEngineMaxMs(v) {
+    return [1000, 3000, 5000, 10000].indexOf(v) >= 0 ? v : null;
+  }
+  function cleanGradeSide(v) {
+    return (v === 'w' || v === 'b') ? v : null;
   }
 
   function cleanLevel(v) {
@@ -364,7 +400,7 @@
     }
     return {
       v: 1,
-      ms: [300, 1000].indexOf(c.ms) >= 0 ? c.ms : 300,
+      ms: [300, 1000, 2000, 5000, 10000].indexOf(c.ms) >= 0 ? c.ms : 300,
       at: clampNum(c.at, 0, 4102444800000, Date.now()),
       eco: eco,
       moves: moves
@@ -383,6 +419,12 @@
     }
     /* moveAnalyses grezze NON persistite; analysisCache slim sì,
      * con cap rigidi e scarto prioritario in quota piena. */
+    var maia = cleanBool(g.maia, false);
+    var maiaElo = maia ? cleanMaiaElo(g.maiaElo) : null;
+    var engineMax = cleanBool(g.engineMax, false);
+    var botName = cleanBotName(g.botName) ||
+      (maia && maiaElo ? 'Maia ' + maiaElo : null) ||
+      (engineMax ? 'Stockfish 19 Max' : null);
     return {
       id: (cleanStr(g.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('game'),
       date: clampNum(g.date, 0, 4102444800000, Date.now()),
@@ -393,6 +435,7 @@
       pgn: cleanStr(g.pgn, MAX_PGN_CHARS, ''),
       movesUci: cleanUciList(g.movesUci),
       grade: sanitizeGrade(g.grade),
+      gradeSide: cleanGradeSide(g.gradeSide),
       gradeW: sanitizeGrade(g.gradeW),
       gradeB: sanitizeGrade(g.gradeB),
       analysisCache: sanitizeAnalysisCache(g.analysisCache),
@@ -401,7 +444,20 @@
       opening: opening,
       startFen: cleanFen(g.startFen),
       fromFenStart: cleanFen(g.fromFenStart),
-      hintsUsed: clampInt(g.hintsUsed, 0, 10000, 0)
+      hintsUsed: clampInt(g.hintsUsed, 0, 10000, 0),
+      botId: cleanBotId(g.botId),
+      botName: botName,
+      botStyle: cleanTimeClass(g.botStyle),
+      maia: maia,
+      maiaElo: maiaElo,
+      engineMax: engineMax,
+      engineMaxMs: engineMax ? cleanEngineMaxMs(g.engineMaxMs) : null,
+      /* false = playerColor è un default arbitrario (PGN incollato):
+         il lato utente non è distinguibile, non va indovinato. */
+      playerSideKnown: g.playerSideKnown === false ? false : null,
+      source: cleanSource(g.source),
+      sourceId: cleanSourceId(g.sourceId),
+      timeClass: cleanTimeClass(g.timeClass)
     };
   }
 
@@ -414,6 +470,9 @@
         b: clampNum(cg.clocks.b, 0, 86400000, 0)
       };
     }
+    var cgMaia = cleanBool(cg.maia, false);
+    var cgMaiaElo = cgMaia ? cleanMaiaElo(cg.maiaElo) : null;
+    var cgEngineMax = cleanBool(cg.engineMax, false);
     return {
       id: (cleanStr(cg.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('game'),
       playerColor: cleanColor(cg.playerColor),
@@ -429,7 +488,16 @@
       startedAt: clampNum(cg.startedAt, 0, 4102444800000, Date.now()),
       orientation: cleanColor(cg.orientation || cg.playerColor),
       startFen: cleanFen(cg.startFen),
-      fromFenStart: cleanFen(cg.fromFenStart)
+      fromFenStart: cleanFen(cg.fromFenStart),
+      botId: cleanBotId(cg.botId),
+      botName: cleanBotName(cg.botName) ||
+        (cgMaia && cgMaiaElo ? 'Maia ' + cgMaiaElo : null) ||
+        (cgEngineMax ? 'Stockfish 19 Max' : null),
+      botStyle: cleanTimeClass(cg.botStyle),
+      maia: cgMaia,
+      maiaElo: cgMaiaElo,
+      engineMax: cgEngineMax,
+      engineMaxMs: cgEngineMax ? cleanEngineMaxMs(cg.engineMaxMs) : null
     };
   }
 

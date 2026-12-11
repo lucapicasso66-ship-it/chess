@@ -722,7 +722,7 @@
                                   {match, resolve, reject, timer} */
   var currentSearch = null;    /* ricerca in corso sul worker */
   /* Opzioni UCI gia' applicate al worker corrente: setoption solo
-     quando il valore cambia. Cosi' la piena forza (Hash 128) non
+     quando il valore cambia. Cosi' la piena forza (Hash 64) non
      contamina i bot: la ricerca normale successiva richiede Hash
      32 e il ripristino avviene da solo. null = sconosciuto. */
   var appliedOpts = { hash: null, multipv: null, skill: null,
@@ -1321,16 +1321,132 @@
         break;
       }
     }
-    if (!pv || !pv.length || bound) return null;
+    if (!pv || !pv.length) return null;
     if (cp === null && mate === null) return null;
     var sign = turn === 'w' ? 1 : -1;
+    /* Le linee lowerbound/upperbound NON si buttano: quando il tempo
+       scade (o arriva uno stop) a meta' iterazione, l'unica linea
+       con punteggio per la nuova bestmove puo' essere una bound.
+       Buttarla lasciava la bestmove senza punteggio e collect()
+       metteva in testa una linea cp/mate null: la pagella la
+       leggeva come "risposta del motore incompleta" e moriva.
+       Qui la teniamo marcata bound:true; collectLines preferisce
+       sempre le linee esatte e usa una bound solo se serve. */
     return {
       multipv: multipv,
       depth: depth,
       cp: cp === null ? null : cp * sign,
       mate: mate === null ? null : mate * sign,
-      pv: pv
+      pv: pv,
+      bound: bound || undefined
     };
+  }
+
+  /* Assembla il risultato di una ricerca Stockfish dalle linee info
+   * raccolte. Contratto duro (regressione "analisi interrotta"):
+   *  - lines[0], se esiste, ha SEMPRE cp o mate (mai null/null);
+   *  - se non c'e' nessuna linea con punteggio (bestmove senza info,
+   *    bestmove (none) su posizione non terminale, sole linee di una
+   *    posizione vecchia/illegali) il risultato e' incomplete:true e
+   *    chi chiama ripiega sul fallback JS, che un punteggio vero lo
+   *    calcola: mai un voto inventato, mai lines[0] vuota spacciata
+   *    per valutazione;
+   *  - bestmove legale ma senza linea con punteggio, con altre linee
+   *    valutate presenti: bestmove resta nel campo bestmove e le
+   *    linee valutate restano in testa (bestmoveUnscored:true). */
+  function collectLines(fen, linesByPv, boundByPv, bestmove, multipv) {
+    var turn = turnOfFen(fen);
+    function lineKey(l) {
+      var m = l.mate == null ? null : (turn === 'w' ? l.mate : -l.mate);
+      if (m != null) return m > 0 ? 100000 - m : -100000 - m;
+      if (l.cp == null) return -Infinity;
+      return turn === 'w' ? l.cp : -l.cp;
+    }
+    /* bestmove legale? Se il worker ha risposto per una posizione
+       vecchia, non propagare una mossa illegale alla UI. */
+    var legal = null;
+    try {
+      legal = {};
+      legalMoves(parseFen(fen)).forEach(function (m) {
+        legal[moveUci(m)] = true;
+      });
+    } catch (e) { legal = null; }
+    if (bestmove && legal && !legal[bestmove]) bestmove = null;
+    function usable(map) {
+      return Object.keys(map || {})
+        .map(function (k) { return map[k]; })
+        .filter(function (l) {
+          return l && l.pv && l.pv.length &&
+            (l.cp != null || l.mate != null) &&
+            (!legal || legal[l.pv[0]]);
+        });
+    }
+    var exact = usable(linesByPv);
+    var bound = usable(boundByPv);
+    /* Solo linee alla profondita' massima raggiunta: mescolare
+       profondita' diverse rende secondBest incoerente (puo'
+       sembrare migliore della migliore). Eccezione: la linea
+       della bestmove, che deve restare prima e invariata anche
+       se e' dell'iterazione precedente. */
+    var maxDepth = exact.reduce(function (a, l) {
+      return Math.max(a, l.depth || 0);
+    }, 0);
+    var seen = {}, lines = [];
+    exact.filter(function (l) { return (l.depth || 0) === maxDepth; })
+      .sort(function (x, y) { return lineKey(y) - lineKey(x); })
+      .forEach(function (l) {
+        if (seen[l.pv[0]]) return;
+        seen[l.pv[0]] = true;
+        lines.push(l);
+      });
+    var bestmoveUnscored = false;
+    if (bestmove && !seen[bestmove]) {
+      var bmLine = exact.filter(function (l) {
+        return l.pv[0] === bestmove;
+      }).sort(function (x, y) { return (y.depth || 0) - (x.depth || 0); })[0];
+      if (!bmLine) {
+        /* La bestmove e' nota solo da una linea bound (iterazione
+           troncata): il suo punteggio bound e' una stima vera del
+           motore, meglio di nessun punteggio. */
+        bmLine = bound.filter(function (l) {
+          return l.pv[0] === bestmove;
+        }).sort(function (x, y) { return (y.depth || 0) - (x.depth || 0); })[0];
+      }
+      if (bmLine) lines.unshift(bmLine);
+      else bestmoveUnscored = true; /* mai linea null in testa */
+    } else if (bestmove) {
+      lines.sort(function (x, y) {
+        if (x.pv[0] === bestmove) return -1;
+        if (y.pv[0] === bestmove) return 1;
+        return lineKey(y) - lineKey(x);
+      });
+    }
+    if (!lines.length && bound.length) {
+      /* Nessuna linea esatta (stop immediato): le bound sono tutto
+         cio' che il motore ha detto, con punteggio. Usale. */
+      var bSeen = {};
+      bound.sort(function (x, y) {
+        if (bestmove && x.pv[0] === bestmove) return -1;
+        if (bestmove && y.pv[0] === bestmove) return 1;
+        return lineKey(y) - lineKey(x);
+      }).forEach(function (l) {
+        if (bSeen[l.pv[0]]) return;
+        bSeen[l.pv[0]] = true;
+        lines.push(l);
+      });
+      if (bestmove && lines.length && lines[0].pv[0] === bestmove)
+        bestmoveUnscored = false;
+    }
+    lines = lines.slice(0, multipv || 1);
+    lines.forEach(function (l, i) { l.multipv = i + 1; });
+    if (!bestmove && lines.length) bestmove = lines[0].pv[0];
+    if (!lines.length) {
+      return { bestmove: bestmove || null, lines: [],
+               engine: 'stockfish', incomplete: true };
+    }
+    var out = { bestmove: bestmove, lines: lines, engine: 'stockfish' };
+    if (bestmoveUnscored) out.bestmoveUnscored = true;
+    return out;
   }
 
   /* Ricerca Stockfish: risolve sempre (mai appesa). In caso di timeout
@@ -1339,7 +1455,8 @@
   function stockfishAnalyze(fen, opts) {
     return new Promise(function (resolve) {
       var turn = turnOfFen(fen);
-      var linesByPv = {};
+      var linesByPv = {};   /* linee esatte per multipv */
+      var boundByPv = {};   /* linee lower/upperbound per multipv */
       var settled = false;
       var stopTimer = null, hardTimer = null;
 
@@ -1359,80 +1476,40 @@
                    error: String(e && e.message || e) };
         }
       }
-      function lineKey(l) {
-        /* punteggio dal lato di chi muove, per ordinare le linee */
-        var m = l.mate == null ? null : (turn === 'w' ? l.mate : -l.mate);
-        if (m != null) return m > 0 ? 100000 - m : -100000 - m;
-        if (l.cp == null) return -Infinity;
-        return turn === 'w' ? l.cp : -l.cp;
-      }
-      function collect(bestmove) {
-        failures = 0; /* ricerca riuscita: azzera i guasti consecutivi */
-        noteEngine('stockfish');
-        /* bestmove legale? Se il worker ha risposto per una posizione
-           vecchia, non propagare una mossa illegale alla UI. */
-        var legal = null;
-        try {
-          legal = {};
-          legalMoves(parseFen(fen)).forEach(function (m) {
-            legal[moveUci(m)] = true;
-          });
-        } catch (e) { legal = null; }
-        if (bestmove && legal && !legal[bestmove]) bestmove = null;
-        var all = Object.keys(linesByPv)
-          .map(function (k) { return linesByPv[k]; })
-          .filter(function (l) {
-            return l.pv && l.pv.length && (!legal || legal[l.pv[0]]);
-          });
-        /* Solo linee alla profondita' massima raggiunta: mescolare
-           profondita' diverse rende secondBest incoerente (puo'
-           sembrare migliore della migliore). Eccezione: la linea
-           della bestmove, che deve restare prima e invariata anche
-           se e' dell'iterazione precedente. */
-        var maxDepth = all.reduce(function (a, l) {
-          return Math.max(a, l.depth || 0);
-        }, 0);
-        var seen = {}, lines = [];
-        all.filter(function (l) { return (l.depth || 0) === maxDepth; })
-          .sort(function (x, y) { return lineKey(y) - lineKey(x); })
-          .forEach(function (l) {
-            if (seen[l.pv[0]]) return;
-            seen[l.pv[0]] = true;
-            lines.push(l);
-          });
-        if (bestmove && !seen[bestmove]) {
-          var bmLine = all.filter(function (l) {
-            return l.pv[0] === bestmove;
-          }).sort(function (x, y) { return (y.depth || 0) - (x.depth || 0); })[0];
-          lines.unshift(bmLine || { multipv: 1, depth: maxDepth,
-            cp: null, mate: null, pv: [bestmove] });
-        } else if (bestmove) {
-          lines.sort(function (x, y) {
-            if (x.pv[0] === bestmove) return -1;
-            if (y.pv[0] === bestmove) return 1;
-            return lineKey(y) - lineKey(x);
-          });
-        }
-        lines = lines.slice(0, opts.multipv);
-        lines.forEach(function (l, i) { l.multipv = i + 1; });
-        if (!bestmove && lines.length) bestmove = lines[0].pv[0];
-        if (!lines.length && bestmove) {
-          lines = [{ multipv: 1, depth: 0, cp: null, mate: null, pv: [bestmove] }];
-        }
-        return { bestmove: bestmove, lines: lines, engine: 'stockfish' };
-      }
-
       var search = {
         onLine: function (line) {
           if (line.indexOf('bestmove') === 0) {
             var bm = line.split(/\s+/)[1];
-            finish(collect(bm && bm !== '(none)' ? bm : null));
+            var res = collectLines(fen, linesByPv, boundByPv,
+              bm && bm !== '(none)' ? bm : null, opts.multipv);
+            if (res.incomplete) {
+              /* Bestmove senza nessuna linea con punteggio (stop a
+                 freddo, worker svegliato male, (none) fuori posto):
+                 NON consegnare una risposta vuota con etichetta
+                 Stockfish. Il fallback JS valuta davvero la
+                 posizione; due incomplete di fila = worker guasto,
+                 si spegne e si resta sul fallback. */
+              failures++;
+              if (failures >= 2) {
+                killWorker();
+                engineMode = 'fallback';
+                initPromise = null;
+              }
+              finish(fallbackResult(engineError('incomplete',
+                'risposta Stockfish senza valutazione (bestmove ' +
+                (bm || '?') + ', nessuna linea con punteggio)')));
+              return;
+            }
+            failures = 0; /* ricerca riuscita: azzera i guasti */
+            noteEngine('stockfish');
+            finish(res);
             return;
           }
           var parsed = parseInfoLine(line, turn);
           if (parsed) {
-            var prev = linesByPv[parsed.multipv];
-            if (!prev || parsed.depth >= prev.depth) linesByPv[parsed.multipv] = parsed;
+            var map = parsed.bound ? boundByPv : linesByPv;
+            var prev = map[parsed.multipv];
+            if (!prev || parsed.depth >= prev.depth) map[parsed.multipv] = parsed;
           }
         },
         fail: function (reason) { finish(fallbackResult(reason)); },
@@ -1453,7 +1530,8 @@
         appliedOpts[key] = value;
       }
       try {
-        /* Hash: 128 MB in piena forza, 32 normale; mai oltre il max
+        /* Hash: 64 MB in piena forza, 32 normale (mobile: con Maia
+           ONNX in RAM, 128 MB di hash WASM sono memoria sprecata); mai oltre il max
            dichiarato dal motore (fallback sicuro su build piccole).
            Il confronto e' sul valore effettivo: tornando ai bot la
            ricerca normale richiede 32 e l'hash viene ripristinato. */
@@ -1595,7 +1673,7 @@
       skill: isNum(opts.skill) ? clamp(Math.round(opts.skill), 0, 20) : null,
       elo: isNum(opts.elo) ? clamp(Math.round(opts.elo), 1320, 3190) : null,
       depth: isNum(opts.depth) ? clamp(Math.round(opts.depth), 1, 40) : null,
-      /* hash normale 32 MB; la piena forza passa 128. Il timer duro
+      /* hash normale 32 MB; la piena forza passa 64. Il timer duro
          in stockfishAnalyze scala con movetime (fino a 30 s qui),
          quindi analyze a 10 s non va in falso timeout. */
       hash: isNum(opts.hash) ? clamp(Math.round(opts.hash), 1, 1024) : 32,
@@ -2178,7 +2256,7 @@
   }
 
   /* ================================================================
-   * Piena forza: Skill 20, nessun limite Elo, Hash 128 MB, MultiPV 1.
+   * Piena forza: Skill 20, nessun limite Elo, Hash 64 MB, MultiPV 1.
    * Ritorna {uci, bestmove, cp, mate, depth, pv, engine, movetime}
    * con cp/mate dal punto di vista del Bianco (come analyze).
    * uci/bestmove null se terminale o posizione non valida
@@ -2218,7 +2296,7 @@
                          timeout: true }, mt);
     if (mode === 'stockfish' && worker) {
       var res = await analyzeRaw(fen, {
-        movetime: mt, multipv: 1, skill: 20, hash: 128, full: true
+        movetime: mt, multipv: 1, skill: 20, hash: 64, full: true
       }, ctx);
       return fullShape(res, mt);
     }
@@ -2360,6 +2438,8 @@
     _styleBonus: styleBonus,
     _bandProbs: bandProbs,
     _winPct: winPct,
+    _parseInfoLine: parseInfoLine,
+    _collectLines: collectLines,
     _mode: function () { return engineMode; }
   };
   if (typeof module !== 'undefined' && module.exports) {

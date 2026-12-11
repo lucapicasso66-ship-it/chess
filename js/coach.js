@@ -327,6 +327,9 @@
       if (typeof m.classification === 'string') givenKey = m.classification;
       else if (m.classification && typeof m.classification.key === 'string') givenKey = m.classification.key;
       var key = (givenKey && counts.hasOwnProperty(givenKey)) ? givenKey : cls.key;
+      // Mossa saltata (motore muto su quella posizione): mai
+      // giudicata, peso 0, fuori da conteggi/ACPL/critici.
+      if (m.skipped) key = 'sconosciuta';
       // Una mossa forzata non e' una scelta e una di libro non e' merito ne'
       // colpa del giocatore: entrambe escluse da conteggi, cap del voto,
       // ACPL e momenti critici (il peso ridotto in accuracy resta).

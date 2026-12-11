@@ -870,7 +870,7 @@
           "58": "...Txc1 e ...Txe1+: semplificazione alle condizioni del Nero.",
           "67": "Txb7: Botvinnik raccoglie pedoni, ma Tal ha il pedone passato e il re attivo.",
           "78": "...d5! Il centro nero avanza e il pedone c diventa decisivo.",
-          "88": "...c3: il pedone passato è sostenuto dal re, il Bianco non ha controgioco.",
+          "90": "...c3: il pedone passato avanza e il Bianco non ha controgioco.",
           "92": "...Rd4: Botvinnik abbandona, il pedone c promuove o costa la torre."
         },
         "quiz": [
