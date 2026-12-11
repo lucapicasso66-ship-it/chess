@@ -564,7 +564,7 @@ function cpOfLine(line) {
 function engineReady() { return !!(CC.engine && CC.engine.analyze); }
 function updateEngineLabel(kind) {
   var status = $('#engine-status');
-  if (status && kind) status.textContent = kind === 'stockfish' ? 'Stockfish offline ✓' : 'motore interno';
+  if (status && kind) status.textContent = kind === 'stockfish' ? 'Stockfish attivo ✓' : 'motore di riserva';
 }
 function analyze(fen, opts) {
   if (engineReady()) {
@@ -5564,7 +5564,7 @@ function init() {
       });
     };
     tryEngineInit(0);
-  } else if (status) status.textContent = 'motore interno';
+  } else if (status) status.textContent = 'motore di riserva';
   window.addEventListener('pagehide', flushSave);
   document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') flushSave(); });
   if ('serviceWorker' in navigator && (location.protocol === 'http:' || location.protocol === 'https:')) {
