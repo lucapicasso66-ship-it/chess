@@ -81,3 +81,50 @@ dell'interfaccia sono contenuti originali creati per questa app.
    spiegazioni del "perché"), repertorio, finali, esercizi di strategia,
    icone e testi in italiano sono stati creati appositamente per questa
    app e non copiano libri, corsi o siti protetti da copyright.
+
+----------------------------------------------------------------------
+5. Maia-3 5M (modello neurale umano, scaricato al primo uso)
+   File: nessun file nel pacchetto; al primo uso l'app scarica
+         maia3-5m.fp16.onnx (10.755.531 byte) da
+         https://huggingface.co/bqrio/maia3-onnx
+         e lo conserva nella Cache Storage del browser.
+   Licenza: GNU Affero General Public License v3.0 (AGPL-3.0),
+            ereditata dai pesi ufficiali Maia3.
+
+   Maia-3 e' un progetto del Computational Social Science Lab
+   (CSSLab, University of Toronto): modello Chessformer addestrato
+   per prevedere mosse umane a un dato Elo.
+   Pesi ufficiali: https://huggingface.co/UofTCSSLab/Maia3-5M
+   Codice e licenza: https://github.com/CSSLab/maia3
+   Testo AGPL-3.0: https://www.gnu.org/licenses/agpl-3.0.html
+
+   L'export ONNX fp16 usato qui e' una conversione di formato dei
+   pesi ufficiali, senza modifiche ad architettura o capacita'.
+   Se ridistribuisci l'app o la offri come servizio di rete con
+   Maia attivo, devi rispettare gli obblighi AGPL-3.0, inclusa la
+   disponibilita' del codice sorgente corrispondente agli utenti.
+
+   La specifica di encoding (token 64x12, vocabolario 4352) e'
+   documentata anche dal pacchetto maia3-js 0.2.0 (MIT,
+   Copyright (c) 2026 Cem Unuvar); il codice di integrazione in
+   js/maia.js e' stato scritto per questa app.
+
+----------------------------------------------------------------------
+6. ONNX Runtime Web 1.20.1 (runtime di inferenza, scaricato al primo uso)
+   File: nessun file nel pacchetto; al primo uso l'app scarica
+         ort.wasm.min.js, ort-wasm-simd-threaded.mjs e
+         ort-wasm-simd-threaded.wasm (11.319.676 byte totali) da
+         https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/
+         e li conserva nella Cache Storage del browser.
+   Licenza: MIT
+   Copyright (c) Microsoft Corporation
+
+   Il permesso e' concesso gratuitamente a chiunque ottenga una
+   copia del software di usarlo, copiarlo, modificarlo, fonderlo,
+   pubblicarlo, distribuirlo, sublicenziarlo e/o venderlo, a
+   condizione che l'avviso di copyright e questo avviso di permesso
+   siano inclusi in tutte le copie o parti sostanziali.
+   IL SOFTWARE E' FORNITO "COSI' COM'E'", SENZA GARANZIE DI ALCUN
+   TIPO. In nessun caso gli autori saranno responsabili per danni
+   derivanti dall'uso del software.
+   Progetto: https://github.com/microsoft/onnxruntime

@@ -691,7 +691,9 @@
         analysisMs: [300, 1000, 2000, 5000, 10000].indexOf(settings.analysisMs) >= 0
           ? settings.analysisMs : 300,
         engineMaxMs: [1000, 3000, 5000, 10000].indexOf(settings.engineMaxMs) >= 0
-          ? settings.engineMaxMs : 3000
+          ? settings.engineMaxMs : 3000,
+        maiaElo: Math.min(2600, Math.max(600,
+          Math.round(clampInt(settings.maiaElo, 600, 2600, 1500) / 100) * 100))
       },
       profile: {
         puzzleRating: clampInt(profile.puzzleRating, 400, 3000, 1300),

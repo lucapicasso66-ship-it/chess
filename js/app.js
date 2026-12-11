@@ -240,7 +240,7 @@ function slimGrade(graded) {
 
 /* ---------- stato ---------- */
 function fallbackDefault() {
-  return { version: 1, settings: { theme: { board: 'verde', pieces: 'classico' }, uiTheme: 'auto', boardTheme: 'verde', sound: true, vibrate: true, coords: true, level: 1300, sessionMin: 15, autoQueen: false, antiBlunder: true, analysisMs: 300, engineMaxMs: 3000 },
+  return { version: 1, settings: { theme: { board: 'verde', pieces: 'classico' }, uiTheme: 'auto', boardTheme: 'verde', sound: true, vibrate: true, coords: true, level: 1300, sessionMin: 15, autoQueen: false, antiBlunder: true, analysisMs: 300, engineMaxMs: 3000, maiaElo: 1500 },
     profile: { puzzleRating: 1300, themeRatings: {}, sessions: 0, lastDay: null, streak: 0 },
     games: [], puzzles: { attempts: 0, solved: 0, byTheme: {}, review: [], seen: {} },
     openings: { progress: {} }, endgames: { done: {} }, mistakes: [],
@@ -286,6 +286,7 @@ function repairState(st) {
   st.importUsernames.lichess = String(st.importUsernames.lichess || '').slice(0,40);
   s.analysisMs = [300, 1000, 2000, 5000, 10000].indexOf(s.analysisMs) >= 0 ? s.analysisMs : 300;
   s.engineMaxMs = [1000, 3000, 5000, 10000].indexOf(s.engineMaxMs) >= 0 ? s.engineMaxMs : 3000;
+  s.maiaElo = clamp(Math.round(numOr(s.maiaElo, 1500) / 100) * 100, 600, 2600);
   ['sound', 'vibrate', 'coords', 'autoQueen', 'antiBlunder'].forEach(function (k) { s[k] = !!s[k]; });
   var pr = st.profile;
   pr.puzzleRating = clamp(Math.round(numOr(pr.puzzleRating, 1300)), 400, 3200);
@@ -1167,6 +1168,151 @@ function bestMoveFull(fen, ms) {
   }
   return bestMove(fen, 2800).then(function (uci) {
     return uci ? { uci: uci, degraded: true, engine: 'fallback' } : null;
+  });
+}
+/* ---------- Maia umano: modello neurale human-like (CC.maia) ----------
+   Contratto: CC.maia {status(), download(onProgress), predict(fen,selfElo,oppoElo)
+   -> {uci, top, wdl}, isCached()}. Il modulo js/maia.js si carica lazy al
+   primo uso; il modello (~22 MB) si scarica una volta e poi resta in cache
+   per l'offline. Se Maia non c'è o fallisce, lo diciamo: mai Stockfish
+   spacciato per Maia. */
+function validMaiaElo(elo) {
+  return clamp(Math.round(numOr(Number(elo), 1500) / 100) * 100, 600, 2600);
+}
+var maiaScriptPromise = null;
+function loadMaiaModule() {
+  if (CC.maia && CC.maia.predict) return Promise.resolve(CC.maia);
+  if (maiaScriptPromise) return maiaScriptPromise;
+  maiaScriptPromise = new Promise(function (resolve, reject) {
+    var sc = document.createElement('script');
+    sc.src = 'js/maia.js';
+    sc.onload = function () {
+      if (CC.maia && CC.maia.predict) resolve(CC.maia);
+      else { maiaScriptPromise = null; reject(new Error('Modulo Maia caricato ma incompleto')); }
+    };
+    sc.onerror = function () {
+      maiaScriptPromise = null;
+      reject(new Error('Modulo Maia non disponibile in questa build'));
+    };
+    document.head.appendChild(sc);
+  });
+  return maiaScriptPromise;
+}
+function maiaProgressPct(p) {
+  var v = null;
+  if (typeof p === 'number') v = p;
+  else if (isObj(p)) {
+    if (typeof p.percent === 'number') v = p.percent;
+    else if (typeof p.progress === 'number') v = p.progress;
+    else if (typeof p.loaded === 'number' && typeof p.total === 'number' && p.total > 0) v = p.loaded / p.total;
+    else if (typeof p.ratio === 'number') v = p.ratio;
+  }
+  if (v == null || !isFinite(v)) return null;
+  if (v > 1) v = v / 100;
+  return clamp(Math.round(v * 100), 0, 100);
+}
+function maiaCached(api) {
+  /* isCached/status possono essere sincroni o Promise: normalizza. */
+  var checks = [];
+  try { if (api && api.isCached) checks.push(Promise.resolve(api.isCached())); } catch (e) {}
+  try { if (api && api.status) checks.push(Promise.resolve(api.status())); } catch (e) {}
+  if (!checks.length) return Promise.resolve(false);
+  return Promise.all(checks.map(function (p) { return p.catch(function () { return null; }); }))
+    .then(function (vals) {
+      return vals.some(function (v) {
+        if (v === true) return true;
+        /* Attenzione: 'not-downloaded' contiene 'downloaded': match ancorato. */
+        var readyRe = /^(cached|ready|downloaded|pronto|offline|complete|done)$/i;
+        if (typeof v === 'string') return readyRe.test(v.trim());
+        if (isObj(v)) return !!(v.cached || v.downloaded || v.ready || v.isCached ||
+          readyRe.test(String(v.state || v.status || '').trim()));
+        return false;
+      });
+    });
+}
+function downloadMaia(onProgress) {
+  return loadMaiaModule().then(function (api) {
+    if (!api.download) throw new Error('Download Maia non disponibile');
+    return Promise.resolve(api.download(function (p) {
+      var pct = maiaProgressPct(p);
+      if (onProgress && pct != null) onProgress(pct);
+    })).then(function () { return api; });
+  });
+}
+function ensureMaiaReady(onProgress) {
+  return loadMaiaModule().then(function (api) {
+    return maiaCached(api).then(function (cached) {
+      if (cached) return api;
+      return downloadMaia(onProgress);
+    });
+  });
+}
+function normalizeMaiaTop(top, fen) {
+  var out = [], seen = {};
+  (Array.isArray(top) ? top : []).forEach(function (t) {
+    var uci = null, prob = null;
+    if (typeof t === 'string') uci = t;
+    else if (Array.isArray(t)) { uci = t[0]; prob = t[1]; }
+    else if (isObj(t)) {
+      uci = t.uci || t.move || t.san || null;
+      prob = t.prob != null ? t.prob : (t.p != null ? t.p :
+        (t.probability != null ? t.probability : t.percent));
+    }
+    uci = String(uci || '').toLowerCase();
+    if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci) || seen[uci]) return;
+    var c = tryChess(fen); if (!c) return;
+    var mv;
+    try { mv = applyUci(c, uci); } catch (e) { return; }
+    seen[uci] = true;
+    prob = Number(prob);
+    if (!isFinite(prob) || prob < 0) prob = 0;
+    if (prob > 1) prob = prob / 100;
+    out.push({ uci: uci, prob: prob, san: sanIt(mv.san) });
+  });
+  out.sort(function (a, b) { return b.prob - a.prob; });
+  return out;
+}
+function normalizeMaiaWdl(wdl) {
+  if (!wdl) return null;
+  var w, d, l;
+  if (Array.isArray(wdl)) { w = wdl[0]; d = wdl[1]; l = wdl[2]; }
+  else if (isObj(wdl)) {
+    w = wdl.w != null ? wdl.w : wdl.win;
+    d = wdl.d != null ? wdl.d : wdl.draw;
+    l = wdl.l != null ? wdl.l : wdl.loss;
+  }
+  w = Number(w); d = Number(d); l = Number(l);
+  if (![w, d, l].every(function (x) { return isFinite(x) && x >= 0; })) return null;
+  var sum = w + d + l;
+  if (sum <= 0) return null;
+  return { w: w / sum, d: d / sum, l: l / sum };
+}
+/* Campionamento umano: si pesca dalla distribuzione di Maia (temperatura
+   0,9, leggermente più decisa dell'originale) invece di giocare sempre la
+   mossa più probabile: a parità di livello, Maia varia come un umano. */
+function sampleMaiaMove(pred, fen) {
+  if (!pred) return null;
+  var top = normalizeMaiaTop(pred.top, fen);
+  if (!top.length && pred.uci) top = normalizeMaiaTop([{ uci: pred.uci, prob: 1 }], fen);
+  if (!top.length) return null;
+  var pool = top.slice(0, 8);
+  var weights = pool.map(function (t) { return Math.pow(Math.max(t.prob, 0.0001), 1 / 0.9); });
+  var total = weights.reduce(function (s, x) { return s + x; }, 0);
+  var r = Math.random() * total, chosen = pool[0];
+  for (var i = 0; i < pool.length; i++) {
+    r -= weights[i];
+    if (r <= 0) { chosen = pool[i]; break; }
+  }
+  return { uci: chosen.uci, san: chosen.san, prob: chosen.prob,
+    top: top.slice(0, 3), wdl: normalizeMaiaWdl(pred.wdl) };
+}
+function maiaPredictMove(fen, selfElo, oppoElo, onProgress) {
+  return ensureMaiaReady(onProgress).then(function (api) {
+    return Promise.resolve(api.predict(fen, validMaiaElo(selfElo), validMaiaElo(oppoElo)));
+  }).then(function (pred) {
+    var sampled = sampleMaiaMove(pred, fen);
+    if (!sampled) throw new Error('Maia non ha proposto una mossa valida');
+    return sampled;
   });
 }
 function pvSanList(fen, pv, max) {
@@ -4400,12 +4546,122 @@ function screenLive(view, arg) {
 }
 
 
+/* ---------- MAIA UMANO: card in Gioca ---------- */
+function maiaCardHtml(sel) {
+  return '<div class="card maia-card"><h3 style="margin-top:0">🧠 Maia umano</h3>' +
+    '<p class="muted">Non Stockfish indebolito: una rete neurale addestrata su partite umane ' +
+    'che gioca <strong>come un umano</strong> al livello scelto, errori compresi. ' +
+    'La pagella finale resta di Stockfish.</p>' +
+    '<label class="field"><span>Livello Maia: <strong id="g-maia-label">' + sel.maiaElo + '</strong> ' +
+    '<span class="muted small">(umano stimato, 600–2600)</span></span>' +
+    '<input type="range" id="g-maia-elo" min="600" max="2600" step="100" value="' + sel.maiaElo + '"></label>' +
+    '<label class="field"><span>Colore</span></label><div class="seg" id="g-maia-color">' +
+    '<button type="button" data-v="w" class="on">♔ Bianco</button><button type="button" data-v="random">Casuale</button><button type="button" data-v="b">♚ Nero</button></div>' +
+    '<label class="field"><span>Modalità</span></label><div class="seg" id="g-maia-mode">' +
+    '<button type="button" data-v="allenamento" class="on">Allenamento con aiuti</button>' +
+    '<button type="button" data-v="seria">Seria, senza aiuti</button></div>' +
+    '<p class="muted small" id="g-maia-desc">Allenamento: consigli, anti-blunder, probabilità delle mosse umane ' +
+    'che Maia sta considerando e valutazione umana W/D/L.</p>' +
+    '<p class="muted small" id="g-maia-status">Controllo il modello Maia…</p>' +
+    '<div class="progress maia-progress" id="g-maia-progress" hidden><i style="width:0%"></i></div>' +
+    '<button class="btn primary block" id="g-maia-start" style="margin-top:12px">🧠 Gioca contro Maia ' + sel.maiaElo + '</button></div>';
+}
+function bindMaiaCard(view, sel) {
+  var statusEl = $('#g-maia-status', view), startBtn = $('#g-maia-start', view);
+  var progEl = $('#g-maia-progress', view), progBar = progEl ? progEl.querySelector('i') : null;
+  var cached = null, busy = false;
+  function setStatus(text) { if (statusEl) statusEl.textContent = text; }
+  function refreshStartLabel() {
+    if (!startBtn || busy) return;
+    startBtn.textContent = cached
+      ? '🧠 Gioca contro Maia ' + sel.maiaElo
+      : '⬇ Scarica Maia (~22 MB) e gioca';
+  }
+  function refreshStatus() {
+    loadMaiaModule().then(function (api) { return maiaCached(api); })
+      .then(function (isCached) {
+        cached = isCached;
+        setStatus(cached
+          ? '✓ Modello Maia già scaricato: gioca anche offline.'
+          : 'Primo uso: scarico il modello (~22 MB, meglio in Wi-Fi). Dopo resta sul telefono e funziona offline.');
+        refreshStartLabel();
+      })
+      .catch(function (e) {
+        cached = false;
+        setStatus('⚠ ' + (e && e.message ? e.message : 'Maia non disponibile') +
+          '. Puoi riprovare: senza modello non parto, e non uso Stockfish al suo posto.');
+        refreshStartLabel();
+      });
+  }
+  var eloInput = $('#g-maia-elo', view);
+  if (eloInput) eloInput.oninput = function (e) {
+    sel.maiaElo = validMaiaElo(Number(e.target.value));
+    var lab = $('#g-maia-label', view); if (lab) lab.textContent = sel.maiaElo;
+    settings().maiaElo = sel.maiaElo; save();
+    refreshStartLabel();
+  };
+  function segMaia(id, key, after) {
+    $$('#' + id + ' button', view).forEach(function (b) {
+      b.onclick = function () {
+        sel[key] = b.dataset.v;
+        $$('#' + id + ' button', view).forEach(function (x) {
+          x.classList.toggle('on', x === b);
+          x.setAttribute('aria-pressed', String(x === b));
+        });
+        if (after) after();
+      };
+    });
+  }
+  segMaia('g-maia-color', 'maiaColor');
+  segMaia('g-maia-mode', 'maiaMode', function () {
+    var d = $('#g-maia-desc', view);
+    if (d) d.textContent = sel.maiaMode === 'seria'
+      ? 'Seria: nessun consiglio e nessuna probabilità fino alla fine. Pagella Stockfish a partita finita.'
+      : 'Allenamento: consigli, anti-blunder, probabilità delle mosse umane che Maia sta considerando e valutazione umana W/D/L.';
+  });
+  if (startBtn) startBtn.onclick = function () {
+    if (busy) return;
+    busy = true; startBtn.disabled = true;
+    var color = sel.maiaColor === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : sel.maiaColor;
+    var elo = validMaiaElo(sel.maiaElo);
+    settings().maiaElo = elo; save(true);
+    if (!cached) {
+      setStatus('Scarico il modello Maia (~22 MB)…');
+      if (progEl) progEl.hidden = false;
+      startBtn.textContent = '⬇ Download Maia…';
+    }
+    ensureMaiaReady(function (pct) {
+      if (progBar) progBar.style.width = pct + '%';
+      setStatus('Scarico il modello Maia… ' + pct + '%');
+      startBtn.textContent = '⬇ Download Maia… ' + pct + '%';
+    }).then(function () {
+      cached = true;
+      /* Id codificato maia<elo>-…: maia/maiaElo/botName non sopravvivono
+         al sanitize dello store, l'id sì (stesso trucco di bot e Max). */
+      var game = { id: 'maia' + elo + '-' + uid(), playerColor: color, level: elo,
+        mode: sel.maiaMode, tc: 'nessuno', fen: null, startFen: null, pgn: '', movesUci: [],
+        clocks: null, hintsUsed: 0, startedAt: now(), orientation: color,
+        maia: true, maiaElo: elo, botName: 'Maia ' + elo };
+      state.currentGame = game; save(true);
+      renderGame(view, game);
+    }).catch(function (e) {
+      busy = false; startBtn.disabled = false;
+      if (progEl) progEl.hidden = true;
+      setStatus('⚠ Download Maia non riuscito: ' + (e && e.message ? e.message : 'errore di rete') +
+        '. Controlla la connessione e riprova: la partita non è partita.');
+      toast('Maia non scaricata: riprova con connessione attiva.');
+      refreshStartLabel();
+    });
+  };
+  refreshStatus();
+}
 function screenGioca(view, arg) {
   if (arg && arg.resume && state.currentGame) { renderGame(view, state.currentGame); return; }
   if (arg && arg.fromFen) { renderGame(view, arg.fromFen); return; }
   var s = settings();
   var sel = { color: 'w', level: clamp(Math.round(numOr(s.level, 1300)), 600, 2800), tc: 'nessuno', mode: 'allenamento',
-    maxMs: validEngineMaxMs(s.engineMaxMs), maxColor: 'w', maxMode: 'seria' };
+    maxMs: validEngineMaxMs(s.engineMaxMs), maxColor: 'w', maxMode: 'seria',
+    maiaElo: validMaiaElo(s.maiaElo), maiaColor: 'w', maiaMode: 'allenamento' };
   view.innerHTML = header('Gioca', 'Contro il motore, offline. In allenamento hai consigli e avvisi; in partita seria, nessun aiuto fino alla fine.') +
     '<div class="card"><h3 style="margin-top:0">👥 Con un amico (link)</h3>' +
     '<p class="muted">Partita a turni senza server: fai una mossa e manda il link aggiornato su WhatsApp. Funziona Android e iOS.</p>' +
@@ -4430,6 +4686,7 @@ function screenGioca(view, arg) {
     '<p class="muted small" id="g-max-desc">Seria: nessun consiglio, nessuna valutazione fino alla fine. ' +
     'In allenamento hai eval profonda (2 s), linea migliore e anti-blunder.</p>' +
     '<button class="btn primary block" id="g-max-start" style="margin-top:12px">🔥 Sfida Stockfish 19 Max</button></div>' +
+    maiaCardHtml(sel) +
     botLadderHtml() +
     (state.currentGame ? '<div class="card"><h3 style="margin-top:0">Hai una partita in corso</h3><div class="grid2"><button class="btn primary" id="g-resume">Riprendi</button><button class="btn danger" id="g-discard">Scarta e ricomincia</button></div></div>' : '') +
     '<div class="card"><label class="field"><span>Colore</span></label><div class="seg" id="g-color">' +
@@ -4450,6 +4707,7 @@ function screenGioca(view, arg) {
   $('#g-friend', view).onclick = function () { go('amico'); };
   $('#g-live', view).onclick = function () { go('live'); };
   bindBotLadder(view);
+  bindMaiaCard(view, sel);
   seg('g-color', 'color'); seg('g-tc', 'tc');
   seg('g-mode', 'mode', function () {
     $('#g-mode-desc').textContent = sel.mode === 'seria'
@@ -4531,6 +4789,20 @@ function renderGame(view, game) {
     game.engineMaxMs = validEngineMaxMs(game.engineMaxMs || settings().engineMaxMs);
     game.botName = game.botName || 'Stockfish 19 Max';
   }
+  if (!game.maia && typeof game.id === 'string') {
+    var maiaMatch = game.id.match(/^maia(600|700|800|900|1000|1100|1200|1300|1400|1500|1600|1700|1800|1900|2000|2100|2200|2300|2400|2500|2600)-/);
+    if (maiaMatch) {
+      game.maia = true;
+      game.maiaElo = Number(maiaMatch[1]);
+      game.botName = 'Maia ' + game.maiaElo;
+      game.level = game.maiaElo;
+    }
+  }
+  if (game.maia) {
+    game.maiaElo = validMaiaElo(game.maiaElo || game.level || settings().maiaElo);
+    game.botName = game.botName || ('Maia ' + game.maiaElo);
+    game.level = game.maiaElo;
+  }
   if (!Array.isArray(game.movesUci)) game.movesUci = [];
   /* Partita da FEN: la posizione iniziale va salvata e rigiocata da li'. */
   if (!game.startFen && game.fromFenStart) game.startFen = game.fromFenStart;
@@ -4548,6 +4820,7 @@ function renderGame(view, game) {
   var over = false, busy = false, hintLevel = 0, evalToken = 0, hintBusy = false;
   var evalMax = training && !!game.engineMax;
   var lastEngineInfo = '';
+  var maiaInfoHtml = '';
   var clocks = game.clocks ? { w: clamp(game.clocks.w, 0, 3600000), b: clamp(game.clocks.b, 0, 3600000) } : null;
   var lastTick = now();
   var resumeFlagLoser = null;
@@ -4572,6 +4845,7 @@ function renderGame(view, game) {
     '<div class="player-row"><span class="player-name" id="my-name"></span><span class="clock" id="clock-me">∞</span></div>' +
     '<div id="game-msg" class="feedback"></div>' +
     (training ? '<div id="eval-line" class="feedback eval-line" style="display:none"></div>' : '') +
+    (training && game.maia ? '<div id="maia-line" class="feedback maia-line" style="display:none"></div>' : '') +
     '<div class="controls">' +
     (training ? '<button class="btn" id="btn-hint">💡 Consiglio</button><button class="btn" id="btn-undo">↩ Annulla</button>' +
       '<button class="btn' + (evalMax ? ' primary' : '') + '" id="btn-eval-max" aria-pressed="' + evalMax + '">🔥 Eval max</button>' : '') +
@@ -4695,6 +4969,12 @@ function renderGame(view, game) {
     }).catch(function () {});
   }
   function say(html, cls) { if (!ct.alive() || !msg) return; msg.className = 'feedback ' + (cls || ''); msg.innerHTML = html; }
+  function renderMaiaInfo() {
+    var box = $('#maia-line', view);
+    if (!box) return;
+    if (training && maiaInfoHtml) { box.style.display = ''; box.innerHTML = maiaInfoHtml; }
+    else box.style.display = 'none';
+  }
   function statusText() {
     if (over) return;
     say(chess.turn() === game.playerColor
@@ -4702,6 +4982,7 @@ function renderGame(view, game) {
         (lastEngineInfo ? '<br><span class="muted small">' + esc(lastEngineInfo) + '</span>' : '')
       : '<div class="fb-title"><span class="spin"></span> ' +
         (game.engineMax ? 'Stockfish Max calcola a piena forza (' + (game.engineMaxMs / 1000) + ' s)…'
+          : game.maia ? esc(game.botName) + ' pensa come un umano…'
           : 'Il motore pensa…') + '</div>' +
         (lastEngineInfo ? '<span class="muted small">' + esc(lastEngineInfo) + '</span>' : ''));
   }
@@ -4762,21 +5043,45 @@ function renderGame(view, game) {
     if (over || chess.turn() === game.playerColor) return;
     busy = true; syncUndo(); statusText(); board.render();
     var started = now(), fenAtStart = chess.fen();
-    var movePromise = game.engineMax
+    var movePromise = game.maia
+      ? maiaPredictMove(fenAtStart, game.maiaElo, settings().level, function (pct) {
+          if (ct.alive() && !over) say('<div class="fb-title"><span class="spin"></span> Scarico il modello Maia… ' + pct + '%</div>');
+        }).then(function (r) { r.maia = true; return r; })
+      : game.engineMax
       ? bestMoveFull(fenAtStart, game.engineMaxMs)
       : bestMove(fenAtStart, game.level, game.botStyle || null)
           .then(function (uci) { return uci ? { uci: uci } : null; });
     movePromise.then(function (res) {
       var uci = res && res.uci;
+      if (game.maia && res && res.maia) {
+        var pctChosen = Math.round((res.prob || 0) * 100);
+        lastEngineInfo = 'Ultima mossa: ' + game.botName + ' ✓' +
+          (training && pctChosen ? ' (scelta umana: ' + res.san + ', ' + pctChosen + '%)' : '');
+        if (training) {
+          var topHtml = (res.top || []).map(function (t) {
+            return '<span class="chip' + (t.uci === res.uci ? ' good' : '') + '">' +
+              esc(t.san) + ' ' + Math.round(t.prob * 100) + '%</span>';
+          }).join(' ');
+          var wdlHtml = res.wdl
+            ? '<br>Valutazione umana per ' + esc(game.botName) + ': vittoria ' +
+              Math.round(res.wdl.w * 100) + '% · patta ' + Math.round(res.wdl.d * 100) +
+              '% · sconfitta ' + Math.round(res.wdl.l * 100) + '%'
+            : '';
+          maiaInfoHtml = '<div class="fb-title">🧠 Mosse umane probabili per ' + esc(game.botName) + '</div>' +
+            topHtml + wdlHtml +
+            '<br><span class="muted small">Ha giocato <strong>' + esc(res.san) + '</strong>: ' +
+            'campionata dalla distribuzione umana, non sempre la più probabile.</span>';
+        }
+      }
       syncEngineLabel();
-      var usedFallback = (res && res.engine === 'fallback') ||
-        (CC.engine && CC.engine.lastEngine && CC.engine.lastEngine() === 'fallback');
+      var usedFallback = !game.maia && ((res && res.engine === 'fallback') ||
+        (CC.engine && CC.engine.lastEngine && CC.engine.lastEngine() === 'fallback'));
       if (usedFallback) {
         var ferr = CC.engine && CC.engine.lastEngineError ? CC.engine.lastEngineError() : null;
         lastEngineInfo = '⚠ Ultima mossa dal motore di riserva, non Stockfish' +
           (ferr ? ' (' + engineErrorText(ferr) + ')' : '') +
           '. Riprovo Stockfish alla prossima mossa.';
-      } else if (!game.engineMax) {
+      } else if (!game.engineMax && !game.maia) {
         lastEngineInfo = 'Ultima mossa: Stockfish ✓';
       }
       if (game.engineMax && res) {
@@ -4802,15 +5107,28 @@ function renderGame(view, game) {
         var opp = game.playerColor === 'w' ? 'b' : 'w';
         if (clocks && TIME_CONTROLS[game.tc]) clocks[opp] += TIME_CONTROLS[game.tc].inc;
         feedback(chess.inCheck() ? 'check' : mv.captured ? 'capture' : 'move');
-        persist(); refresh(mv);
+        persist(); refresh(mv); renderMaiaInfo();
         if (!checkGameEnd()) statusText();
       }, wait);
-    }).catch(function () { busy = false; syncUndo(); if (!over && ct.alive()) say('<div class="fb-title">Motore non disponibile</div>Riprova o annulla la mossa.', 'bad'); });
+    }).catch(function (e) {
+      busy = false; syncUndo();
+      if (over || !ct.alive()) return;
+      if (game.maia) {
+        say('<div class="fb-title">⚠ Maia non disponibile</div>' +
+          esc(e && e.message ? e.message : 'Download o inferenza Maia falliti') +
+          '. Non uso Stockfish al suo posto.' +
+          '<div style="margin-top:10px"><button class="btn primary" id="maia-retry">↻ Riprova Maia</button></div>', 'bad');
+        var rb = $('#maia-retry', view);
+        if (rb) rb.onclick = function () { if (!over && ct.alive()) engineTurn(); };
+      } else {
+        say('<div class="fb-title">Motore non disponibile</div>Riprova o annulla la mossa.', 'bad');
+      }
+    });
   }
   function checkGameEnd() {
     if (chess.isCheckmate()) {
       var winner = chess.turn() === 'w' ? 'b' : 'w';
-      finish(winner === 'w' ? '1-0' : '0-1', winner === game.playerColor ? 'Scacco matto: hai vinto! 🏆' : 'Scacco matto: ha vinto il motore.');
+      finish(winner === 'w' ? '1-0' : '0-1', winner === game.playerColor ? 'Scacco matto: hai vinto! 🏆' : 'Scacco matto: ha vinto ' + (game.botName || 'il motore') + '.');
       return true;
     }
     if (chess.isStalemate()) { finish('1/2-1/2', 'Stallo: patta.'); return true; }
@@ -4828,7 +5146,8 @@ function renderGame(view, game) {
       mode: game.mode, result: result, startFen: startFenOf(game), fromFenStart: startFenOf(game), pgn: '',
       movesUci: chess.history({ verbose: true }).map(moveUci),
       grade: null, opening: null, hintsUsed: game.hintsUsed || 0, botId: game.botId || null, botName: game.botName || null, botStyle: game.botStyle || null,
-      engineMax: !!game.engineMax, engineMaxMs: game.engineMax ? game.engineMaxMs : null };
+      engineMax: !!game.engineMax, engineMaxMs: game.engineMax ? game.engineMaxMs : null,
+      maia: !!game.maia, maiaElo: game.maia ? game.maiaElo : null };
     saved.pgn = pgnOfGame(saved);
     if (CC.store && CC.store.addGame) { try { CC.store.addGame(state, saved); } catch (e) { state.games.push(saved); } }
     else state.games.push(saved);
@@ -4850,12 +5169,20 @@ function renderGame(view, game) {
     say('<div class="fb-title">' + esc(text) + '</div>Risultato: ' + esc(result) + botMsg +
       '<div class="grid2" style="margin-top:12px"><button class="btn primary" id="end-analyze">Analizza con voto</button>' +
       '<button class="btn" id="end-new">Nuova partita</button></div>' +
-      ((game.botId || game.engineMax) ? '<button class="btn block" id="end-rematch" style="margin-top:8px">↻ Rivincita contro ' + esc(game.botName || 'il bot') + '</button>' : ''),
+      ((game.botId || game.engineMax || game.maia) ? '<button class="btn block" id="end-rematch" style="margin-top:8px">↻ Rivincita contro ' + esc(game.botName || 'il bot') + '</button>' : ''),
       result === '1/2-1/2' ? 'warn' : 'good');
     var ea = $('#end-analyze', view), en = $('#end-new', view), er = $('#end-rematch', view);
     if (ea) ea.onclick = function () { go('analisi', { game: saved }); };
     if (en) en.onclick = function () { go('gioca'); };
     if (er) er.onclick = function () {
+      if (game.maia) {
+        var mcolor = game.playerColor === 'w' ? 'b' : 'w';
+        var mg = { id: 'maia' + game.maiaElo + '-' + uid(), playerColor: mcolor, level: game.maiaElo,
+          mode: game.mode, tc: 'nessuno', fen: null, startFen: null, pgn: '', movesUci: [],
+          clocks: null, hintsUsed: 0, startedAt: now(), orientation: mcolor,
+          maia: true, maiaElo: game.maiaElo, botName: 'Maia ' + game.maiaElo };
+        state.currentGame = mg; save(true); renderGame(view, mg); return;
+      }
       if (game.engineMax) {
         var color = game.playerColor === 'w' ? 'b' : 'w';
         var ng = { id: 'max' + game.engineMaxMs + '-' + uid(), playerColor: color, level: 2800,

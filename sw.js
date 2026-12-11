@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+063521001784';
+var APP_VERSION = '1.0.0+0fbbce58c135';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -45,6 +45,7 @@ var PRECACHE = [
   './js/engine.js',
   './js/coach.js',
   './js/store.js',
+  './js/maia.js',
   './data/content.js',
   './data/puzzles.js',
   './data/study.js',
@@ -190,7 +191,8 @@ self.addEventListener('activate', function (event) {
       return Promise.all(keys.map(function (key) {
         /* Cancella SOLO le nostre cache vecchie: altre app sullo stesso
          * origin devono conservare le loro. */
-        var ours = key.indexOf(CACHE_PREFIX) === 0;
+        var ours = key.indexOf(CACHE_PREFIX) === 0 &&
+          key.indexOf('maia3-') !== 0;
         return (ours && key !== CACHE) ? caches.delete(key) : null;
       }));
     }).then(function () {

@@ -1,0 +1,536 @@
+/* Scacchi Coach - maia.js
+ * Maia-3 5M (fp16) nel browser con ONNX Runtime Web (WASM, 1 thread).
+ *
+ * Modello e runtime NON sono nel repository: al primo uso vengono
+ * scaricati (circa 21,5 MB totali) e salvati in Cache Storage, cosi'
+ * dalle volte successive Maia funziona offline. Il caricamento e'
+ * pigro: niente viene scaricato finche' download()/predict() non
+ * vengono chiamati.
+ *
+ * Contratto del modello (export fp16 bqrio/maia3-onnx dei pesi
+ * ufficiali CSSLab Maia3-5M, licenza AGPL-3.0):
+ *   tokens    float32 [1,64,12]  posizione corrente, one-hot pezzi
+ *   elo_self  float32 [1]        Elo di chi muove
+ *   elo_oppo  float32 [1]        Elo dell'avversario
+ *   logits_move  float32 [1,4352] policy sul vocabolario Maia3
+ *   logits_value float32 [1,3]    [sconfitta, patta, vittoria]
+ * Gli Elo sono float32: nessun BigInt64Array, quindi niente problema
+ * int64 su Safari/WebKit. L'export fp16 replica internamente la
+ * storia di 8 posizioni con la posizione corrente: predict() usa
+ * solo la posizione corrente (limite dichiarato, vedi status()).
+ *
+ * Encoding (specifica Maia3, implementata qui da zero):
+ * - caselle in ordine a1=0..h8=63 (rank*8+file);
+ * - 12 canali [P,N,B,R,Q,K] del Bianco poi del Nero;
+ * - se muove il Nero la scacchiera viene specchiata (colori scambiati
+ *   e traverse ribaltate) e anche le mosse del vocabolario sono nella
+ *   cornice specchiata;
+ * - vocabolario 4352: 0..4095 from*64+to, 4096..4351 promozioni
+ *   32*from_file+4*to_file+promo (q,r,b,n) da traversa 7 a 8.
+ */
+(function (root) {
+  'use strict';
+
+  var MODEL = {
+    name: 'Maia3-5M fp16',
+    url: 'https://huggingface.co/bqrio/maia3-onnx/resolve/main/maia3-5m.fp16.onnx',
+    bytes: 10755531,
+    sha256: 'ca22fc3031975932e693f9758149302efc177749165443ed52de828add8864fa'
+  };
+  var ORT_VERSION = '1.20.1';
+  var ORT_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' +
+    ORT_VERSION + '/dist/';
+  var ASSETS = [
+    { key: 'model', url: MODEL.url, bytes: MODEL.bytes,
+      sha256: MODEL.sha256, type: 'application/octet-stream' },
+    { key: 'ortJs', url: ORT_BASE + 'ort.wasm.min.js', bytes: 49026,
+      sha256: 'e66568724f8848e57cc2a56e4bea3a5b86ce3ff81b2da11eac8ed7ab02b27bd4',
+      type: 'text/javascript' },
+    { key: 'ortMjs', url: ORT_BASE + 'ort-wasm-simd-threaded.mjs',
+      bytes: 24618,
+      sha256: '745eb7c0ce6f18a6aa521971b2877babc7ffb27eecb58ab3bc6e5ef4692672e8',
+      type: 'text/javascript' },
+    { key: 'ortWasm', url: ORT_BASE + 'ort-wasm-simd-threaded.wasm',
+      bytes: 11246032,
+      sha256: '207d02be4591c156b0a98f024f3d58005b5b04c92274d759fb390338c63559ea',
+      type: 'application/wasm' }
+  ];
+  var TOTAL_BYTES = ASSETS.reduce(function (a, x) { return a + x.bytes; }, 0);
+  /* Nome cache fuori dal prefisso 'scacchi-coach-': l'activate del
+   * service worker cancella le vecchie cache dell'app a ogni update,
+   * e il modello da 21 MB non deve essere riscaricato per questo. */
+  var CACHE_NAME = 'maia3-5m-assets-v1';
+  var FILES = 'abcdefgh';
+  var PIECE_CHANNEL = { p: 0, n: 1, b: 2, r: 3, q: 4, k: 5 };
+  var PROMOS = ['q', 'r', 'b', 'n'];
+
+  var state = {
+    phase: 'idle', /* idle|downloading|loading|ready|error */
+    cached: null,  /* null = non ancora controllato */
+    loaded: false,
+    progress: 0,
+    error: null,
+    provider: null
+  };
+  var session = null;
+  var ortRef = null;
+  var downloadPromise = null;
+  var loadPromise = null;
+  var memoryAssets = {}; /* fallback senza Cache Storage */
+
+  function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }
+  function isNum(x) { return typeof x === 'number' && isFinite(x); }
+
+  /* ---------------- encoding / vocabolario ---------------- */
+
+  function squareName(sq) { return FILES[sq & 7] + ((sq >> 3) + 1); }
+
+  function moveIndex(uci) {
+    if (!uci || uci.length < 4) return -1;
+    var fromFile = FILES.indexOf(uci[0]);
+    var fromRank = uci.charCodeAt(1) - 49;
+    var toFile = FILES.indexOf(uci[2]);
+    var toRank = uci.charCodeAt(3) - 49;
+    if (fromFile < 0 || toFile < 0 || fromRank < 0 || fromRank > 7 ||
+        toRank < 0 || toRank > 7) return -1;
+    if (uci.length >= 5) {
+      var promo = PROMOS.indexOf(uci[4]);
+      if (promo < 0 || fromRank !== 6 || toRank !== 7) return -1;
+      return 4096 + 32 * fromFile + 4 * toFile + promo;
+    }
+    return (fromRank * 8 + fromFile) * 64 + (toRank * 8 + toFile);
+  }
+
+  function indexMove(index) {
+    if (!isNum(index) || index < 0 || index >= 4352) return null;
+    index = Math.floor(index);
+    if (index < 4096) {
+      return squareName(Math.floor(index / 64)) + squareName(index % 64);
+    }
+    var rest = index - 4096;
+    var fromFile = Math.floor(rest / 32);
+    var toFile = Math.floor((rest % 32) / 4);
+    return FILES[fromFile] + '7' + FILES[toFile] + '8' + PROMOS[rest % 4];
+  }
+
+  function mirrorUci(uci) {
+    if (!uci || uci.length < 4) return uci;
+    return uci[0] + (9 - Number(uci[1])) + uci[2] +
+      (9 - Number(uci[3])) + uci.slice(4);
+  }
+
+  /* FEN -> Float32Array(64*12). Con Nero al tratto specchia colori e
+   * traverse, come da specifica: il modello vede sempre il Bianco
+   * muovere "in salita". */
+  function encodeFen(fen) {
+    if (typeof fen !== 'string') throw new Error('Maia: FEN mancante');
+    var parts = fen.trim().split(/\s+/);
+    var rows = (parts[0] || '').split('/');
+    if (rows.length !== 8) throw new Error('Maia: FEN non valida');
+    var blackToMove = parts[1] === 'b';
+    var tokens = new Float32Array(64 * 12);
+    for (var ri = 0; ri < 8; ri++) {
+      var rank = 7 - ri; /* traversa 8..1 */
+      var file = 0;
+      var row = rows[ri];
+      for (var ci = 0; ci < row.length; ci++) {
+        var ch = row[ci];
+        if (ch >= '1' && ch <= '8') { file += Number(ch); continue; }
+        var channel = PIECE_CHANNEL[ch.toLowerCase()];
+        if (channel === undefined || file > 7)
+          throw new Error('Maia: FEN non valida');
+        var isWhite = ch === ch.toUpperCase();
+        var outRank = blackToMove ? 7 - rank : rank;
+        var ownBlock = blackToMove ? !isWhite : isWhite;
+        var sq = outRank * 8 + file;
+        tokens[sq * 12 + channel + (ownBlock ? 0 : 6)] = 1;
+        file++;
+      }
+      if (file !== 8) throw new Error('Maia: FEN non valida');
+    }
+    return { tokens: tokens, blackToMove: blackToMove };
+  }
+
+  function legalMoves(fen) {
+    var ChessCtor = root.ChessJS && root.ChessJS.Chess;
+    if (!ChessCtor)
+      throw new Error('Maia: chess.js non caricato (mosse legali)');
+    var chess = new ChessCtor(fen);
+    return chess.moves({ verbose: true }).map(function (m) {
+      return m.from + m.to + (m.promotion || '');
+    });
+  }
+
+  function softmax(values) {
+    var max = -Infinity;
+    for (var i = 0; i < values.length; i++)
+      if (values[i] > max) max = values[i];
+    var out = new Array(values.length);
+    var sum = 0;
+    for (var j = 0; j < values.length; j++) {
+      out[j] = Math.exp(values[j] - max);
+      sum += out[j];
+    }
+    for (var k = 0; k < values.length; k++) out[k] /= sum;
+    return out;
+  }
+
+  /* Logits -> distribuzione sulle sole mosse legali (rinormalizzata). */
+  function policyFromLogits(logits, fen) {
+    if (!logits || logits.length !== 4352)
+      throw new Error('Maia: output policy inatteso');
+    var blackToMove = /\sb\s/.test(' ' + fen + ' ');
+    var legal = legalMoves(fen);
+    if (!legal.length) return [];
+    var scored = legal.map(function (uci) {
+      var lookup = blackToMove ? mirrorUci(uci) : uci;
+      var idx = moveIndex(lookup);
+      return { uci: uci, logit: idx >= 0 ? logits[idx] : -Infinity };
+    });
+    var probs = softmax(scored.map(function (s) { return s.logit; }));
+    scored.forEach(function (s, i) { s.p = probs[i]; delete s.logit; });
+    scored.sort(function (a, b) { return b.p - a.p; });
+    return scored;
+  }
+
+  function wdlFromLogits(logits) {
+    if (!logits || logits.length !== 3)
+      throw new Error('Maia: output valore inatteso');
+    var p = softmax([logits[0], logits[1], logits[2]]);
+    return { loss: p[0], draw: p[1], win: p[2] };
+  }
+
+  /* ---------------- download + cache ---------------- */
+
+  function cacheAvailable() {
+    return typeof caches !== 'undefined' && !!caches.open;
+  }
+
+  function assetRequest(asset) {
+    return new Request(asset.url, { mode: 'cors' });
+  }
+
+  function isCached() {
+    if (Object.keys(memoryAssets).length === ASSETS.length)
+      return Promise.resolve(true);
+    if (!cacheAvailable()) return Promise.resolve(false);
+    return caches.open(CACHE_NAME).then(function (cache) {
+      return Promise.all(ASSETS.map(function (asset) {
+        return cache.match(assetRequest(asset)).then(function (hit) {
+          return !!hit;
+        }, function () { return false; });
+      }));
+    }).then(function (hits) {
+      state.cached = hits.every(Boolean);
+      return state.cached;
+    }).catch(function () { return false; });
+  }
+
+  function sha256Hex(buffer) {
+    if (!root.crypto || !root.crypto.subtle || !root.crypto.subtle.digest)
+      return Promise.resolve(null);
+    return root.crypto.subtle.digest('SHA-256', buffer).then(function (hash) {
+      return Array.prototype.map.call(new Uint8Array(hash), function (b) {
+        return ('0' + b.toString(16)).slice(-2);
+      }).join('');
+    }).catch(function () { return null; });
+  }
+
+  function fetchAsset(asset, report) {
+    return fetch(asset.url, { mode: 'cors' }).then(function (response) {
+      if (!response.ok)
+        throw new Error('Maia: download fallito (' + response.status +
+          ') per ' + asset.key);
+      if (!response.body || !response.body.getReader) {
+        return response.arrayBuffer().then(function (buffer) {
+          report(buffer.byteLength);
+          return buffer;
+        });
+      }
+      var reader = response.body.getReader();
+      var chunks = [];
+      var received = 0;
+      function pump() {
+        return reader.read().then(function (step) {
+          if (step.done) {
+            var out = new Uint8Array(received);
+            var offset = 0;
+            chunks.forEach(function (chunk) {
+              out.set(chunk, offset);
+              offset += chunk.byteLength;
+            });
+            return out.buffer;
+          }
+          chunks.push(step.value);
+          received += step.value.byteLength;
+          report(step.value.byteLength);
+          return pump();
+        });
+      }
+      return pump();
+    }).then(function (buffer) {
+      if (buffer.byteLength !== asset.bytes)
+        throw new Error('Maia: dimensione inattesa per ' + asset.key +
+          ' (' + buffer.byteLength + ' invece di ' + asset.bytes + ')');
+      return sha256Hex(buffer).then(function (hex) {
+        if (hex && hex !== asset.sha256)
+          throw new Error('Maia: hash non corrispondente per ' + asset.key);
+        return buffer;
+      });
+    });
+  }
+
+  function download(onProgress) {
+    if (state.loaded) return Promise.resolve(status());
+    if (downloadPromise) return downloadPromise;
+    state.phase = 'downloading';
+    state.error = null;
+    var done = 0;
+    function report(n) {
+      done += n;
+      state.progress = clamp(done / TOTAL_BYTES, 0, 1);
+      if (typeof onProgress === 'function') {
+        try {
+          onProgress({ loaded: done, total: TOTAL_BYTES,
+            ratio: state.progress });
+        } catch (e) { /* callback UI: mai bloccare il download */ }
+      }
+    }
+    var cachePromise = cacheAvailable()
+      ? caches.open(CACHE_NAME).catch(function () { return null; })
+      : Promise.resolve(null);
+    downloadPromise = cachePromise.then(function (cache) {
+      var chain = Promise.resolve();
+      ASSETS.forEach(function (asset) {
+        chain = chain.then(function () {
+          if (memoryAssets[asset.key]) {
+            report(asset.bytes);
+            return null;
+          }
+          var fromCache = cache
+            ? cache.match(assetRequest(asset)).catch(function () { return null; })
+            : Promise.resolve(null);
+          return fromCache.then(function (hit) {
+            if (hit) {
+              return hit.arrayBuffer().then(function (buffer) {
+                if (buffer.byteLength === asset.bytes) {
+                  memoryAssets[asset.key] = buffer;
+                  report(asset.bytes);
+                  return null;
+                }
+                return fetchAsset(asset, report).then(store);
+              });
+            }
+            return fetchAsset(asset, report).then(store);
+            function store(buffer) {
+              memoryAssets[asset.key] = buffer;
+              if (!cache) return null;
+              return cache.put(assetRequest(asset), new Response(buffer, {
+                headers: { 'Content-Type': asset.type,
+                  'Content-Length': String(buffer.byteLength) }
+              })).catch(function () { /* quota: resta in memoria */ });
+            }
+          });
+        });
+      });
+      return chain;
+    }).then(function () {
+      state.cached = true;
+      state.progress = 1;
+      if (state.phase === 'downloading') state.phase = 'idle';
+      downloadPromise = null;
+      return status();
+    }).catch(function (err) {
+      state.phase = 'error';
+      state.error = String(err && err.message || err);
+      downloadPromise = null;
+      throw err;
+    });
+    return downloadPromise;
+  }
+
+  /* ---------------- runtime + sessione ---------------- */
+
+  function loadOrtScript() {
+    if (root.ort && root.ort.InferenceSession) return Promise.resolve(root.ort);
+    if (typeof document === 'undefined') {
+      /* Node (test): onnxruntime-node se installato, mai nel browser. */
+      try {
+        /* eslint-disable-next-line no-undef */
+        var nodeOrt = require('onnxruntime-node');
+        return Promise.resolve(nodeOrt);
+      } catch (e) {
+        return Promise.reject(new Error(
+          'Maia: ONNX Runtime non disponibile in questo ambiente'));
+      }
+    }
+    var blob = new Blob([memoryAssets.ortJs], { type: 'text/javascript' });
+    var url = URL.createObjectURL(blob);
+    return new Promise(function (resolve, reject) {
+      var script = document.createElement('script');
+      script.src = url;
+      script.onload = function () {
+        URL.revokeObjectURL(url);
+        if (root.ort && root.ort.InferenceSession) resolve(root.ort);
+        else reject(new Error('Maia: ONNX Runtime non inizializzato'));
+      };
+      script.onerror = function () {
+        URL.revokeObjectURL(url);
+        reject(new Error('Maia: caricamento ONNX Runtime fallito'));
+      };
+      document.head.appendChild(script);
+    });
+  }
+
+  function ensureSession(onProgress) {
+    if (session) return Promise.resolve(session);
+    if (loadPromise) return loadPromise;
+    loadPromise = download(onProgress).then(function () {
+      state.phase = 'loading';
+      return loadOrtScript();
+    }).then(function (ort) {
+      ortRef = ort;
+      if (ort.env && ort.env.wasm) {
+        /* 1 thread: GitHub Pages non manda COOP/COEP, niente
+         * SharedArrayBuffer. Niente proxy worker: meno memoria su iOS. */
+        ort.env.wasm.numThreads = 1;
+        ort.env.wasm.proxy = false;
+        if (typeof document !== 'undefined') {
+          ort.env.wasm.wasmPaths = {
+            mjs: URL.createObjectURL(new Blob([memoryAssets.ortMjs],
+              { type: 'text/javascript' })),
+            wasm: URL.createObjectURL(new Blob([memoryAssets.ortWasm],
+              { type: 'application/wasm' }))
+          };
+        }
+      }
+      return ort.InferenceSession.create(memoryAssets.model, {
+        /* Browser: WASM. Node (solo test): provider CPU nativo. */
+        executionProviders: typeof document === 'undefined'
+          ? ['cpu'] : ['wasm'],
+        graphOptimizationLevel: 'all'
+      });
+    }).then(function (created) {
+      session = created;
+      state.loaded = true;
+      state.phase = 'ready';
+      state.provider = typeof document === 'undefined' ? 'cpu' : 'wasm';
+      state.error = null;
+      loadPromise = null;
+      return session;
+    }).catch(function (err) {
+      state.phase = 'error';
+      state.error = String(err && err.message || err);
+      loadPromise = null;
+      throw err;
+    });
+    return loadPromise;
+  }
+
+  function status() {
+    return {
+      state: state.phase,
+      cached: state.cached,
+      loaded: state.loaded,
+      downloading: state.phase === 'downloading',
+      progress: state.progress,
+      error: state.error,
+      provider: state.provider,
+      engine: 'maia3',
+      model: MODEL.name,
+      modelBytes: MODEL.bytes,
+      runtimeBytes: TOTAL_BYTES - MODEL.bytes,
+      totalBytes: TOTAL_BYTES,
+      history: 'current-only',
+      license: 'AGPL-3.0 (pesi Maia3); MIT (ONNX Runtime)'
+    };
+  }
+
+  /* predict(fen, selfElo, oppoElo, opts?)
+   * opts: { temperature (default 1 = campiona come un umano;
+   *         0 = mossa piu' probabile), topK (default 10),
+   *         onProgress } */
+  function predict(fen, selfElo, oppoElo, opts) {
+    opts = opts || {};
+    var self = clamp(isNum(selfElo) ? selfElo : 1500, 400, 3000);
+    var oppo = clamp(isNum(oppoElo) ? oppoElo : self, 400, 3000);
+    var encoded = encodeFen(fen);
+    return ensureSession(opts.onProgress).then(function (sess) {
+      var feeds = {
+        tokens: new ortRef.Tensor('float32', encoded.tokens, [1, 64, 12]),
+        elo_self: new ortRef.Tensor('float32', Float32Array.of(self), [1]),
+        elo_oppo: new ortRef.Tensor('float32', Float32Array.of(oppo), [1])
+      };
+      return sess.run(feeds);
+    }).then(function (outputs) {
+      var policy = policyFromLogits(outputs.logits_move.data, fen);
+      if (!policy.length)
+        throw new Error('Maia: nessuna mossa legale in questa posizione');
+      var temperature = isNum(opts.temperature) ? opts.temperature : 1;
+      var chosen = policy[0];
+      if (temperature > 0) {
+        var weights = policy.map(function (entry) {
+          return Math.pow(entry.p, 1 / temperature);
+        });
+        var sum = weights.reduce(function (a, b) { return a + b; }, 0);
+        var roll = Math.random() * sum;
+        for (var i = 0; i < policy.length; i++) {
+          roll -= weights[i];
+          if (roll <= 0) { chosen = policy[i]; break; }
+        }
+      }
+      var topK = clamp(Math.floor(isNum(opts.topK) ? opts.topK : 10), 1, 50);
+      return {
+        uci: chosen.uci,
+        p: chosen.p,
+        top: policy.slice(0, topK).map(function (entry) {
+          return { uci: entry.uci, p: entry.p };
+        }),
+        wdl: wdlFromLogits(outputs.logits_value.data),
+        engine: 'maia3',
+        selfElo: self,
+        oppoElo: oppo
+      };
+    });
+  }
+
+  root.CC = root.CC || {};
+  root.CC.maia = {
+    status: status,
+    download: download,
+    predict: predict,
+    isCached: isCached,
+    _internals: {
+      encodeFen: encodeFen,
+      moveIndex: moveIndex,
+      indexMove: indexMove,
+      mirrorUci: mirrorUci,
+      policyFromLogits: policyFromLogits,
+      wdlFromLogits: wdlFromLogits,
+      legalMoves: legalMoves,
+      ASSETS: ASSETS,
+      TOTAL_BYTES: TOTAL_BYTES,
+      CACHE_NAME: CACHE_NAME,
+      /* Solo test Node: inietta modello/runtime gia' scaricati. */
+      _setAssets: function (assets) {
+        Object.keys(assets || {}).forEach(function (key) {
+          memoryAssets[key] = assets[key];
+        });
+      },
+      _reset: function () {
+        session = null;
+        loadPromise = null;
+        downloadPromise = null;
+        memoryAssets = {};
+        state.phase = 'idle';
+        state.loaded = false;
+        state.progress = 0;
+        state.error = null;
+        state.provider = null;
+      }
+    }
+  };
+
+  if (typeof module !== 'undefined' && module.exports)
+    module.exports = root.CC.maia;
+})(typeof window !== 'undefined' ? window : globalThis);
