@@ -734,6 +734,7 @@
   var recoveryAttempts = 0;    /* reset automatici dopo fallback sticky */
   var lastRecoveryAt = 0;
   var MAX_RECOVERY_ATTEMPTS = 8;
+  var lastBypassAt = 0;        /* anti-doppio bypass ravvicinato */
 
   function engineError(kind, message) {
     var e = new Error(message);
@@ -776,16 +777,59 @@
     failures = 0;
     recoveryAttempts = 0;
     lastRecoveryAt = 0;
+    lastBypassAt = 0;
     if (engineMode === 'fallback') engineMode = null;
     if (!worker) initPromise = null;
     return engineMode || null;
   }
 
-  function b64ToBlob(b64, type) {
-    var bin = atob(b64);
+  /* Dimensioni attese approssimative della build lite-single
+     corrente (JS ~28 KB, WASM ~1,85 MB): intervalli larghi per non
+     rompere un aggiornamento futuro, abbastanza stretti da scartare
+     copie troncate in cache/quota, che altrimenti falliscono solo
+     con un handshake muto. */
+  var SF_JS_MIN_BYTES = 12000, SF_JS_MAX_BYTES = 250000;
+  var SF_WASM_MIN_BYTES = 900000, SF_WASM_MAX_BYTES = 4000000;
+
+  function b64ToBytes(b64) {
+    var clean = String(b64 || '').replace(/\s+/g, '');
+    if (!clean || clean.length % 4 === 1 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) {
+      throw engineError('fetch-wasm', 'wasm base64 non valido o troncato');
+    }
+    var bin;
+    try { bin = atob(clean); }
+    catch (e) {
+      throw engineError('fetch-wasm', 'wasm base64 non decodificabile');
+    }
     var bytes = new Uint8Array(bin.length);
     for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return new Blob([bytes], { type: type });
+    return bytes;
+  }
+  function validateWasmBytes(bytes) {
+    if (!bytes || bytes.length < SF_WASM_MIN_BYTES ||
+        bytes.length > SF_WASM_MAX_BYTES ||
+        bytes[0] !== 0x00 || bytes[1] !== 0x61 ||
+        bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
+      throw engineError('fetch-wasm',
+        'wasm Stockfish troncato o non valido (' +
+        (bytes ? bytes.length : 0) + ' byte)');
+    }
+    return bytes;
+  }
+  function validateWorkerJs(src) {
+    var text = String(src || '');
+    if (text.length < SF_JS_MIN_BYTES || text.length > SF_JS_MAX_BYTES ||
+        text.indexOf('Stockfish') < 0 ||
+        (text.indexOf('processCommand') < 0 &&
+         text.indexOf('onmessage') < 0)) {
+      throw engineError('fetch-worker',
+        'worker Stockfish troncato o non valido (' + text.length + ' byte)');
+    }
+    return text;
+  }
+  function b64ToBlob(b64, type) {
+    return new Blob([validateWasmBytes(b64ToBytes(b64))], { type: type });
   }
 
   function isGitHubPages() {
@@ -799,63 +843,149 @@
    * (dalla cache del service worker, offline dopo la prima visita),
    * lo decodifichiamo in Blob e passiamo l'URL blob nell'hash del
    * worker, stesso protocollo del single-file. Fuori da *.github.io
-   * questo percorso non viene mai preso. */
-  async function createGitHubPagesWorker() {
-    var resp, b64;
+   * questo percorso normale non viene mai preso. */
+  var SF_JS_URL = 'vendor/stockfish-19-lite-single.js';
+  var SF_WASM_URL = 'vendor/stockfish-19-lite-single.wasm';
+  var SF_WASM_B64_URL = 'vendor/stockfish-19-lite-single.wasm.b64.txt';
+
+  async function fetchEngineAsset(url, asText, bypassCache) {
+    var target = url;
+    var opts = {};
+    if (bypassCache) {
+      target += (url.indexOf('?') >= 0 ? '&' : '?') +
+        'sf-repair=' + Date.now() + '-' +
+        Math.floor(Math.random() * 1000000000);
+      opts.cache = 'no-store';
+    }
+    var timer = null;
     if (typeof AbortController !== 'undefined') {
       var ctrl = new AbortController();
-      var timer = setTimeout(function () { ctrl.abort(); }, 30000);
-      try {
-        resp = await fetch('vendor/stockfish-19-lite-single.wasm.b64.txt',
-                           { signal: ctrl.signal });
-        if (!resp || !resp.ok) {
-          throw engineError('fetch-wasm', 'wasm base64 non disponibile su GitHub Pages');
-        }
-        b64 = (await resp.text()).replace(/\s+/g, '');
-      } catch (e) {
-        if (e && e.engineKind) throw e;
-        if (e && e.name === 'AbortError') {
-          throw engineError('fetch-wasm-timeout', 'download wasm Stockfish troppo lento');
-        }
-        throw engineError('fetch-wasm', String(e && e.message || e));
-      } finally {
-        clearTimeout(timer);
-      }
-    } else {
-      try {
-        resp = await fetch('vendor/stockfish-19-lite-single.wasm.b64.txt');
-        if (!resp || !resp.ok) {
-          throw engineError('fetch-wasm', 'wasm base64 non disponibile su GitHub Pages');
-        }
-        b64 = (await resp.text()).replace(/\s+/g, '');
-      } catch (e) {
-        if (e && e.engineKind) throw e;
-        throw engineError('fetch-wasm', String(e && e.message || e));
-      }
+      opts.signal = ctrl.signal;
+      timer = setTimeout(function () { ctrl.abort(); }, 30000);
     }
-    /* 'AGFzbQ' = base64 di \0asm: controllo rapido anti-404/captive */
-    if (b64.indexOf('AGFzbQ') !== 0) {
-      throw engineError('fetch-wasm', 'wasm base64 non valido');
+    try {
+      var resp = await fetch(target, opts);
+      if (!resp || !resp.ok) {
+        throw engineError('fetch-wasm',
+          'asset Stockfish non disponibile: ' + url +
+          (resp ? ' (HTTP ' + resp.status + ')' : ''));
+      }
+      return asText ? await resp.text() : await resp.arrayBuffer();
+    } catch (e) {
+      if (e && e.engineKind) throw e;
+      if (e && e.name === 'AbortError') {
+        throw engineError('fetch-wasm-timeout',
+          'download Stockfish troppo lento: ' + url);
+      }
+      throw engineError('fetch-wasm', String(e && e.message || e));
+    } finally {
+      if (timer) clearTimeout(timer);
     }
+  }
+
+  async function createGitHubPagesWorker() {
+    var b64 = await fetchEngineAsset(SF_WASM_B64_URL, true, false);
+    /* b64ToBlob valida magic \0asm, decodifica e dimensione: una
+       copia troncata in cache fallisce qui, non in handshake muto. */
     var wasmUrl = URL.createObjectURL(b64ToBlob(b64, 'application/wasm'));
-    return { worker: new Worker('vendor/stockfish-19-lite-single.js#' +
+    return { worker: new Worker(SF_JS_URL + '#' +
                       encodeURIComponent(wasmUrl)), blobs: [wasmUrl] };
   }
 
+  function createEmbeddedWorker() {
+    validateWorkerJs(root.__SF_JS_SRC);
+    var wasmUrl = URL.createObjectURL(
+      b64ToBlob(root.__SF_WASM_B64, 'application/wasm'));
+    var jsUrl = URL.createObjectURL(
+      new Blob([root.__SF_JS_SRC], { type: 'text/javascript' }));
+    return { worker: new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl)),
+             blobs: [wasmUrl, jsUrl] };
+  }
+
   async function createWorker() {
-    if (root.__SF_WASM_B64 && root.__SF_JS_SRC) {
-      /* single-file: wasm e worker da blob, hash = URL del wasm
-         (protocollo stockfish.js) */
-      var wasmUrl = URL.createObjectURL(
-        b64ToBlob(root.__SF_WASM_B64, 'application/wasm'));
-      var jsUrl = URL.createObjectURL(
-        new Blob([root.__SF_JS_SRC], { type: 'text/javascript' }));
-      return { worker: new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl)),
-               blobs: [wasmUrl, jsUrl] };
-    }
+    if (root.__SF_WASM_B64 && root.__SF_JS_SRC) return createEmbeddedWorker();
     if (isGitHubPages()) return createGitHubPagesWorker();
-    return { worker: new Worker('vendor/stockfish-19-lite-single.js'),
-             blobs: [] };
+    return { worker: new Worker(SF_JS_URL), blobs: [] };
+  }
+
+  /* Il SW serve gli asset cache-first con ignoreSearch: query
+     cache-bust e cache:'no-store' da soli NON bypassano una copia
+     corrotta già in Cache Storage. Nel retry di riparazione (solo
+     online) rimuoviamo prima le sole entry del motore dalle nostre
+     cache; il fetch successivo va in rete e il SW rimette in cache
+     le copie buone. Offline non si tocca nulla. */
+  async function purgeEngineCacheEntries() {
+    var cacheStorage = root.caches ||
+      (typeof caches !== 'undefined' ? caches : null);
+    if (!cacheStorage || !cacheStorage.keys || !cacheStorage.open) return;
+    var names = await cacheStorage.keys();
+    await Promise.all(names
+      .filter(function (n) { return /^scacchi-coach-/.test(n); })
+      .map(async function (name) {
+        var cache = await cacheStorage.open(name);
+        var reqs = cache.keys ? await cache.keys() : [];
+        var jobs = [];
+        reqs.forEach(function (req) {
+          var u = String(req && req.url || req || '');
+          if (/\/vendor\/stockfish-19-lite-single\.(?:js|wasm|wasm\.b64\.txt)(?:\?|$)/.test(u)) {
+            jobs.push(cache.delete(req, { ignoreSearch: true }));
+          }
+        });
+        /* Anche se keys() non è disponibile, prova le chiavi canoniche. */
+        [SF_JS_URL, SF_WASM_URL, SF_WASM_B64_URL].forEach(function (u) {
+          jobs.push(cache.delete(u, { ignoreSearch: true }));
+        });
+        await Promise.all(jobs.map(function (j) {
+          return Promise.resolve(j).catch(function () { return false; });
+        }));
+      }));
+  }
+
+  /* Secondo tentativo dopo fetch/handshake fallito: worker JS e
+     WASM freschi da rete (no-store + cache-bust, entry cache motore
+     rimosse), entrambi validati, worker creato da Blob come nel
+     single-file. Su Pages il WASM è il .b64.txt; in locale/PWA si
+     ripiega sul binario .wasm. */
+  async function createBypassWorker() {
+    if (root.__SF_WASM_B64 && root.__SF_JS_SRC) return createEmbeddedWorker();
+    await purgeEngineCacheEntries().catch(function () { /* best effort */ });
+    var jsPromise = fetchEngineAsset(SF_JS_URL, true, true)
+      .then(validateWorkerJs);
+    var wasmPromise = (async function () {
+      var firstErr = null;
+      try {
+        var b64 = await fetchEngineAsset(SF_WASM_B64_URL, true, true);
+        return validateWasmBytes(b64ToBytes(b64));
+      } catch (e) { firstErr = e; }
+      try {
+        var buf = await fetchEngineAsset(SF_WASM_URL, false, true);
+        return validateWasmBytes(new Uint8Array(buf));
+      } catch (e2) {
+        throw engineError('fetch-wasm',
+          'retry bypass cache: wasm non recuperato (' +
+          String(firstErr && firstErr.message || firstErr) + '; ' +
+          String(e2 && e2.message || e2) + ')');
+      }
+    })();
+    var parts = await Promise.all([jsPromise, wasmPromise]);
+    var wasmUrl = URL.createObjectURL(
+      new Blob([parts[1]], { type: 'application/wasm' }));
+    var jsUrl = URL.createObjectURL(
+      new Blob([parts[0]], { type: 'text/javascript' }));
+    return { worker: new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl)),
+             blobs: [wasmUrl, jsUrl] };
+  }
+
+  function canBypassCache() {
+    if (root.__SF_WASM_B64 && root.__SF_JS_SRC) return true;
+    if (typeof fetch === 'undefined') return false;
+    var nav = root.navigator ||
+      (typeof navigator !== 'undefined' ? navigator : null);
+    if (nav && nav.onLine === false) return false;
+    /* ensureStockfish puo' richiamare init() subito: non ripetere
+       download+handshake bypass a pochi secondi di distanza. Un
+       reset esplicito (retry UI) azzera lastBypassAt. */
+    return Date.now() - lastBypassAt >= 30000;
   }
 
   /* Uccide il worker e RIFIUTA tutte le attese handshake pendenti:
@@ -936,6 +1066,55 @@
        il catch di init() (niente doppio conteggio) */
   }
 
+  /* Un singolo tentativo di avvio: crea il worker (percorso normale
+     o bypass cache), handshake uci/isready. Risolve 'stockfish',
+     'cancelled' se terminate() è intervenuto, oppure lancia. */
+  async function attemptInit(gen, bypass) {
+    var created = bypass ? await createBypassWorker() : await createWorker();
+    var w = created.worker;
+    if (gen !== initGen) {
+      /* terminate() mentre scaricavamo gli asset: chiudi SOLO questo
+         worker e i suoi blob, mai quello nuovo di un init successivo. */
+      try { w.terminate(); } catch (e) { /* gia' morto */ }
+      if (typeof URL !== 'undefined' && URL.revokeObjectURL) {
+        created.blobs.forEach(function (u) {
+          try { URL.revokeObjectURL(u); } catch (e) { /* ignora */ }
+        });
+      }
+      return 'cancelled';
+    }
+    worker = w;
+    workerBlobs = created.blobs;
+    /* handler con identita': eventi di un worker vecchio (dopo
+       terminate + nuovo init) vengono ignorati */
+    w.onmessage = function (e) { if (worker === w) onWorkerMessage(e); };
+    w.onerror = function () { if (worker === w) onWorkerError(); };
+    /* Timeout adeguati ma non infiniti: il percorso normale da cache
+       deve rispondere in pochi secondi; il bypass ha appena
+       scaricato e validato gli asset, gli diamo più margine per la
+       compilazione WASM su telefoni lenti. */
+    var uciOk = waitForLine(function (l) { return l.trim() === 'uciok'; },
+                            bypass ? 25000 : 15000);
+    /* Se postMessage lancia in sincrono, l'await non viene raggiunto
+       e killWorker rifiuterebbe uciOk senza handler: il catch vuoto
+       registra un handler, l'await vede comunque il rifiuto. */
+    uciOk.catch(function () {});
+    w.postMessage('uci');
+    await uciOk;
+    if (gen !== initGen) return 'cancelled';
+    w.postMessage('setoption name Hash value 32');
+    w.postMessage('setoption name MultiPV value 1');
+    appliedOpts.hash = 32;
+    appliedOpts.multipv = 1;
+    var ready = waitForLine(function (l) { return l.trim() === 'readyok'; },
+                            bypass ? 15000 : 10000);
+    ready.catch(function () {});
+    w.postMessage('isready');
+    await ready;
+    if (gen !== initGen) return 'cancelled';
+    return 'stockfish';
+  }
+
   function init(opts) {
     if (opts && (opts.force || opts.reset)) {
       /* Retry reale dai retry UI / nuova partita: senza questo, dopo
@@ -952,69 +1131,58 @@
     }
     var gen = initGen;
     initPromise = (async function () {
+      var firstErr = null;
       try {
-        var created = await createWorker();
-        var w = created.worker;
-        if (gen !== initGen) {
-          /* terminate() mentre scaricavamo il wasm base64: chiudi SOLO
-             questo worker e i suoi blob. killWorker() ucciderebbe il
-             worker nuovo eventualmente gia' avviato da un init
-             successivo (race Pages: vecchia fetch, nuovo motore). */
-          try { w.terminate(); } catch (e) { /* gia' morto */ }
-          if (typeof URL !== 'undefined' && URL.revokeObjectURL) {
-            created.blobs.forEach(function (u) {
-              try { URL.revokeObjectURL(u); } catch (e) { /* ignora */ }
-            });
-          }
-          return 'fallback';
-        }
-        worker = w;
-        workerBlobs = created.blobs;
-        /* handler con identita': eventi di un worker vecchio (dopo
-           terminate + nuovo init) vengono ignorati */
-        w.onmessage = function (e) { if (worker === w) onWorkerMessage(e); };
-        w.onerror = function () { if (worker === w) onWorkerError(); };
-        var uciOk = waitForLine(function (l) { return l.trim() === 'uciok'; }, 20000);
-        /* Se postMessage lancia in sincrono, l'await qui sotto non
-           viene mai raggiunto e killWorker rifiuterebbe uciOk senza
-           nessun handler: unhandled rejection. Il catch vuoto
-           registra un handler; l'await continua a vedere il rifiuto
-           originale quando invece ci si arriva. */
-        uciOk.catch(function () {});
-        w.postMessage('uci');
-        await uciOk;
-        w.postMessage('setoption name Hash value 32');
-        w.postMessage('setoption name MultiPV value 1');
-        appliedOpts.hash = 32;
-        appliedOpts.multipv = 1;
-        var ready = waitForLine(function (l) { return l.trim() === 'readyok'; }, 10000);
-        ready.catch(function () {});
-        w.postMessage('isready');
-        await ready;
-        if (gen !== initGen) return 'fallback'; /* terminate() nel mezzo */
-        /* failures NON si azzera all'handshake: due ricerche fallite
-           di fila devono restare due anche se nel mezzo il worker si
-           e' riavviato bene. Si azzera solo a ricerca riuscita
-           (collect) o con terminate() esplicito. */
+        var mode = await attemptInit(gen, false);
+        if (mode === 'cancelled') return 'fallback';
+        /* failures NON si azzera all'handshake normale: due ricerche
+           fallite di fila restano due anche se nel mezzo il worker si
+           e' riavviato bene. Si azzera a ricerca riuscita, terminate()
+           esplicito, o riparazione bypass riuscita qui sotto. */
         engineMode = 'stockfish';
         noteEngine('stockfish');
         return engineMode;
       } catch (err) {
-        /* onerror prima di uciok, timeout, Worker che lancia, o
-           terminate() durante l'handshake: in ogni caso si risolve
-           'fallback' per questa chiamata, mai appesi. */
-        if (gen !== initGen) return 'fallback'; /* terminate ha gia'
-          resettato lo stato: non toccarlo */
+        if (gen !== initGen) return 'fallback';
+        firstErr = err;
         killWorker(err);
-        noteEngine('fallback', err, 'handshake');
-        failures++;
-        /* max 2 tentativi handshake per sessione: al primo guasto la
-           prossima analyze riprova una volta, al secondo si resta sul
-           fallback senza riprovare a ogni analisi */
-        engineMode = failures >= 2 ? 'fallback' : null;
-        initPromise = null;
-        return 'fallback';
       }
+      /* Profilo vecchio con cache WASM/worker troncata: il percorso
+         normale fallisce in handshake/fetch anche con app aggiornata.
+         Un solo retry immediato bypassando la cache (solo online, o
+         single-file embedded): asset freschi validati, worker Blob. */
+      if (canBypassCache()) {
+        lastBypassAt = Date.now();
+        try {
+          var repaired = await attemptInit(gen, true);
+          if (repaired === 'cancelled') return 'fallback';
+          failures = 0; /* riparazione riuscita: guasti precedenti chiusi */
+          engineMode = 'stockfish';
+          noteEngine('stockfish');
+          return engineMode;
+        } catch (err2) {
+          if (gen !== initGen) return 'fallback';
+          killWorker(err2);
+          var combined = engineError(
+            classifyEngineError(err2, 'handshake'),
+            'Stockfish non ha risposto all\'avvio; retry bypass cache fallito: ' +
+            String(err2 && err2.message || err2) +
+            ' (primo tentativo: ' +
+            String(firstErr && firstErr.message || firstErr) + ')');
+          noteEngine('fallback', combined, 'handshake');
+          failures++;
+          engineMode = failures >= 2 ? 'fallback' : null;
+          initPromise = null;
+          return 'fallback';
+        }
+      }
+      noteEngine('fallback', firstErr, 'handshake');
+      failures++;
+      /* max 2 tentativi handshake per sessione: al primo guasto la
+         prossima analyze riprova, al secondo si resta sul fallback */
+      engineMode = failures >= 2 ? 'fallback' : null;
+      initPromise = null;
+      return 'fallback';
     })();
     return initPromise;
   }
@@ -1894,6 +2062,7 @@
     failures = 0;
     recoveryAttempts = 0;
     lastRecoveryAt = 0;
+    lastBypassAt = 0;
     if (search) search.fail(new Error('motore terminato'));
   }
 
