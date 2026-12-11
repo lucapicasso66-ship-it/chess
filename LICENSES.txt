@@ -1,0 +1,83 @@
+Scacchi Coach — licenze open source
+====================================
+
+Questa app funziona interamente offline e include i componenti di terze
+parti elencati qui sotto. I testi didattici, le spiegazioni in italiano,
+il repertorio di aperture, gli esercizi di finali e strategia e il codice
+dell'interfaccia sono contenuti originali creati per questa app.
+
+----------------------------------------------------------------------
+1. Stockfish 19 (motore scacchistico, build "lite single-thread" WASM)
+   File: vendor/stockfish-19-lite-single.js
+         vendor/stockfish-19-lite-single.wasm
+   Licenza: GNU General Public License v3.0 (GPLv3)
+
+   Stockfish è software libero: puoi ridistribuirlo e/o modificarlo
+   secondo i termini della GNU General Public License pubblicata dalla
+   Free Software Foundation, versione 3 della licenza.
+   Stockfish è distribuito nella speranza che sia utile, ma SENZA
+   ALCUNA GARANZIA; senza nemmeno la garanzia implicita di
+   commerciabilità o idoneità a uno scopo particolare. Vedi la GNU
+   General Public License per i dettagli.
+
+   Testo completo della licenza: https://www.gnu.org/licenses/gpl-3.0.html
+   Codice sorgente di Stockfish: https://github.com/official-stockfish/Stockfish
+   Build WebAssembly (stockfish.js): https://github.com/nmrugg/stockfish.js
+
+   In questa app Stockfish è usato senza modifiche, come componente
+   separato che comunica tramite protocollo UCI in un Web Worker.
+   Se distribuisci questa app, devi rispettare gli obblighi della
+   GPLv3 per il componente Stockfish, inclusa la disponibilità del
+   codice sorgente corrispondente.
+
+----------------------------------------------------------------------
+2. chess.js 1.4 (regole degli scacchi, generazione mosse, PGN/FEN)
+   File: vendor/chess.global.js
+   Licenza: BSD 2-Clause
+   Copyright (c) 2023, Jeff Hlywa (jhlywa@gmail.com)
+
+   La ridistribuzione e l'uso in forma sorgente e binaria, con o senza
+   modifiche, sono consentiti purché siano soddisfatte le seguenti
+   condizioni:
+   1. Le ridistribuzioni del codice sorgente devono conservare l'avviso
+      di copyright qui sopra, questo elenco di condizioni e la seguente
+      esclusione di responsabilità.
+   2. Le ridistribuzioni in forma binaria devono riprodurre l'avviso di
+      copyright qui sopra, questo elenco di condizioni e la seguente
+      esclusione di responsabilità nella documentazione e/o negli altri
+      materiali forniti con la distribuzione.
+
+   QUESTO SOFTWARE È FORNITO DAI TITOLARI DEL COPYRIGHT E DAI
+   CONTRIBUTORI "COSÌ COM'È", SENZA GARANZIE ESPRESSE O IMPLICITE,
+   INCLUSE, A TITOLO ESEMPLIFICATIVO, LE GARANZIE IMPLICITE DI
+   COMMERCIABILITÀ E IDONEITÀ A UNO SCOPO PARTICOLARE. IN NESSUN CASO
+   IL TITOLARE DEL COPYRIGHT O I CONTRIBUTORI SARANNO RESPONSABILI PER
+   DANNI DIRETTI, INDIRETTI, INCIDENTALI, SPECIALI, ESEMPLARI O
+   CONSEQUENZIALI DERIVANTI IN QUALSIASI MODO DALL'USO DI QUESTO
+   SOFTWARE, ANCHE SE AVVISATI DELLA POSSIBILITÀ DI TALI DANNI.
+
+   Progetto: https://github.com/jhlywa/chess.js
+
+----------------------------------------------------------------------
+3. Puzzle Lichess (database di posizioni tattiche)
+   File: data/puzzles.js (selezione ridotta e riorganizzata)
+   Licenza: Creative Commons CC0 1.0 Universal (pubblico dominio)
+
+   Il database dei puzzle di Lichess è rilasciato in pubblico dominio
+   con dedica CC0: può essere copiato, modificato e ridistribuito
+   senza chiedere permesso. L'attribuzione qui presente è volontaria.
+   Fonte: https://database.lichess.org/#puzzles
+   Testo CC0: https://creativecommons.org/publicdomain/zero/1.0/
+
+   Anche i nomi e i codici ECO delle aperture, dove usati, provengono
+   dal dataset aperto lichess-org/chess-openings, rilasciato in CC0:
+   https://github.com/lichess-org/chess-openings
+   Idee, piani e spiegazioni delle aperture sono testi originali.
+
+----------------------------------------------------------------------
+4. Contenuti originali di Scacchi Coach
+
+   Interfaccia, logica didattica (voti, classificazione delle mosse,
+   spiegazioni del "perché"), repertorio, finali, esercizi di strategia,
+   icone e testi in italiano sono stati creati appositamente per questa
+   app e non copiano libri, corsi o siti protetti da copyright.

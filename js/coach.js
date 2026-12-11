@@ -1,0 +1,1615 @@
+/* Scacchi Coach - coach.js
+ * Voti, classificazione mosse, spiegazioni deterministiche in italiano, hint.
+ * Convenzione segni: cp/mate in INPUT sempre dal punto di vista del Bianco.
+ * Internamente convertiamo per il colore che muove.
+ * Nessuna rete, nessuna dipendenza oltre ChessJS (globale, se presente).
+ */
+(function (root) {
+  'use strict';
+
+  /* ---------------- costanti ---------------- */
+  var VALUES = { p: 100, n: 300, b: 320, r: 500, q: 900, k: 100000 };
+  var PIECE_IT = {
+    p: 'il pedone', n: 'il cavallo', b: "l'alfiere",
+    r: 'la torre', q: 'la donna', k: 'il re'
+  };
+  var PIECE_IT_CAP = {
+    p: 'Il pedone', n: 'Il cavallo', b: "L'alfiere",
+    r: 'La torre', q: 'La donna', k: 'Il re'
+  };
+  var FILES = 'abcdefgh';
+
+  function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }
+  function isNum(x) { return typeof x === 'number' && isFinite(x); }
+  function opp(color) { return color === 'w' ? 'b' : 'w'; }
+  function colorName(color) { return color === 'w' ? 'Bianco' : 'Nero'; }
+
+  /* ---------------- valutazione ---------------- */
+
+  // Formula Lichess: cp (punto di vista di chi valuta) -> % attesa 0..100
+  function winPct(cp) {
+    if (!isNum(cp)) return 50;
+    var c = clamp(cp, -1500, 1500);
+    return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * c)) - 1);
+  }
+
+  // mate dal punto di vista del Bianco: >0 matta il Bianco, <0 matta il Nero.
+  // mate in 1 vale piu' di mate in 5. mate===0: ambiguo senza turno -> 0.
+  function mateToCp(mate) {
+    if (!isNum(mate) || mate === 0) return 0;
+    var a = Math.min(Math.abs(mate), 50);
+    return (mate > 0 ? 1 : -1) * (1500 - a * 10);
+  }
+
+  // cp dal punto di vista del Bianco -> cp dal punto di vista di `color`
+  function cpFor(color, cpWhite) {
+    if (!isNum(cpWhite)) return null;
+    return color === 'b' ? -cpWhite : cpWhite;
+  }
+  function winPctFor(color, cpWhite) {
+    var c = cpFor(color, cpWhite);
+    return c === null ? null : winPct(c);
+  }
+
+  // Accuracy Lichess per singola mossa, wpLoss in punti percentuali 0..100
+  function accuracyForWpLoss(wpLoss) {
+    if (!isNum(wpLoss)) return 100;
+    var a = 103.1668 * Math.exp(-0.04354 * clamp(wpLoss, 0, 100)) - 3.1669;
+    return clamp(a, 0, 100);
+  }
+
+  var GRADE_TABLE = [
+    [50, 3.0], [60, 4.5], [70, 6.0], [75, 6.8], [80, 7.5],
+    [85, 8.2], [90, 9.0], [95, 9.6], [98, 9.9], [100, 10.0]
+  ];
+  function gradeFromAccuracy(acc) {
+    if (!isNum(acc)) return 0;
+    if (acc <= GRADE_TABLE[0][0]) {
+      // sotto 50%: scende verso 0 in modo proporzionale
+      return clamp(GRADE_TABLE[0][1] * acc / 50, 0, 10);
+    }
+    for (var i = 1; i < GRADE_TABLE.length; i++) {
+      if (acc <= GRADE_TABLE[i][0]) {
+        var x0 = GRADE_TABLE[i - 1][0], y0 = GRADE_TABLE[i - 1][1];
+        var x1 = GRADE_TABLE[i][0], y1 = GRADE_TABLE[i][1];
+        return y0 + (y1 - y0) * (acc - x0) / (x1 - x0);
+      }
+    }
+    return 10;
+  }
+
+  /* ---------------- classificazione mossa ---------------- */
+
+  var CLASS_INFO = {
+    brillante:    { label: 'Brillante',    symbol: '!!' },
+    ottima:       { label: 'Ottima',       symbol: '!' },
+    migliore:     { label: 'Migliore',     symbol: '★' },
+    buona:        { label: 'Buona',        symbol: '✓' },
+    imprecisione: { label: 'Imprecisione', symbol: '?!' },
+    errore:       { label: 'Errore',       symbol: '?' },
+    blunder:      { label: 'Blunder',      symbol: '??' },
+    sconosciuta:  { label: 'Non valutata', symbol: '–' }
+  };
+
+  /*
+   * classifyMove({
+   *   color:'w'|'b', cpBefore, cpBest, cpAfter,   // cp dal punto di vista del Bianco
+   *   isBest:bool, wasMateMissed:bool,
+   *   sacrificedValue: cp sacrificati verificati (>0),
+   *   secondBestCp / cpSecond / altCp: cp (Bianco) della migliore alternativa,
+   *   altWpLoss: wpLoss della migliore alternativa rispetto alla migliore,
+   *   onlyMove:bool, forced:bool, book:bool
+   * }) -> {key,label,symbol,wpLoss,accuracy,tag?}
+   */
+  function classifyMove(input) {
+    input = input || {};
+    var color = input.color === 'b' ? 'b' : 'w';
+
+    var wpLoss;
+    var hasEval = true;
+    if (isNum(input.wpLoss)) {
+      wpLoss = clamp(input.wpLoss, 0, 100);
+    } else {
+      var refCp = isNum(input.cpBest) ? input.cpBest
+        : (isNum(input.cpBefore) ? input.cpBefore : null);
+      var afterCp = isNum(input.cpAfter) ? input.cpAfter : null;
+      if (refCp === null || afterCp === null) {
+        // Senza valutazione non si inventa un giudizio: solo isBest
+        // (dichiarato dal motore) giustifica 'migliore'.
+        hasEval = false;
+        wpLoss = input.isBest ? 0 : null;
+      } else {
+        wpLoss = clamp(winPctFor(color, refCp) - winPctFor(color, afterCp), 0, 100);
+      }
+    }
+    if (input.isBest && wpLoss !== null) wpLoss = Math.min(wpLoss, 1);
+
+    // Gap rispetto alla migliore alternativa (per brillante/ottima severi)
+    var altGap = null;
+    if (isNum(input.altWpLoss)) altGap = input.altWpLoss;
+    else if (isNum(input.secondBestWpLoss)) altGap = input.secondBestWpLoss;
+    else {
+      var altCp = isNum(input.secondBestCp) ? input.secondBestCp
+        : (isNum(input.cpSecond) ? input.cpSecond
+        : (isNum(input.altCp) ? input.altCp : null));
+      var bestCp = isNum(input.cpBest) ? input.cpBest
+        : (isNum(input.cpBefore) ? input.cpBefore : null);
+      if (altCp !== null && bestCp !== null) {
+        altGap = clamp(winPctFor(color, bestCp) - winPctFor(color, altCp), 0, 100);
+      }
+    }
+
+    // Probabilita' di vittoria della migliore / dell'alternativa (se note)
+    var bestCpKnown = isNum(input.cpBest) ? input.cpBest
+      : (isNum(input.cpBefore) ? input.cpBefore : null);
+    var wpBest = bestCpKnown !== null ? winPctFor(color, bestCpKnown) : null;
+    var wpAlt = (wpBest !== null && altGap !== null) ? wpBest - altGap : null;
+    // "Gia' vinta" si giudica dalle ALTERNATIVE, non dalla valutazione
+    // pre-mossa: prima di un sacrificio di matto/donna il motore vede gia'
+    // la mossa migliore, quindi cpBefore e' sempre altissimo e il
+    // brillante diventava irraggiungibile. Conta solo se anche la seconda
+    // migliore vince da sola (win% >= 85): li' il sacrificio e' decorativo.
+    var alreadyWon = wpAlt !== null && wpAlt >= 85;
+    var positionLost = wpBest !== null && wpBest < 20;
+    // Matto forzato per chi muove (mate dal punto di vista del Bianco)
+    var mateForMover = isNum(input.mateBest) && input.mateBest !== 0 &&
+      ((color === 'w' && input.mateBest > 0) || (color === 'b' && input.mateBest < 0));
+
+    var key;
+    if (wpLoss === null) {
+      key = 'sconosciuta';
+    } else if (wpLoss <= 1) {
+      var sacrificed = isNum(input.sacrificedValue) ? input.sacrificedValue : 0;
+      // Il sacrificio dichiarato dal chiamante puo' essere 0 nei casi di
+      // matto/en passant (nessuna cattura legale sulla casa di arrivo):
+      // se abbiamo FEN e mossa lo ricalcoliamo noi e teniamo il maggiore.
+      if (!input.book && !input.forced && input.fenBefore &&
+          (input.uci || input.playedUci)) {
+        var ownSac = sacrificedValueOf(input.fenBefore, input.uci || input.playedUci);
+        if (ownSac > sacrificed) sacrificed = ownSac;
+      }
+      // Brillante: sacrificio significativo (>= 200cp) + mossa migliore o
+      // quasi + alternative nettamente peggiori (gap >= 10 punti win%) e
+      // non gia' vincenti da sole + non forzata/di libro. Eccezione: il
+      // sacrificio che da' matto in 1 e' brillante anche se un'alternativa
+      // vince comunque, purche' non matta anch'essa (gap < 2).
+      var mateSacBrilliant = mateForMover && Math.abs(input.mateBest) === 1 &&
+        (altGap === null || altGap >= 2);
+      if (sacrificed >= 200 && (input.isBest || wpLoss <= 1) &&
+          !input.forced && !input.onlyMove && !input.book &&
+          ((altGap !== null && altGap >= 10 && !alreadyWon) || mateSacBrilliant)) {
+        key = 'brillante';
+      } else if (!input.forced && !input.book && !positionLost &&
+          ((altGap !== null && altGap >= 10) || input.onlyMove)) {
+        // unica mossa che salva/vince, o alternative molto peggiori.
+        // In posizione persa l'unica mossa non e' 'ottima': e' solo la migliore.
+        key = 'ottima';
+      } else {
+        key = 'migliore';
+      }
+    } else if (wpLoss <= 5) key = 'buona';
+    else if (wpLoss <= 10) key = 'imprecisione';
+    else if (wpLoss <= 20) key = 'errore';
+    else key = 'blunder';
+
+    var out = {
+      key: key,
+      label: CLASS_INFO[key].label,
+      symbol: CLASS_INFO[key].symbol,
+      wpLoss: wpLoss === null ? null : Math.round(wpLoss * 10) / 10,
+      accuracy: wpLoss === null ? null
+        : Math.round(accuracyForWpLoss(wpLoss) * 10) / 10
+    };
+    if (!hasEval && !input.isBest) out.unknown = true;
+    if (input.wasMateMissed) out.tag = 'occasione mancata';
+    if (input.book) out.book = true;
+    if (input.forced) out.forced = true;
+    return out;
+  }
+
+  /* ---------------- fase di gioco ---------------- */
+
+  function parseFenBoard(fen) {
+    // -> {map: {e4:{type,color}}, turn} oppure null
+    if (typeof fen !== 'string') return null;
+    var parts = fen.trim().split(/\s+/);
+    var rows = parts[0].split('/');
+    if (rows.length !== 8) return null;
+    var map = {};
+    for (var r = 0; r < 8; r++) {
+      var rank = 8 - r, file = 0;
+      for (var i = 0; i < rows[r].length; i++) {
+        var ch = rows[r][i];
+        if (ch >= '1' && ch <= '8') { file += parseInt(ch, 10); continue; }
+        var type = ch.toLowerCase();
+        if ('pnbrqk'.indexOf(type) === -1 || file > 7) return null;
+        map[FILES[file] + rank] = { type: type, color: ch === type ? 'b' : 'w' };
+        file++;
+      }
+      if (file !== 8) return null;
+    }
+    return {
+      map: map,
+      turn: parts[1] === 'b' ? 'b' : 'w',
+      castling: parts[2] || '-',
+      ep: (parts[3] && parts[3] !== '-') ? parts[3] : null
+    };
+  }
+
+  function nonPawnMaterial(map) {
+    var total = 0, queens = 0;
+    for (var sq in map) {
+      var p = map[sq];
+      if (p.type === 'q') queens++;
+      if (p.type !== 'p' && p.type !== 'k') total += VALUES[p.type] / 100;
+    }
+    return { total: total, queens: queens };
+  }
+
+  function detectPhase(fen, ply) {
+    var parsed = parseFenBoard(fen);
+    var p = isNum(ply) ? ply : 0;
+    if (!parsed) return p < 20 ? 'apertura' : 'mediogioco';
+    var mat = nonPawnMaterial(parsed.map);
+    // Finale: poco materiale non pedonale, oppure donne fuori e materiale ridotto
+    if (mat.total <= 18) return 'finale';
+    if (mat.queens === 0 && mat.total <= 30) return 'finale';
+    if (mat.total <= 24 && p >= 40) return 'finale';
+    // Apertura: prime mosse, materiale quasi intero, pezzi ancora da sviluppare
+    if (p < 20 && mat.total >= 44) {
+      var undeveloped = 0;
+      var home = { b1: 'n', g1: 'n', c1: 'b', f1: 'b', b8: 'n', g8: 'n', c8: 'b', f8: 'b' };
+      for (var sq in home) {
+        var pc = parsed.map[sq];
+        if (pc && pc.type === home[sq]) undeveloped++;
+      }
+      if (p < 12 || undeveloped >= 2) return 'apertura';
+    }
+    return 'mediogioco';
+  }
+
+  /* ---------------- voto partita ---------------- */
+
+  /*
+   * gradeGame(moveAnalyses, playerColor)
+   * moveAnalyses: [{ply,color,san,uci,fenBefore,cpBefore,cpBest,cpAfter,
+   *                 bestUci,phase,classification:{key}|key,wpLoss,accuracy,
+   *                 forced?,book?}]  cp dal punto di vista del Bianco.
+   */
+  function gradeGame(moveAnalyses, playerColor) {
+    var color = playerColor === 'b' ? 'b' : 'w';
+    var list = Array.isArray(moveAnalyses) ? moveAnalyses : [];
+    var counts = { brillante: 0, ottima: 0, migliore: 0, buona: 0, imprecisione: 0, errore: 0, blunder: 0 };
+    var phases = { apertura: null, mediogioco: null, finale: null };
+    var empty = {
+      grade: 0, accuracy: 0, acpl: 0, counts: counts, phases: phases,
+      critical: [], cappedByBlunder: false, reliable: false,
+      blunders: 0, significantMoves: 0, moves: 0, playerColor: color
+    };
+    if (!list.length) return empty;
+
+    var mine = [];
+    list.forEach(function (m, idx) {
+      if (!m || typeof m !== 'object') return;
+      // Solo mosse dichiaratamente del giocatore: senza colore non si
+      // attribuiscono a nessuno (potrebbero essere dell'avversario).
+      if (m.color !== color) return;
+      mine.push({ m: m, idx: idx });
+    });
+    if (!mine.length) return empty;
+
+    var wSum = 0, accSum = 0, cplSum = 0, cplN = 0;
+    var significant = 0, blunders = 0;
+    var phaseAgg = {
+      apertura: { w: 0, acc: 0, sig: 0, moves: 0, blunders: 0 },
+      mediogioco: { w: 0, acc: 0, sig: 0, moves: 0, blunders: 0 },
+      finale: { w: 0, acc: 0, sig: 0, moves: 0, blunders: 0 }
+    };
+    var criticalCands = [];
+
+    mine.forEach(function (entry) {
+      var m = entry.m;
+      var cls = classifyMove({
+        color: color,
+        cpBefore: m.cpBefore, cpBest: m.cpBest, cpAfter: m.cpAfter,
+        wpLoss: isNum(m.wpLoss) ? m.wpLoss : undefined,
+        isBest: !!(m.bestUci && m.uci && m.bestUci === m.uci),
+        wasMateMissed: !!m.wasMateMissed,
+        sacrificedValue: m.sacrificedValue,
+        secondBestCp: m.secondBestCp,
+        mateBest: m.mateBest, mateAfter: m.mateAfter,
+        fenBefore: m.fenBefore, uci: m.uci || m.playedUci,
+        onlyMove: !!m.onlyMove,
+        forced: !!m.forced, book: !!m.book
+      });
+      // Rispetta una classificazione gia' calcolata dal chiamante, se presente
+      var givenKey = null;
+      if (typeof m.classification === 'string') givenKey = m.classification;
+      else if (m.classification && typeof m.classification.key === 'string') givenKey = m.classification.key;
+      var key = (givenKey && counts.hasOwnProperty(givenKey)) ? givenKey : cls.key;
+      // Una mossa forzata non e' una scelta e una di libro non e' merito ne'
+      // colpa del giocatore: entrambe escluse da conteggi, cap del voto,
+      // ACPL e momenti critici (il peso ridotto in accuracy resta).
+      var isForced = !!m.forced;
+      var isBook = !!m.book;
+      if ((isForced || isBook) && (key === 'brillante' || key === 'ottima')) key = 'migliore';
+      if (!isForced && !isBook && counts.hasOwnProperty(key)) {
+        counts[key]++;
+        if (key === 'blunder') blunders++;
+      }
+
+      var wpLoss = isNum(m.wpLoss) ? clamp(m.wpLoss, 0, 100)
+        : (isNum(cls.wpLoss) ? cls.wpLoss : 0);
+      var acc = isNum(m.accuracy) ? clamp(m.accuracy, 0, 100) : accuracyForWpLoss(wpLoss);
+
+      // Peso: mosse forzate escluse, di libro e posizioni gia' decise pesano meno
+      var weight = 1;
+      var isSig = true;
+      if (isForced) { weight = 0; isSig = false; }
+      else if (m.book) { weight = 0.25; isSig = false; }
+      if (key === 'sconosciuta') { weight = 0; isSig = false; }
+      var wpBefore = winPctFor(color, isNum(m.cpBest) ? m.cpBest : m.cpBefore);
+      if (wpBefore !== null && (wpBefore > 92 || wpBefore < 8)) weight = Math.min(weight, 0.4);
+      if (isSig) significant++;
+
+      wSum += weight; accSum += acc * weight;
+
+      // Centipawn loss (cap +-1000), dal punto di vista di chi muove
+      var ref = cpFor(color, isNum(m.cpBest) ? m.cpBest : m.cpBefore);
+      var aft = cpFor(color, m.cpAfter);
+      if (!isForced && !isBook && ref !== null && aft !== null) {
+        var cpl = clamp(clamp(ref, -1000, 1000) - clamp(aft, -1000, 1000), 0, 1000);
+        cplSum += cpl; cplN++;
+      }
+
+      var phase = (m.phase && phaseAgg[m.phase]) ? m.phase
+        : detectPhase(m.fenBefore, isNum(m.ply) ? m.ply : entry.idx);
+      var pa = phaseAgg[phase];
+      pa.w += weight; pa.acc += acc * weight; pa.moves++;
+      if (!isForced && !isBook && key === 'blunder') pa.blunders++;
+      if (isSig) pa.sig++;
+
+      if (!isForced && !isBook &&
+          (wpLoss >= 10 || key === 'blunder' || key === 'brillante' || m.wasMateMissed)) {
+        criticalCands.push({ idx: entry.idx, wpLoss: wpLoss, key: key });
+      }
+    });
+
+    var accuracy = wSum > 0 ? accSum / wSum : 0;
+    var rawGrade = gradeFromAccuracy(accuracy);
+    var cap = blunders >= 3 ? 5.8 : blunders === 2 ? 6.8 : blunders === 1 ? 7.8 : 10;
+    var grade = Math.min(rawGrade, cap);
+
+    ['apertura', 'mediogioco', 'finale'].forEach(function (ph) {
+      var pa = phaseAgg[ph];
+      if (pa.sig < 5 || pa.w === 0) { phases[ph] = null; return; }
+      var pAcc = pa.acc / pa.w;
+      var pCap = pa.blunders >= 3 ? 5.8 : pa.blunders === 2 ? 6.8 : pa.blunders === 1 ? 7.8 : 10;
+      phases[ph] = {
+        grade: Math.round(Math.min(gradeFromAccuracy(pAcc), pCap) * 10) / 10,
+        accuracy: Math.round(pAcc * 10) / 10,
+        moves: pa.sig
+      };
+    });
+
+    // Momenti critici: max 8 per impatto, restituiti in ordine di partita.
+    // Indici riferiti all'array moveAnalyses originale.
+    criticalCands.sort(function (a, b) { return b.wpLoss - a.wpLoss; });
+    var critical = criticalCands.slice(0, 8)
+      .map(function (c) { return c.idx; })
+      .sort(function (a, b) { return a - b; });
+
+    return {
+      grade: Math.round(grade * 10) / 10,
+      rawGrade: Math.round(rawGrade * 10) / 10,
+      accuracy: Math.round(accuracy * 10) / 10,
+      acpl: cplN ? Math.round(cplSum / cplN) : 0,
+      counts: counts,
+      phases: phases,
+      critical: critical,
+      cappedByBlunder: blunders > 0 && rawGrade > cap,
+      blunderCap: blunders > 0 ? cap : null,
+      blunders: blunders,
+      reliable: significant >= 8,
+      significantMoves: significant,
+      moves: mine.length,
+      playerColor: color
+    };
+  }
+
+  /* ---------------- ChessJS: accesso e utilita' ---------------- */
+
+  function chessCtor() {
+    var g = (typeof root !== 'undefined' && root.ChessJS) ||
+      (typeof globalThis !== 'undefined' && globalThis.ChessJS) || null;
+    if (g && g.Chess) return g.Chess;
+    if (typeof require !== 'undefined') {
+      var paths = ['../vendor/chess.global.js', './vendor/chess.global.js',
+        '../../app/vendor/chess.global.js'];
+      for (var i = 0; i < paths.length; i++) {
+        try { var mod = require(paths[i]); if (mod && mod.Chess) return mod.Chess; } catch (e) { /* continua */ }
+      }
+    }
+    return null;
+  }
+
+  function newChess(fen) {
+    var Chess = chessCtor();
+    if (!Chess) return null;
+    try { return fen ? new Chess(fen) : new Chess(); } catch (e) { return null; }
+  }
+
+  function uciParts(uci) {
+    if (typeof uci !== 'string' || uci.length < 4) return null;
+    return { from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || undefined };
+  }
+
+  // Applica una mossa UCI su una copia; ritorna {chess, move} o null se illegale
+  function applyUci(fen, uci) {
+    var chess = newChess(fen);
+    var parts = uciParts(uci);
+    if (!chess || !parts) return null;
+    try {
+      var move = chess.move(parts);
+      return move ? { chess: chess, move: move } : null;
+    } catch (e) { return null; }
+  }
+
+  // SAN inglese -> notazione italiana (R D T A C)
+  function sanIt(san) {
+    if (typeof san !== 'string') return '';
+    return san.replace(/^[KQRBN]/, function (c) {
+      return { K: 'R', Q: 'D', R: 'T', B: 'A', N: 'C' }[c];
+    }).replace(/=([QRBN])/, function (m, c) {
+      return '=' + { Q: 'D', R: 'T', B: 'A', N: 'C' }[c];
+    });
+  }
+
+  function sanOf(fen, uci) {
+    var r = applyUci(fen, uci);
+    return r ? sanIt(r.move.san) : (uci || '');
+  }
+
+  // Converte una PV UCI in SAN italiana, fermandosi alla prima illegale
+  function pvToSan(fen, pv, maxPlies) {
+    if (!Array.isArray(pv) || !pv.length) return [];
+    var chess = newChess(fen);
+    if (!chess) return [];
+    var out = [];
+    var limit = maxPlies || 6;
+    for (var i = 0; i < pv.length && i < limit; i++) {
+      var parts = uciParts(pv[i]);
+      if (!parts) break;
+      try { out.push(sanIt(chess.move(parts).san)); } catch (e) { break; }
+    }
+    return out;
+  }
+
+  /* ---------------- attacchi / SEE / tattiche verificate ---------------- */
+
+  function sqToXY(sq) { return { x: FILES.indexOf(sq[0]), y: parseInt(sq[1], 10) - 1 }; }
+  function xyToSq(x, y) {
+    return (x < 0 || x > 7 || y < 0 || y > 7) ? null : FILES[x] + (y + 1);
+  }
+
+  // Case attaccate (pseudo-legali) dal pezzo in `sq`
+  function attacksFrom(map, sq) {
+    var piece = map[sq];
+    if (!piece) return [];
+    var pos = sqToXY(sq), out = [];
+    var dirs, i, x, y, target;
+    if (piece.type === 'p') {
+      var dy = piece.color === 'w' ? 1 : -1;
+      [-1, 1].forEach(function (dx) {
+        var s = xyToSq(pos.x + dx, pos.y + dy);
+        if (s) out.push(s);
+      });
+    } else if (piece.type === 'n' || piece.type === 'k') {
+      dirs = piece.type === 'n'
+        ? [[1,2],[2,1],[-1,2],[-2,1],[1,-2],[2,-1],[-1,-2],[-2,-1]]
+        : [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+      dirs.forEach(function (d) {
+        var s = xyToSq(pos.x + d[0], pos.y + d[1]);
+        if (s) out.push(s);
+      });
+    } else {
+      dirs = [];
+      if (piece.type === 'b' || piece.type === 'q') dirs = dirs.concat([[1,1],[1,-1],[-1,1],[-1,-1]]);
+      if (piece.type === 'r' || piece.type === 'q') dirs = dirs.concat([[1,0],[-1,0],[0,1],[0,-1]]);
+      for (i = 0; i < dirs.length; i++) {
+        x = pos.x; y = pos.y;
+        while (true) {
+          x += dirs[i][0]; y += dirs[i][1];
+          target = xyToSq(x, y);
+          if (!target) break;
+          out.push(target);
+          if (map[target]) break; // bloccato dal primo pezzo
+        }
+      }
+    }
+    return out;
+  }
+
+  function attackersOf(map, sq, byColor) {
+    var out = [];
+    for (var s in map) {
+      if (map[s].color !== byColor) continue;
+      if (attacksFrom(map, s).indexOf(sq) !== -1) {
+        out.push({ square: s, type: map[s].type, value: VALUES[map[s].type] });
+      }
+    }
+    out.sort(function (a, b) { return a.value - b.value; });
+    return out;
+  }
+
+  function cloneMap(map) {
+    var out = {};
+    for (var s in map) out[s] = { type: map[s].type, color: map[s].color };
+    return out;
+  }
+
+  function kingSqOf(map, color) {
+    for (var s in map) if (map[s].type === 'k' && map[s].color === color) return s;
+    return null;
+  }
+
+  // Simula una cattura sulla mappa e verifica la legalita' essenziale:
+  // dopo la cattura il proprio re non deve restare sotto scacco. Questo
+  // esclude difensori/attaccanti inchiodati (a meno che catturino lungo la
+  // linea dell'inchiodatura), catture che non risolvono uno scacco e
+  // catture del re di pezzi difesi. epCapturedSq: casa del pedone catturato
+  // en passant (diversa dalla casa di arrivo).
+  function simulateCapture(map, fromSq, toSq, epCapturedSq) {
+    var piece = map[fromSq];
+    if (!piece) return null;
+    var target = epCapturedSq ? map[epCapturedSq] : map[toSq];
+    if (!target || target.color === piece.color || target.type === 'k') return null;
+    var next = cloneMap(map);
+    delete next[fromSq];
+    if (epCapturedSq) delete next[epCapturedSq];
+    var promoted = piece.type === 'p' && (toSq[1] === '8' || toSq[1] === '1');
+    next[toSq] = { type: promoted ? 'q' : piece.type, color: piece.color };
+    var kSq = kingSqOf(next, piece.color);
+    if (kSq && attackersOf(next, kSq, opp(piece.color)).length) return null;
+    return { board: next, value: promoted ? VALUES.q : VALUES[piece.type] };
+  }
+
+  // Sequenza di scambi legali su sq: guadagno netto per `side`, che puo'
+  // anche fermarsi (floor 0). Gli attaccanti sono ricalcolati a ogni passo,
+  // quindi i raggi X (torre dietro torre) emergono da soli.
+  function exchangeNet(board, sq, side, valueOnSq) {
+    var best = 0;
+    var atks = attackersOf(board, sq, side);
+    for (var i = 0; i < atks.length; i++) {
+      var sim = simulateCapture(board, atks[i].square, sq, null);
+      if (!sim) continue; // inchiodato / illegale: non puo' ricatturare
+      var gain = valueOnSq - exchangeNet(sim.board, sq, opp(side), sim.value);
+      if (gain > best) best = gain;
+    }
+    return best;
+  }
+
+  // Guadagno netto (cp) per `attackerColor` catturando in sq con la mossa
+  // fromSq->toSq, ricatture legali incluse. En passant: isEp=true, il
+  // pedone catturato sta in toSq[0]+fromSq[1], la ricattura avviene su toSq.
+  function seeCaptureNet(map, fromSq, toSq, isEp) {
+    var epSq = isEp ? toSq[0] + fromSq[1] : null;
+    var captured = epSq ? map[epSq] : map[toSq];
+    if (!captured) return 0;
+    var sim = simulateCapture(map, fromSq, toSq, epSq);
+    if (!sim) return -100000;
+    var attacker = map[fromSq];
+    return VALUES[captured.type] -
+      exchangeNet(sim.board, toSq, opp(attacker.color), sim.value);
+  }
+
+  // Miglior guadagno netto (cp) per `attackerColor` catturando il pezzo in
+  // sq, con scambi legali (pin/scacchi rispettati). epSquare: casa en
+  // passant della FEN, se il pedone in sq puo' essere catturato en passant.
+  // <=0 significa cattura non conveniente o illegale.
+  function seeNet(map, sq, attackerColor, epSquare) {
+    var target = map[sq];
+    if (!target || target.color === attackerColor || target.type === 'k') return 0;
+    var best = null;
+    attackersOf(map, sq, attackerColor).forEach(function (a) {
+      var net = seeCaptureNet(map, a.square, sq, false);
+      if (net > -100000 && (best === null || net > best)) best = net;
+    });
+    // Cattura en passant del pedone appena avanzato di due
+    if (target.type === 'p' && epSquare && epSquare[0] === sq[0]) {
+      var pos = sqToXY(sq);
+      [-1, 1].forEach(function (dx) {
+        var fromSq = xyToSq(pos.x + dx, pos.y);
+        var pc = fromSq && map[fromSq];
+        if (pc && pc.type === 'p' && pc.color === attackerColor) {
+          var net = seeCaptureNet(map, fromSq, epSquare, true);
+          if (net > -100000 && (best === null || net > best)) best = net;
+        }
+      });
+    }
+    return best === null ? 0 : best;
+  }
+
+  // Materiale sacrificato dalla mossa uci in fenBefore (cp, >=0): quanto
+  // guadagnerebbe l'avversario catturando il pezzo mosso (SEE legale, en
+  // passant incluso), al netto di quanto la mossa ha gia' catturato.
+  // Caso matto: nessuna cattura e' legale, ma se il pezzo resta en prise
+  // (es. Dxh7# con re che potrebbe prendere) il sacrificio conta lo stesso.
+  function sacrificedValueOf(fenBefore, uci) {
+    var parsed = parseFenBoard(fenBefore);
+    var parts = uciParts(uci);
+    if (!parsed || !parts) return 0;
+    var piece = parsed.map[parts.from];
+    if (!piece || piece.type === 'k') return 0;
+    var isEp = piece.type === 'p' && parsed.ep === parts.to &&
+      !parsed.map[parts.to] && parts.from[0] !== parts.to[0];
+    var captured = isEp ? parsed.map[parts.to[0] + parts.from[1]]
+      : parsed.map[parts.to];
+    var capturedVal = captured ? VALUES[captured.type] : 0;
+    var movedVal = parts.promotion ? VALUES[parts.promotion] : VALUES[piece.type];
+    var res = applyUci(fenBefore, uci);
+    if (!res) return 0;
+    var after = parseFenBoard(res.chess.fen());
+    if (!after) return 0;
+    if (res.chess.isCheckmate()) {
+      var atks = attackersOf(after.map, parts.to, opp(piece.color));
+      if (!atks.length) return 0; // matto con pezzo al sicuro: nessun sacrificio
+      var attackerVal = atks[0].type === 'k' ? 0 : atks[0].value;
+      var defended = attackersOf(after.map, parts.to, piece.color).length > 0;
+      var gain = capturedVal + (defended ? attackerVal : 0) - movedVal;
+      return gain < 0 ? -gain : 0;
+    }
+    var net = seeNet(after.map, parts.to, opp(piece.color), after.ep);
+    return Math.max(0, net - capturedVal);
+  }
+
+  // Ricerca materiale limitata (solo catture/promozioni, mosse legali vere):
+  // scopre deviazioni e sovraccarichi che il SEE su una casa non vede
+  // (es. Txf2! devia il re e poi cade la torre). Ritorna il guadagno netto
+  // materiale per oppColor rispetto alla posizione iniziale, o null se il
+  // budget nodi e' esaurito (in quel caso si ripiega sul SEE).
+  function captureSearchNet(fenAfter, moverColor, firstUci, budget) {
+    var startMap = parseFenBoard(fenAfter);
+    if (!startMap) return null;
+    var oppColor = opp(moverColor);
+    var startDiff = materialFor(startMap.map, oppColor) -
+      materialFor(startMap.map, moverColor);
+    var parts = uciParts(firstUci);
+    if (!parts) return null;
+    var firstPiece = startMap.map[parts.from];
+    if (!firstPiece) return null;
+    var isEp = firstPiece.type === 'p' && startMap.ep === parts.to &&
+      !startMap.map[parts.to] && parts.from[0] !== parts.to[0];
+    var epSq = isEp ? parts.to[0] + parts.from[1] : null;
+    var captured = epSq ? startMap.map[epSq] : startMap.map[parts.to];
+    if (!captured) return null;
+    var firstSim = simulateCapture(startMap.map, parts.from, parts.to, epSq);
+    if (!firstSim) return null;
+    var firstGain = VALUES[captured.type] +
+      (firstSim.value > VALUES[firstPiece.type] ? firstSim.value - VALUES.p : 0);
+
+    // Ricerca sulla mappa interna: catture pseudo-legali filtrate dalla
+    // sicurezza del re (simulateCapture), niente generazione SAN.
+    function search(board, side, depth, diff, alpha, beta) {
+      if (budget.nodes-- <= 0) { budget.exhausted = true; return diff; }
+      if (depth === 0) return diff;
+      var maximizing = side === oppColor;
+      var best = diff; // chi muove puo' sempre fermarsi
+      if (maximizing) { if (best > alpha) alpha = best; }
+      else if (best < beta) beta = best;
+      if (alpha >= beta) return best;
+
+      // Genera catture legali di `side` + promozioni senza cattura
+      var options = [];
+      for (var sq in board) {
+        var target = board[sq];
+        if (target.color === side || target.type === 'k') continue;
+        var atks = attackersOf(board, sq, side);
+        for (var i = 0; i < atks.length; i++) {
+          var sim = simulateCapture(board, atks[i].square, sq, null);
+          if (!sim) continue;
+          var gain = VALUES[target.type] +
+            (sim.value > VALUES[atks[i].type] ? sim.value - VALUES.p : 0);
+          options.push({ board: sim.board, gain: gain });
+        }
+      }
+      for (var psq in board) {
+        var pc = board[psq];
+        if (pc.color !== side || pc.type !== 'p') continue;
+        var promoRank = side === 'w' ? '7' : '2';
+        if (psq[1] !== promoRank) continue;
+        var ahead = psq[0] + (side === 'w' ? '8' : '1');
+        if (board[ahead]) continue;
+        var next = cloneMap(board);
+        delete next[psq];
+        next[ahead] = { type: 'q', color: side };
+        var kSq = kingSqOf(next, side);
+        if (kSq && attackersOf(next, kSq, opp(side)).length) continue;
+        options.push({ board: next, gain: VALUES.q - VALUES.p });
+      }
+      options.sort(function (a, b) { return b.gain - a.gain; });
+
+      for (var j = 0; j < options.length; j++) {
+        var delta = maximizing ? options[j].gain : -options[j].gain;
+        var v = search(options[j].board, opp(side), depth - 1,
+          diff + delta, alpha, beta);
+        if (budget.exhausted) return diff;
+        if (maximizing) {
+          if (v > best) best = v;
+          if (best > alpha) alpha = best;
+        } else {
+          if (v < best) best = v;
+          if (best < beta) beta = best;
+        }
+        if (alpha >= beta) break;
+      }
+      return best;
+    }
+    var value = search(firstSim.board, moverColor, 5,
+      startDiff + firstGain, -100000, 100000);
+    return budget.exhausted ? null : value - startDiff;
+  }
+
+  // Dopo la mossa giocata: miglior cattura legale dell'avversario che guadagna
+  // materiale davvero (SEE legale + ricerca catture per le deviazioni).
+  // Ritorna {san, capturedType, capturedSq, net} o null.
+  function bestHangingCapture(fenAfter, moverColor) {
+    var chess = newChess(fenAfter);
+    var parsed = parseFenBoard(fenAfter);
+    if (!chess || !parsed || chess.turn() !== opp(moverColor)) return null;
+    var moves;
+    try { moves = chess.moves({ verbose: true }); } catch (e) { return null; }
+    // 1) SEE legale per ogni cattura dell'avversario
+    var entries = [];
+    moves.forEach(function (mv) {
+      if (!mv.captured) return;
+      var isEp = !!(mv.flags && mv.flags.indexOf('e') !== -1);
+      entries.push({
+        mv: mv,
+        capturedSq: isEp ? mv.to[0] + mv.from[1] : mv.to,
+        net: seeCaptureNet(parsed.map, mv.from, mv.to, isEp)
+      });
+    });
+    if (!entries.length) return null;
+    // 2) Ricerca catture (deviazioni/inchiodature relative) sui candidati
+    // che contano, in entrambe le direzioni:
+    //  - verso l'alto: SEE basso ma deviazione vincente (Txf2!);
+    //  - verso il basso: SEE alto ma la cattura perde altrove
+    //    (Axc4?? Dxd7: alfiere inchiodato relativo alla donna).
+    // Nel secondo caso vale il minimo reale tra SEE e ricerca: se catturare
+    // costa la donna, il pezzo non e' in presa.
+    var budget = { nodes: 160, exhausted: false };
+    var targets = [];
+    entries.slice().sort(function (a, b) { return b.net - a.net; })
+      .slice(0, 2).forEach(function (e) { if (e.net > 0) targets.push(e); });
+    entries.slice().sort(function (a, b) {
+      return VALUES[b.mv.captured] - VALUES[a.mv.captured];
+    }).forEach(function (e) {
+      if (targets.length < 4 && e.net < 100 && targets.indexOf(e) === -1) targets.push(e);
+    });
+    targets.forEach(function (e) {
+      if (budget.exhausted) return;
+      var searchNet = captureSearchNet(fenAfter, moverColor,
+        e.mv.from + e.mv.to + (e.mv.promotion || ''), budget);
+      if (searchNet === null) return;
+      e.net = e.net >= 100 ? Math.min(e.net, searchNet)
+        : Math.max(e.net, searchNet);
+    });
+    var best = null;
+    entries.forEach(function (e) {
+      if (e.net > 0 && (!best || e.net > best.net)) {
+        best = { san: sanIt(e.mv.san),
+          uci: e.mv.from + e.mv.to + (e.mv.promotion || ''),
+          capturedType: e.mv.captured, capturedSq: e.capturedSq,
+          net: e.net, attackerType: e.mv.piece };
+      }
+    });
+    return best;
+  }
+
+  // Forchetta creata dal pezzo mosso in `toSq`: attacca re+pezzo o 2 pezzi
+  // di valore. Gate SEE: il pezzo che forca non deve poter essere catturato
+  // con guadagno (fxe5/Dxe7 annullano la forchetta) e almeno un bersaglio
+  // non-re deve essere davvero vincibile negli scambi. pvDelta (guadagno
+  // materiale nella variante principale, se noto) puo' riabilitare una
+  // forchetta che il SEE da solo boccia, es. sacrificio con seguito forzato.
+  function forkByMovedPiece(fenAfter, toSq, moverColor, pvDelta) {
+    var parsed = parseFenBoard(fenAfter);
+    if (!parsed) return null;
+    var piece = parsed.map[toSq];
+    if (!piece || piece.color !== moverColor || piece.type === 'p' || piece.type === 'k') return null;
+    var targets = [];
+    attacksFrom(parsed.map, toSq).forEach(function (sq) {
+      var t = parsed.map[sq];
+      if (!t || t.color === moverColor) return;
+      if (t.type === 'k' || VALUES[t.type] >= 300) {
+        targets.push({ square: sq, type: t.type, value: VALUES[t.type] });
+      }
+    });
+    if (targets.length < 2) return null;
+    var hasKing = targets.some(function (t) { return t.type === 'k'; });
+    if (!hasKing) {
+      var valuable = targets.filter(function (t) { return t.value >= 300; });
+      if (valuable.length < 2) return null;
+    }
+    var pvProves = isNum(pvDelta) && pvDelta >= 200;
+    if (!pvProves) {
+      // Il forchettante cade con guadagno avversario: niente forchetta.
+      if (seeNet(parsed.map, toSq, opp(moverColor), parsed.ep) > 0) return null;
+      // Almeno un bersaglio deve fruttare materiale negli scambi legali:
+      // due pezzi difesi a sufficienza si salvano entrambi.
+      var hasRealTarget = targets.some(function (t) {
+        return t.type !== 'k' && seeNet(parsed.map, t.square, moverColor) > 50;
+      });
+      if (!hasRealTarget) return null;
+    }
+    targets.sort(function (a, b) { return b.value - a.value; });
+    return { pieceType: piece.type, fromSq: toSq, targets: targets };
+  }
+
+  // Inchiodatura semplice creata dal pezzo scorrevole mosso in `toSq`:
+  // sulla stessa linea, dietro un pezzo avversario c'e' il re (assoluta)
+  // o un pezzo piu' prezioso (relativa).
+  function pinByMovedPiece(fenAfter, toSq, moverColor, pvDelta) {
+    var parsed = parseFenBoard(fenAfter);
+    if (!parsed) return null;
+    var piece = parsed.map[toSq];
+    if (!piece || piece.color !== moverColor) return null;
+    if (piece.type !== 'b' && piece.type !== 'r' && piece.type !== 'q') return null;
+    // Gate SEE: se il pezzo che inchioda puo' essere catturato con guadagno
+    // (es. cxb5 sul pedone inchiodato), l'inchiodatura non regge un turno.
+    var pvProves = isNum(pvDelta) && pvDelta >= 200;
+    if (!pvProves && seeNet(parsed.map, toSq, opp(moverColor), parsed.ep) > 0) return null;
+    var pos = sqToXY(toSq);
+    var dirs = [];
+    if (piece.type === 'b' || piece.type === 'q') dirs = dirs.concat([[1,1],[1,-1],[-1,1],[-1,-1]]);
+    if (piece.type === 'r' || piece.type === 'q') dirs = dirs.concat([[1,0],[-1,0],[0,1],[0,-1]]);
+    for (var i = 0; i < dirs.length; i++) {
+      var x = pos.x, y = pos.y, first = null;
+      while (true) {
+        x += dirs[i][0]; y += dirs[i][1];
+        var sq = xyToSq(x, y);
+        if (!sq) break;
+        var pc = parsed.map[sq];
+        if (!pc) continue;
+        if (!first) {
+          if (pc.color === moverColor || pc.type === 'k') break;
+          first = { square: sq, type: pc.type, value: VALUES[pc.type] };
+          continue;
+        }
+        // secondo pezzo sulla linea
+        if (pc.color !== moverColor &&
+            (pc.type === 'k' || VALUES[pc.type] > first.value)) {
+          return { pieceType: piece.type, pinned: first,
+            behind: { square: sq, type: pc.type }, absolute: pc.type === 'k' };
+        }
+        break;
+      }
+    }
+    return null;
+  }
+
+  function materialFor(map, color) {
+    var total = 0;
+    for (var s in map) {
+      if (map[s].color === color && map[s].type !== 'k') total += VALUES[map[s].type];
+    }
+    return total;
+  }
+
+  // Variazione materiale (cp, per moverColor) lungo una PV UCI
+  function pvMaterialDelta(fen, pv, moverColor) {
+    if (!Array.isArray(pv) || !pv.length) return null;
+    var chess = newChess(fen);
+    var before = parseFenBoard(fen);
+    if (!chess || !before) return null;
+    var startDiff = materialFor(before.map, moverColor) - materialFor(before.map, opp(moverColor));
+    var played = 0;
+    for (var i = 0; i < pv.length && i < 10; i++) {
+      var parts = uciParts(pv[i]);
+      if (!parts) break;
+      try { chess.move(parts); played++; } catch (e) { break; }
+    }
+    if (!played) return null;
+    var after = parseFenBoard(chess.fen());
+    if (!after) return null;
+    var endDiff = materialFor(after.map, moverColor) - materialFor(after.map, opp(moverColor));
+    return endDiff - startDiff;
+  }
+
+  function isPassedPawn(map, sq) {
+    var piece = map[sq];
+    if (!piece || piece.type !== 'p') return false;
+    var pos = sqToXY(sq);
+    var dir = piece.color === 'w' ? 1 : -1;
+    for (var x = pos.x - 1; x <= pos.x + 1; x++) {
+      var y = pos.y + dir;
+      while (y >= 0 && y <= 7) {
+        var s = xyToSq(x, y);
+        var pc = s && map[s];
+        if (pc && pc.type === 'p' && pc.color !== piece.color) return false;
+        y += dir;
+      }
+    }
+    return true;
+  }
+
+  function kingSquare(map, color) {
+    for (var s in map) if (map[s].type === 'k' && map[s].color === color) return s;
+    return null;
+  }
+
+  // Scudo pedonale + attaccanti vicino al re: solo fatti misurabili
+  function kingExposure(map, color) {
+    var kSq = kingSquare(map, color);
+    if (!kSq) return null;
+    var pos = sqToXY(kSq);
+    var shield = 0, shieldSquares = 0;
+    var dy = color === 'w' ? 1 : -1;
+    [-1, 0, 1].forEach(function (dx) {
+      var s = xyToSq(pos.x + dx, pos.y + dy);
+      if (!s) return;
+      shieldSquares++;
+      var pc = map[s];
+      if (pc && pc.type === 'p' && pc.color === color) shield++;
+    });
+    var attackersNear = 0;
+    for (var s2 in map) {
+      var pc2 = map[s2];
+      if (pc2.color === color || pc2.type === 'p' || pc2.type === 'k') continue;
+      var atk = attacksFrom(map, s2);
+      var near = atk.some(function (a) {
+        var ap = sqToXY(a);
+        return Math.abs(ap.x - pos.x) <= 1 && Math.abs(ap.y - pos.y) <= 1;
+      });
+      if (near) attackersNear++;
+    }
+    return { kingSq: kSq, shield: shield, shieldSquares: shieldSquares, attackersNear: attackersNear };
+  }
+
+  /* ---------------- spiegazione mossa ---------------- */
+
+  var RULES = {
+    'matto': 'Prima di muovere, controlla sempre scacchi, catture e minacce: i matti si vedono cercando gli scacchi per primi.',
+    'pezzo-in-presa': 'Prima di confermare una mossa chiediti: cosa puo\' catturare l\'avversario adesso?',
+    'forchetta': 'Cerca gli scacchi che attaccano contemporaneamente un altro pezzo importante.',
+    'inchiodatura': 'Quando un pezzo e\' sulla stessa linea del re o della donna, controlla se puo\' davvero muoversi.',
+    'materiale': 'Conta sempre attaccanti e difensori prima di entrare in uno scambio.',
+    'sicurezza-re': 'Tieni i pedoni davanti al re fermi finche\' non hai un piano chiaro: ogni pedone mosso crea case deboli.',
+    'pedone-passato': 'Un pedone passato va spinto e sostenuto: diventa piu\' forte a ogni passo.',
+    'colonna-aperta': 'Le torri stanno sulle colonne aperte: da li\' attaccano e entrano in settima.',
+    'sviluppo': 'In apertura sviluppa i pezzi leggeri e arrocca presto: il re al centro e\' un bersaglio.',
+    'centro': 'Controllare il centro da\' spazio e mobilita\' a tutti i pezzi.',
+    'generico': 'Confronta sempre la tua mossa con almeno un\'alternativa prima di giocarla.'
+  };
+
+  function fmtPawns(cp) {
+    var v = Math.abs(cp) / 100;
+    return v.toFixed(1).replace('.', ',');
+  }
+
+  /*
+   * explainMove({fenBefore, playedUci, bestUci, color?, cpBefore, cpBest,
+   *              cpAfter, mateBest?, mateAfter?, pvBest, pvPlayed,
+   *              sanPlayed?, sanBest?})
+   * cp/mate dal punto di vista del Bianco. -> {title, body, rule, theme}
+   */
+  function explainMove(input) {
+    input = input || {};
+    var fen = input.fenBefore;
+    var parsedBefore = parseFenBoard(fen);
+    var color = input.color === 'b' || input.color === 'w' ? input.color
+      : (parsedBefore ? parsedBefore.turn : 'w');
+    var playedUci = input.playedUci || null;
+    var bestUci = input.bestUci || null;
+    var playedIsBest = !!(playedUci && bestUci && playedUci === bestUci);
+
+    var sanPlayed = input.sanPlayed || (playedUci ? sanOf(fen, playedUci) : '');
+    var sanBest = input.sanBest || (bestUci ? sanOf(fen, bestUci) : '');
+
+    var wpLoss = null;
+    if (isNum(input.cpBest) && isNum(input.cpAfter)) {
+      wpLoss = clamp(winPctFor(color, input.cpBest) - winPctFor(color, input.cpAfter), 0, 100);
+    } else if (isNum(input.cpBefore) && isNum(input.cpAfter)) {
+      wpLoss = clamp(winPctFor(color, input.cpBefore) - winPctFor(color, input.cpAfter), 0, 100);
+    }
+
+    var playedRes = playedUci ? applyUci(fen, playedUci) : null;
+    var bestRes = bestUci ? applyUci(fen, bestUci) : null;
+    var fenAfterPlayed = playedRes ? playedRes.chess.fen() : null;
+    var fenAfterBest = bestRes ? bestRes.chess.fen() : null;
+
+    function result(theme, title, body) {
+      return { title: title, body: body, rule: RULES[theme] || RULES.generico, theme: theme };
+    }
+    var prefix = sanPlayed
+      ? (playedIsBest ? 'La tua mossa ' + sanPlayed + ': ' : 'Hai giocato ' + sanPlayed + '. ')
+      : '';
+    var bestPart = (!playedIsBest && sanBest)
+      ? ' Meglio ' + sanBest + '.'
+      : '';
+
+    // Guadagno materiale nella variante principale della migliore (gate PV
+    // per le tattiche: se la PV non guadagna, non si dichiara vincente).
+    var deltaBestEarly = pvMaterialDelta(fen, input.pvBest, color);
+    var deltaPlayedEarly = pvMaterialDelta(fen, input.pvPlayed, color);
+
+    /* 0. Matto inevitabile: anche la migliore subisce matto forzato.
+       Non si incolpa la mossa giocata ne' si suggerisce un'alternativa
+       che non salva. */
+    var mateBestAgainst = isNum(input.mateBest) && input.mateBest !== 0 &&
+      ((color === 'w' && input.mateBest < 0) || (color === 'b' && input.mateBest > 0));
+    var mateAfterAgainst = isNum(input.mateAfter) && input.mateAfter !== 0 &&
+      ((color === 'w' && input.mateAfter < 0) || (color === 'b' && input.mateAfter > 0));
+    // Se perfino la migliore subisce matto forzato, il matto era inevitabile
+    // (a meno che la giocata non abbia chiuso la partita in patta/matto).
+    var playedEndedOk = false;
+    if (fenAfterPlayed) {
+      var endChess = newChess(fenAfterPlayed);
+      if (endChess && (endChess.isCheckmate() || endChess.isStalemate() || endChess.isDraw())) {
+        playedEndedOk = true;
+      }
+    }
+    var mateInevitable = mateBestAgainst && !playedEndedOk &&
+      (mateAfterAgainst || !isNum(input.mateAfter));
+    if (!mateInevitable && fenAfterPlayed && fen) {
+      // Verifica esaustiva: l'avversario matta in 1 dopo la giocata e
+      // avrebbe mattato in 1 dopo QUALSIASI mossa legale.
+      var oppMatesIn1 = function (fenPos) {
+        var c = newChess(fenPos);
+        if (!c) return false;
+        var ms = [];
+        try { ms = c.moves({ verbose: true }); } catch (e) { return false; }
+        return ms.some(function (mv) { return mv.san && mv.san.indexOf('#') !== -1; });
+      };
+      if (oppMatesIn1(fenAfterPlayed)) {
+        var base = newChess(fen);
+        var legal = [];
+        try { legal = base ? base.moves({ verbose: true }) : []; } catch (e) { legal = []; }
+        if (legal.length && legal.every(function (mv) {
+          var r = applyUci(fen, mv.from + mv.to + (mv.promotion || ''));
+          return r && oppMatesIn1(r.chess.fen());
+        })) mateInevitable = true;
+      }
+    }
+    if (mateInevitable) {
+      return result('matto', 'Matto inevitabile',
+        prefix + 'Il matto era inevitabile: la posizione era gia\' persa e ' +
+        'qualunque mossa giocassi l\'avversario aveva un matto forzato. ' +
+        'Questa mossa non e\' la causa della sconfitta.');
+    }
+
+    /* 1. Matto: dato dalla migliore, mancato, o subito dopo la giocata */
+    var bestIsMate = !!(bestRes && bestRes.chess.isCheckmate());
+    var mateBestForMover = isNum(input.mateBest) &&
+      ((color === 'w' && input.mateBest > 0) || (color === 'b' && input.mateBest < 0));
+    if (bestIsMate && !playedIsBest) {
+      return result('matto', 'Matto mancato',
+        prefix + 'C\'era matto in una mossa con ' + sanBest + '.');
+    }
+    if (mateBestForMover && !playedIsBest && wpLoss !== null && wpLoss >= 10) {
+      var mateIn = Math.abs(input.mateBest);
+      return result('matto', 'Matto mancato',
+        prefix + 'Esisteva un matto forzato in ' + mateIn + (mateIn === 1 ? ' mossa' : ' mosse') +
+        (sanBest ? ', a partire da ' + sanBest : '') + '.' + bestPart);
+    }
+    if (fenAfterPlayed) {
+      var oppChess = newChess(fenAfterPlayed);
+      if (oppChess && !oppChess.isCheckmate() && !oppChess.isStalemate()) {
+        var oppMoves = [];
+        try { oppMoves = oppChess.moves({ verbose: true }); } catch (e) { oppMoves = []; }
+        for (var i = 0; i < oppMoves.length; i++) {
+          if (oppMoves[i].san && oppMoves[i].san.indexOf('#') !== -1) {
+            return result('matto', 'Matto subito',
+              prefix + 'Ora l\'avversario puo\' dare matto con ' + sanIt(oppMoves[i].san) +
+              '.' + bestPart);
+          }
+        }
+      }
+    }
+    if (bestIsMate && playedIsBest) {
+      return result('matto', 'Scacco matto',
+        prefix + 'e\' matto: il re avversario non ha case di fuga ne\' difese.');
+    }
+
+    /* 2. Pezzo in presa dopo la mossa giocata (cattura legale + SEE > 0).
+       Solo se la valutazione conferma una perdita reale: evita sia claim
+       contraddetti dal motore sia calcoli inutili sulle mosse buone. */
+    if (fenAfterPlayed && !playedIsBest && (wpLoss === null || wpLoss >= 5)) {
+      var hang = bestHangingCapture(fenAfterPlayed, color);
+      if (hang && hang.net >= 100 && (wpLoss === null || wpLoss >= 5 || hang.net >= 300)) {
+        var what = hang.net >= 800 ? 'perdi la donna'
+          : hang.net >= 450 ? 'perdi la torre'
+          : hang.net >= 250 ? 'perdi un pezzo'
+          : 'perdi materiale';
+        return result('pezzo-in-presa', 'Pezzo in presa',
+          prefix + PIECE_IT_CAP[hang.capturedType] + ' in ' + hang.capturedSq +
+          ' resta in presa: l\'avversario puo\' giocare ' + hang.san + ' e ' + what +
+          ' (circa ' + fmtPawns(hang.net) + ' pedoni).' + bestPart);
+      }
+    }
+
+    /* 3. Forchetta / inchiodatura create dalla mossa migliore */
+    // Gate PV: se la variante principale (abbastanza lunga) non guadagna
+    // materiale, la tattica non e' vincente qualunque cosa dica il SEE.
+    var pvContradicts = deltaBestEarly !== null && Array.isArray(input.pvBest) &&
+      input.pvBest.length >= 3 && deltaBestEarly <= 0 && !mateBestForMover;
+    // Costo materiale nella PV della migliore: una spiegazione posizionale
+    // (colonna/centro/sviluppo/pedone passato) non deve nasconderlo.
+    // Soglia 150cp: Td1 Axd1 Rxd1 perde qualita' netta -180 (T vs A=320).
+    var pvCostNote = (deltaBestEarly !== null && deltaBestEarly <= -150 &&
+        !mateBestForMover)
+      ? ' Attenzione pero\': nella variante principale perdi circa ' +
+        fmtPawns(-deltaBestEarly) + ' pedoni di materiale, quindi il compenso ' +
+        'deve arrivare da attivita\' e posizione, non dai pezzi.'
+      : '';
+    if (bestRes && bestUci) {
+      var bestTo = bestUci.slice(2, 4);
+      var fork = pvContradicts ? null
+        : forkByMovedPiece(fenAfterBest, bestTo, color, deltaBestEarly);
+      if (fork) {
+        var tNames = fork.targets.map(function (t) {
+          return PIECE_IT[t.type] + ' in ' + t.square;
+        }).join(' e ');
+        var forkBody = (playedIsBest ? prefix : 'La mossa migliore e\' ' + sanBest + ': ') +
+          PIECE_IT[fork.pieceType] + ' crea una forchetta attaccando contemporaneamente ' +
+          tNames + '. L\'avversario non puo\' salvare tutto.';
+        return result('forchetta', playedIsBest ? 'Forchetta' : 'Forchetta mancata', forkBody);
+      }
+      var pin = pvContradicts ? null
+        : pinByMovedPiece(fenAfterBest, bestTo, color, deltaBestEarly);
+      if (pin && (pin.absolute || pin.pinned.value >= 300)) {
+        var pinBody = (playedIsBest ? prefix : 'La mossa migliore e\' ' + sanBest + ': ') +
+          PIECE_IT[pin.pinned.type] + ' in ' + pin.pinned.square + ' resta inchiodato' +
+          (pin.absolute
+            ? ': dietro c\'e\' il re, quindi non puo\' muoversi.'
+            : ': dietro c\'e\' ' + PIECE_IT[pin.behind.type] + ' in ' + pin.behind.square + '.');
+        return result('inchiodatura', playedIsBest ? 'Inchiodatura' : 'Inchiodatura mancata', pinBody);
+      }
+    }
+
+    /* 4. Forchetta avversaria resa possibile dalla mossa giocata */
+    if (fenAfterPlayed && !playedIsBest && (wpLoss === null || wpLoss >= 8)) {
+      var oc = newChess(fenAfterPlayed);
+      if (oc) {
+        var om = [];
+        try { om = oc.moves({ verbose: true }); } catch (e2) { om = []; }
+        for (var j = 0; j < om.length; j++) {
+          // Forchetta sul re = scacco: filtra subito le altre mosse
+          if (!om[j].san || (om[j].san.indexOf('+') === -1 && om[j].san.indexOf('#') === -1)) continue;
+          var ouci = om[j].from + om[j].to + (om[j].promotion || '');
+          var ores = applyUci(fenAfterPlayed, ouci);
+          if (!ores) continue;
+          var ofork = forkByMovedPiece(ores.chess.fen(), om[j].to, opp(color),
+            deltaPlayedEarly !== null ? -deltaPlayedEarly : null);
+          if (ofork && ofork.targets.some(function (t) { return t.type === 'k'; })) {
+            return result('forchetta', 'Forchetta subita',
+              prefix + 'Ora l\'avversario puo\' giocare ' + sanIt(om[j].san) +
+              ': forchetta sul re e su ' +
+              ofork.targets.filter(function (t) { return t.type !== 'k'; })
+                .map(function (t) { return PIECE_IT[t.type] + ' in ' + t.square; }).join(' e ') +
+              '.' + bestPart);
+          }
+        }
+      }
+    }
+
+    /* 5. Materiale nella variante principale */
+    var deltaPlayed = pvMaterialDelta(fen, input.pvPlayed, color);
+    if (!playedIsBest && deltaPlayed !== null && deltaPlayed <= -200) {
+      var pvSan = pvToSan(fen, input.pvPlayed, 6).join(' ');
+      return result('materiale', 'Perdita di materiale',
+        prefix + 'Nella variante principale (' + pvSan + ') resti sotto di circa ' +
+        fmtPawns(-deltaPlayed) + ' pedoni.' + bestPart);
+    }
+    var deltaBest = pvMaterialDelta(fen, input.pvBest, color);
+    if (deltaBest !== null && deltaBest >= 200 && (playedIsBest || wpLoss === null || wpLoss >= 5)) {
+      var pvSanB = pvToSan(fen, input.pvBest, 6).join(' ');
+      return result('materiale', playedIsBest ? 'Guadagno di materiale' : 'Materiale mancato',
+        (playedIsBest ? prefix : 'Con ' + sanBest + ' ') +
+        'nella variante principale (' + pvSanB + ') guadagni circa ' +
+        fmtPawns(deltaBest) + ' pedoni.');
+    }
+
+    /* 6. Re esposto dopo la mossa giocata */
+    if (fenAfterPlayed && parsedBefore && !playedIsBest &&
+        (wpLoss === null || wpLoss >= 8)) {
+      var afterMap = parseFenBoard(fenAfterPlayed);
+      if (afterMap) {
+        var expBefore = kingExposure(parsedBefore.map, color);
+        var expAfter = kingExposure(afterMap.map, color);
+        if (expAfter && expBefore &&
+            expAfter.shield <= 1 && expAfter.shield < expBefore.shield &&
+            expAfter.attackersNear >= 1) {
+          return result('sicurezza-re', 'Re esposto',
+            prefix + 'Indebolisci lo scudo di pedoni davanti al re in ' + expAfter.kingSq +
+            ' mentre i pezzi avversari sono gia\' vicini: l\'attacco diventa molto piu\' facile.' +
+            bestPart);
+        }
+      }
+    }
+
+    /* 7. Pedone passato creato dalla migliore: solo se non cade gratis
+       (gate SEE, es. Txd6) e la PV non lo smentisce. */
+    if (bestRes && bestRes.move.piece === 'p' && !pvContradicts) {
+      var bestMap = parseFenBoard(fenAfterBest);
+      if (bestMap && isPassedPawn(bestMap.map, bestUci.slice(2, 4)) &&
+          seeNet(bestMap.map, bestUci.slice(2, 4), opp(color), bestMap.ep) <= 0 &&
+          !(parsedBefore && isPassedPawn(parsedBefore.map, bestUci.slice(0, 2)))) {
+        return result('pedone-passato', 'Pedone passato',
+          (playedIsBest ? prefix : 'Con ' + sanBest + ' ') +
+          'crei un pedone passato in ' + bestUci.slice(2, 4) +
+          ': nessun pedone avversario puo\' fermarlo sulle colonne vicine.' + pvCostNote);
+      }
+    }
+
+    /* 8. Torre su colonna aperta / semiaperta con la migliore: solo se la
+       colonna davanti alla torre e' davvero libera da pezzi propri. */
+    if (bestRes && bestRes.move.piece === 'r' && bestUci[0] !== bestUci[2]) {
+      var bMap2 = parseFenBoard(fenAfterBest);
+      if (bMap2) {
+        var file = bestUci[2], ownPawns = 0, enemyPawns = 0;
+        for (var s in bMap2.map) {
+          var pc3 = bMap2.map[s];
+          if (pc3.type === 'p' && s[0] === file) {
+            if (pc3.color === color) ownPawns++; else enemyPawns++;
+          }
+        }
+        // Pezzi propri sulla colonna davanti alla torre (verso il campo
+        // avversario): la torre e' bloccata, non preme su nulla.
+        var rookRank = parseInt(bestUci[3], 10);
+        var dirRank = color === 'w' ? 1 : -1;
+        var blockedByOwn = false, pathToSeventhClear = true;
+        var seventhRank = color === 'w' ? 7 : 2;
+        for (var rr = rookRank + dirRank; rr >= 1 && rr <= 8; rr += dirRank) {
+          var pcAhead = bMap2.map[file + rr];
+          if (pcAhead && pcAhead.color === color) blockedByOwn = true;
+          if (pcAhead && ((color === 'w' && rr <= seventhRank) ||
+              (color === 'b' && rr >= seventhRank))) pathToSeventhClear = false;
+        }
+        if (ownPawns === 0 && !blockedByOwn) {
+          return result('colonna-aperta', enemyPawns === 0 ? 'Colonna aperta' : 'Colonna semiaperta',
+            (playedIsBest ? prefix : 'Con ' + sanBest + ' ') +
+            'la torre occupa la colonna ' + file +
+            (enemyPawns === 0 ? ', completamente aperta' : ', senza pedoni tuoi davanti') +
+            ': da li\' preme sui pezzi avversari' +
+            (pathToSeventhClear && rookRank !== seventhRank
+              ? ' e puo\' entrare in ' + (color === 'w' ? 'settima' : 'seconda') + ' traversa.'
+              : '.') + pvCostNote);
+        }
+      }
+    }
+
+    /* 9. Arrocco / sviluppo con la migliore */
+    if (bestRes && bestRes.move.flags &&
+        (bestRes.move.flags.indexOf('k') !== -1 || bestRes.move.flags.indexOf('q') !== -1)) {
+      return result('sviluppo', 'Arrocco',
+        (playedIsBest ? prefix : 'Era il momento di arroccare con ' + sanBest + ': ') +
+        'il re va al sicuro e la torre entra in gioco.' + pvCostNote);
+    }
+    if (bestRes && (bestRes.move.piece === 'n' || bestRes.move.piece === 'b')) {
+      var fromRank = bestUci[1];
+      if ((color === 'w' && fromRank === '1') || (color === 'b' && fromRank === '8')) {
+        // "Prepara l'arrocco" solo se l'arrocco e' ancora possibile e il
+        // re non e' gia' arroccato (es. re in g1/g8 o c1/c8).
+        var castling = parsedBefore ? parsedBefore.castling : '-';
+        var hasCastlingRights = color === 'w'
+          ? (castling.indexOf('K') !== -1 || castling.indexOf('Q') !== -1)
+          : (castling.indexOf('k') !== -1 || castling.indexOf('q') !== -1);
+        var kSqBefore = parsedBefore ? kingSqOf(parsedBefore.map, color) : null;
+        var alreadyCastled = color === 'w'
+          ? (kSqBefore === 'g1' || kSqBefore === 'c1')
+          : (kSqBefore === 'g8' || kSqBefore === 'c8');
+        return result('sviluppo', 'Sviluppo',
+          (playedIsBest ? prefix : 'Meglio sviluppare con ' + sanBest + ': ') +
+          PIECE_IT[bestRes.move.piece] + ' entra in gioco' +
+          (hasCastlingRights && !alreadyCastled
+            ? ' e prepara l\'arrocco.'
+            : ': un pezzo attivo in piu\' vale piu\' di una mossa di pedone a vuoto.') +
+          pvCostNote);
+      }
+    }
+
+    /* 10. Controllo del centro con la migliore */
+    if (bestRes && bestRes.move.piece === 'p') {
+      var toSq = bestUci.slice(2, 4);
+      if (['d4', 'e4', 'd5', 'e5'].indexOf(toSq) !== -1) {
+        return result('centro', 'Centro',
+          (playedIsBest ? prefix : 'Con ' + sanBest + ' ') +
+          'occupi il centro: piu\' spazio per i tuoi pezzi e meno per l\'avversario.' + pvCostNote);
+      }
+    }
+
+    /* 11. Fallback onesto: niente tattiche inventate */
+    if (playedIsBest) {
+      var pvGood = pvToSan(fen, input.pvBest, 6).join(' ');
+      return result('generico', 'Mossa migliore',
+        prefix + 'e\' la prima scelta del motore' +
+        (pvGood ? '. La continuazione principale e\' ' + pvGood + '.' : '.'));
+    }
+    if (wpLoss !== null && wpLoss <= 5) {
+      return result('generico', 'Mossa giocabile',
+        prefix + 'La differenza rispetto a ' + (sanBest || 'la migliore') +
+        ' e\' piccola: entrambe le mosse sono giocabili, il motore preferisce ' +
+        (sanBest || 'l\'alternativa') + ' per ragioni posizionali.');
+    }
+    var cpDiff = (isNum(input.cpBest) && isNum(input.cpAfter))
+      ? Math.abs(cpFor(color, input.cpBest) - cpFor(color, input.cpAfter)) : null;
+    var pvBestSan = pvToSan(fen, input.pvBest, 6).join(' ');
+    return result('generico', 'Mossa imprecisa',
+      prefix + 'Il motore preferisce ' + (sanBest || 'un\'altra mossa') +
+      (cpDiff !== null ? ' di circa ' + fmtPawns(cpDiff) + ' pedoni' : '') +
+      ', ma non emerge una tattica semplice da nominare: il vantaggio e\' posizionale' +
+      (pvBestSan ? ' e si vede nella variante ' + pvBestSan + '.' : '.'));
+  }
+
+  /* ---------------- lezioni post-partita ---------------- */
+
+  var THEME_LESSON = {
+    'pezzo-in-presa': { title: 'Controlla i pezzi in presa',
+      body: 'Prima di confermare una mossa chiediti sempre: cosa puo\' catturare l\'avversario adesso?',
+      action: 'Riprova le posizioni critiche e fai 10 puzzle su pezzi indifesi.' },
+    'forchetta': { title: 'Attenzione alle forchette',
+      body: 'Re e pezzi importanti sulla stessa diagonale o a distanza di cavallo sono bersagli da forchetta.',
+      action: 'Allenati con puzzle sul tema forchetta.' },
+    'inchiodatura': { title: 'Occhio alle inchiodature',
+      body: 'Un pezzo davanti al re o alla donna spesso non puo\' muoversi davvero: controlla le linee aperte.',
+      action: 'Allenati con puzzle sul tema inchiodatura.' },
+    'matto': { title: 'Controlla gli scacchi avversari',
+      body: 'Prima di muovere elenca gli scacchi che l\'avversario puo\' darti: e\' li\' che nascono i matti.',
+      action: 'Fai puzzle di matto in 1 e in 2 finche\' li vedi al volo.' },
+    'materiale': { title: 'Conta attaccanti e difensori',
+      body: 'Negli scambi conta chi attacca e chi difende ogni casa prima di catturare.',
+      action: 'Rivedi gli scambi della partita nella revisione guidata.' },
+    'sicurezza-re': { title: 'Proteggi il re',
+      body: 'Arrocca presto e muovi i pedoni davanti al re solo con un motivo concreto.',
+      action: 'Nella prossima partita: arrocco entro la mossa 10.' },
+    'pedone-passato': { title: 'Spingi i pedoni passati',
+      body: 'Un pedone passato sostenuto vale sempre di piu\' man mano che avanza.',
+      action: 'Studia i finali di pedoni essenziali.' },
+    'colonna-aperta': { title: 'Torri sulle colonne aperte',
+      body: 'Quando una colonna si apre, la torre deve occuparla prima dell\'avversario.',
+      action: 'Cerca le colonne aperte in ogni posizione di mediogioco.' },
+    'sviluppo': { title: 'Sviluppa e arrocca',
+      body: 'Pezzi leggeri fuori e re al sicuro: le prime 10 mosse decidono il resto.',
+      action: 'Ripassa il tuo repertorio di apertura.' },
+    'centro': { title: 'Gioca per il centro',
+      body: 'Chi controlla d4/e4/d5/e5 ha piu\' spazio per tutti i pezzi.',
+      action: 'Ripassa i piani tipici delle tue aperture.' },
+    'generico': { title: 'Confronta le alternative',
+      body: 'Prima di muovere individua 2-3 mosse candidate e confrontale: la prima idea non e\' sempre la migliore.',
+      action: 'Riprova i momenti critici senza guardare la soluzione.' }
+  };
+
+  function lessonsFromGame(graded, moveAnalyses, playerColor) {
+    graded = graded || {};
+    var list = Array.isArray(moveAnalyses) ? moveAnalyses : [];
+    var counts = graded.counts || {};
+    var lessons = [];
+
+    // Solo errori del GIOCATORE: quelli dell'avversario non sono lezioni.
+    // Colore da argomento o da graded.playerColor (gradeGame lo espone);
+    // in mancanza, si deduce dal colore il cui numero di errori coincide
+    // con counts (che conta solo il giocatore).
+    var color = (playerColor === 'w' || playerColor === 'b') ? playerColor
+      : (graded.playerColor === 'w' || graded.playerColor === 'b')
+        ? graded.playerColor : null;
+    if (!color) {
+      var errByColor = { w: 0, b: 0 }, seenColor = { w: false, b: false };
+      list.forEach(function (m) {
+        if (!m || (m.color !== 'w' && m.color !== 'b')) return;
+        seenColor[m.color] = true;
+        var k = typeof m.classification === 'string' ? m.classification
+          : (m.classification && m.classification.key);
+        if (!m.forced && !m.book &&
+            (k === 'errore' || k === 'blunder' || (isNum(m.wpLoss) && m.wpLoss > 10))) {
+          errByColor[m.color]++;
+        }
+      });
+      if (seenColor.w || seenColor.b) {
+        var total = (counts.errore || 0) + (counts.blunder || 0);
+        color = Math.abs(errByColor.w - total) <= Math.abs(errByColor.b - total)
+          ? 'w' : 'b';
+      }
+    }
+
+    // Tema dominante tra errori/blunder (se l'analisi porta un tema)
+    var themeCount = {};
+    var phaseErrors = { apertura: 0, mediogioco: 0, finale: 0 };
+    list.forEach(function (m) {
+      if (!m || m.forced || m.book) return;
+      if (color && m.color !== color) return;
+      var key = typeof m.classification === 'string' ? m.classification
+        : (m.classification && m.classification.key);
+      var isError = key === 'errore' || key === 'blunder' ||
+        (isNum(m.wpLoss) && m.wpLoss > 10);
+      if (!isError) return;
+      var theme = m.theme || (m.explanation && m.explanation.theme) || null;
+      if (theme && THEME_LESSON[theme]) themeCount[theme] = (themeCount[theme] || 0) + 1;
+      var ph = m.phase && phaseErrors.hasOwnProperty(m.phase) ? m.phase : null;
+      if (ph) phaseErrors[ph]++;
+    });
+    var mainTheme = null, mainN = 0;
+    for (var t in themeCount) {
+      if (themeCount[t] > mainN) { mainN = themeCount[t]; mainTheme = t; }
+    }
+
+    var errors = (counts.errore || 0) + (counts.blunder || 0);
+    // 1. Problema principale
+    if (mainTheme) {
+      var L = THEME_LESSON[mainTheme];
+      lessons.push({ title: L.title,
+        body: L.body + (mainN > 1 ? ' In questa partita il tema e\' ricaduto ' + mainN + ' volte.' : ''),
+        action: L.action });
+    } else if ((counts.blunder || 0) > 0) {
+      var nBl = counts.blunder;
+      lessons.push({ title: nBl === 1 ? 'Un blunder ha deciso la partita'
+          : nBl + ' blunder hanno deciso la partita',
+        body: 'La qualita\' complessiva conta, ma ' +
+          (nBl === 1 ? 'un solo errore grave puo\'' : 'errori gravi possono') +
+          ' ribaltare tutto: rallenta nei momenti critici e ricontrolla scacchi, catture e minacce.',
+        action: 'Riprova ' + (nBl === 1 ? 'la posizione del blunder' : 'le posizioni dei blunder') +
+          ' finche\' trovi la mossa giusta senza aiuti.' });
+    } else if (errors > 0) {
+      var worstPhase = null, worstN = 0;
+      for (var ph2 in phaseErrors) {
+        if (phaseErrors[ph2] > worstN) { worstN = phaseErrors[ph2]; worstPhase = ph2; }
+      }
+      lessons.push({ title: worstPhase ? 'Errori soprattutto in ' + worstPhase : 'Precisione da migliorare',
+        body: 'Nessun disastro, ma ' + errors + (errors === 1 ? ' errore ha' : ' errori hanno') +
+          ' pesato sul risultato. La revisione guidata mostra dove.',
+        action: 'Rivedi i momenti critici e riprova quelle posizioni.' });
+    } else {
+      lessons.push({ title: 'Partita pulita',
+        body: 'Nessun errore grave: hai controllato le minacce avversarie con continuita\'.',
+        action: 'Alza il livello del bot o gioca una partita seria senza aiuti.' });
+    }
+
+    // 2. Aspetto positivo da mantenere
+    var phases = graded.phases || {};
+    var bestPhase = null, bestGrade = -1;
+    ['apertura', 'mediogioco', 'finale'].forEach(function (ph) {
+      if (phases[ph] && isNum(phases[ph].grade) && phases[ph].grade > bestGrade) {
+        bestGrade = phases[ph].grade; bestPhase = ph;
+      }
+    });
+    if ((counts.brillante || 0) > 0) {
+      lessons.push({ title: 'Hai trovato una mossa brillante',
+        body: 'Il sacrificio calcolato fino in fondo e\' il segno che il calcolo sta migliorando.',
+        action: 'Riguarda quella posizione e spiega a voce perche\' funzionava.' });
+    } else if (bestPhase && bestGrade >= 7) {
+      lessons.push({ title: 'Buon ' + bestPhase,
+        body: 'In ' + bestPhase + ' hai giocato con precisione (voto ' +
+          String(bestGrade).replace('.', ',') + '): continua con lo stesso approccio.',
+        action: 'Mantieni questa fase come punto di forza e lavora sulle altre.' });
+    } else if (isNum(graded.accuracy) && graded.accuracy >= 80) {
+      lessons.push({ title: 'Buona precisione complessiva',
+        body: 'Accuracy ' + String(graded.accuracy).replace('.', ',') +
+          '%: poche mosse sprecate in tutta la partita.',
+        action: 'Prova lo stesso livello con meno tempo sull\'orologio.' });
+    }
+
+    // 3. Allenamento mirato
+    if (lessons.length < 3) {
+      if (mainTheme && THEME_LESSON[mainTheme]) {
+        lessons.push({ title: 'Allenamento consigliato',
+          body: 'Prima della prossima partita riprova le posizioni critiche di oggi: torneranno nel ripasso tra 1, 3 e 7 giorni.',
+          action: 'Apri "Riprova i miei errori" e risolvile senza suggerimenti.' });
+      } else if (graded.critical && graded.critical.length) {
+        lessons.push({ title: 'Allenamento consigliato',
+          body: 'Le posizioni critiche di questa partita sono gia\' pronte come esercizi.',
+          action: 'Usa "Riprova i miei errori": torneranno anche tra 1, 3 e 7 giorni.' });
+      } else {
+        lessons.push({ title: 'Prossimo passo',
+          body: 'Alterna partite e puzzle: la tattica vista nei puzzle deve diventare automatica in partita.',
+          action: 'Sessione di oggi: 10 puzzle adattivi e una partita guidata.' });
+      }
+    }
+    return lessons.slice(0, 3);
+  }
+
+  /* ---------------- hint progressivi ---------------- */
+
+  var THEME_HINT = {
+    fork: 'Cerca una mossa che attacca due pezzi contemporaneamente.',
+    forchetta: 'Cerca una mossa che attacca due pezzi contemporaneamente.',
+    pin: 'Cerca un pezzo che non puo\' muoversi perche\' dietro c\'e\' qualcosa di importante.',
+    inchiodatura: 'Cerca un pezzo che non puo\' muoversi perche\' dietro c\'e\' qualcosa di importante.',
+    skewer: 'Cerca una linea in cui un pezzo prezioso e\' davanti a uno meno prezioso.',
+    infilata: 'Cerca una linea in cui un pezzo prezioso e\' davanti a uno meno prezioso.',
+    hangingPiece: 'C\'e\' un pezzo indifeso da catturare.',
+    'pezzo-in-presa': 'C\'e\' un pezzo indifeso da catturare.',
+    mate: 'Il re avversario e\' in pericolo: cerca gli scacchi.',
+    mateIn1: 'C\'e\' un matto in una mossa: prova tutti gli scacchi.',
+    mateIn2: 'C\'e\' un matto in due: il primo scacco forza la risposta.',
+    matto: 'Il re avversario e\' in pericolo: cerca gli scacchi.',
+    discoveredAttack: 'Muovendo un pezzo puoi scoprire l\'attacco di quello dietro.',
+    discoveredCheck: 'Muovendo un pezzo puoi dare scacco scoperto.',
+    deflection: 'Puoi deviare un difensore dal suo compito.',
+    attraction: 'Puoi attirare un pezzo avversario su una casa sfavorevole.',
+    sacrifice: 'Valuta un sacrificio: materiale in cambio di attacco o matto.',
+    promotion: 'Un pedone puo\' promuovere o minacciare di farlo.',
+    endgame: 'Nel finale attiva il re e spingi i pedoni passati.',
+    advantage: 'C\'e\' un modo per ottenere un vantaggio concreto: cerca scacchi, catture e minacce.',
+    crushing: 'La posizione avversaria crolla: cerca la mossa piu\' forzante.'
+  };
+
+  function zoneOf(sq) {
+    if (!sq) return 'sulla scacchiera';
+    var x = FILES.indexOf(sq[0]), y = parseInt(sq[1], 10);
+    if (x >= 2 && x <= 5 && y >= 3 && y <= 6) return 'al centro';
+    if (x >= 5) return 'sul lato di re';
+    if (x <= 2) return 'sul lato di donna';
+    return 'sulla scacchiera';
+  }
+
+  /*
+   * hintFor(fen, bestUci, level 1..3, theme?)
+   * 1: indizio concettuale (senza pezzo ne' casa)
+   * 2: pezzo da muovere + zona
+   * 3: mossa completa in notazione italiana
+   */
+  function hintFor(fen, bestUci, level, theme) {
+    var lv = clamp(isNum(level) ? Math.round(level) : 1, 1, 3);
+    var parsed = parseFenBoard(fen);
+    var parts = uciParts(bestUci);
+    var piece = (parsed && parts) ? parsed.map[parts.from] : null;
+    var san = bestUci ? sanOf(fen, bestUci) : '';
+
+    if (lv === 3) {
+      return san ? 'La mossa e\' ' + san + ' (' + bestUci.slice(0, 2) + '-' + bestUci.slice(2, 4) + ').'
+        : 'Guarda scacchi, catture e minacce: la mossa migliore e\' forzante.';
+    }
+    if (lv === 2) {
+      if (piece) {
+        return 'Guarda ' + PIECE_IT[piece.type] + ' in ' + parts.from +
+          ': la mossa giusta e\' sua, ' + zoneOf(parts.to) + '.';
+      }
+      return 'Concentrati ' + zoneOf(parts && parts.to) + ': li\' c\'e\' la mossa chiave.';
+    }
+    // livello 1: concetto, verificato se possibile
+    if (theme && THEME_HINT[theme]) return THEME_HINT[theme];
+    if (bestUci && fen) {
+      var res = applyUci(fen, bestUci);
+      if (res) {
+        if (res.chess.isCheckmate()) return THEME_HINT.mateIn1;
+        var mover = parsed ? parsed.turn : 'w';
+        if (forkByMovedPiece(res.chess.fen(), bestUci.slice(2, 4), mover)) return THEME_HINT.fork;
+        if (pinByMovedPiece(res.chess.fen(), bestUci.slice(2, 4), mover)) return THEME_HINT.pin;
+        if (res.move.captured &&
+            seeCaptureNet(parsed.map, bestUci.slice(0, 2), bestUci.slice(2, 4),
+              !!(res.move.flags && res.move.flags.indexOf('e') !== -1)) > 0) {
+          return THEME_HINT.hangingPiece;
+        }
+        if (res.chess.inCheck()) return 'Cerca uno scacco che crea anche una seconda minaccia.';
+        var afterParsed = parseFenBoard(res.chess.fen());
+        if (res.move.piece === 'p' && afterParsed &&
+            isPassedPawn(afterParsed.map, bestUci.slice(2, 4)) &&
+            seeNet(afterParsed.map, bestUci.slice(2, 4), opp(mover), afterParsed.ep) <= 0) {
+          return 'Un pedone puo\' diventare passato: spingilo e sostienilo.';
+        }
+      }
+    }
+    return 'Cerca nell\'ordine: scacchi, catture, minacce. C\'e\' una mossa nettamente migliore delle altre.';
+  }
+
+  /* ---------------- export ---------------- */
+  root.CC = root.CC || {};
+  root.CC.coach = {
+    winPct: winPct,
+    mateToCp: mateToCp,
+    classifyMove: classifyMove,
+    gradeGame: gradeGame,
+    detectPhase: detectPhase,
+    explainMove: explainMove,
+    lessonsFromGame: lessonsFromGame,
+    hintFor: hintFor,
+    // extra utili alla UI
+    accuracyForWpLoss: accuracyForWpLoss,
+    gradeFromAccuracy: gradeFromAccuracy,
+    sacrificedValueOf: sacrificedValueOf,
+    sanIt: sanIt,
+    pvToSan: pvToSan
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = root.CC.coach;
+})(typeof window !== 'undefined' ? window : globalThis);

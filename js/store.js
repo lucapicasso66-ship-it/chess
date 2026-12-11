@@ -1,0 +1,1093 @@
+/*
+ * Scacchi Coach — persistenza locale (CC.store)
+ * localStorage chiave 'scacchi-coach-v1'; in Node (o se localStorage non è
+ * disponibile) usa una memoria volatile, così i test girano ovunque.
+ * Nessun crash su dati corrotti/vecchi: load() ritorna default + recovered.
+ */
+(function (root) {
+  'use strict';
+
+  var KEY = 'scacchi-coach-v1';
+  var CORRUPT_KEY = 'scacchi-coach-v1-corrupt'; // copia grezza se load() trova dati illeggibili
+  var VERSION = 1;
+  var DAY = 24 * 60 * 60 * 1000;
+  var INTERVALS = [1, 3, 7, 16, 35]; // giorni, ripetizione dilazionata
+  var DEBOUNCE_MS = 300;
+  var MAX_GAMES = 500;
+  var MAX_MISTAKES = 1000;
+  var MAX_SEEN = 3000;
+  var MAX_PGN_CHARS = 200 * 1024; // per partita
+  var MAX_MOVES = 2000;           // semimosse per partita
+  var MAX_IMPORT_CHARS = 32 * 1024 * 1024;
+  var UCI_RE = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
+  var FEN_RE = /^[1-8pnbrqkPNBRQK]+(?:\/[1-8pnbrqkPNBRQK]+){7} [wb] (?:-|[KQkq]{1,4}) (?:-|[a-h][36]) \d{1,3} \d{1,4}$/;
+
+  /* ---------------- storage backend ---------------- */
+
+  var memoryStore = {}; // fallback volatile (Node / file:// senza permessi)
+
+  function detectStorage() {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return null;
+      var probe = KEY + '__probe__';
+      localStorage.setItem(probe, '1');
+      localStorage.removeItem(probe);
+      return localStorage;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  var backend = detectStorage();
+  var lastError = null;
+  /* Esito dell'ultimo salvataggio, leggibile dalla UI via lastSaveInfo():
+   * {ok, trimmed, droppedGames, droppedMistakes, reason, at}. trimmed=true
+   * significa che su disco è finita una copia tagliata per quota piena e
+   * che lo stato in memoria è stato alleggerito allo stesso modo. */
+  var lastSaveInfo = null;
+  var recoveredFlag = false; // true se l'ultimo load() ha trovato dati corrotti
+  var pendingTimer = null;
+  var pendingState = null;
+
+  function storageGet(key) {
+    var k = key || KEY;
+    if (backend) return backend.getItem(k);
+    return Object.prototype.hasOwnProperty.call(memoryStore, k) ? memoryStore[k] : null;
+  }
+
+  function storageSet(value, key) {
+    var k = key || KEY;
+    if (backend) backend.setItem(k, value);
+    else memoryStore[k] = value;
+  }
+
+  function storageRemove(key) {
+    var k = key || KEY;
+    if (backend) backend.removeItem(k);
+    else delete memoryStore[k];
+  }
+
+  /* ---------------- utilità ---------------- */
+
+  function isPlainObject(v) {
+    return v !== null && typeof v === 'object' && !Array.isArray(v);
+  }
+
+  function clone(v) {
+    if (v === undefined) return undefined;
+    return JSON.parse(JSON.stringify(v));
+  }
+
+  function makeId(prefix) {
+    return (prefix || 'id') + '-' + Date.now().toString(36) + '-' +
+      Math.random().toString(36).slice(2, 9);
+  }
+
+  function num(v, fallback) {
+    return (typeof v === 'number' && isFinite(v)) ? v : fallback;
+  }
+
+  /* --- validatori per sanitize/import: tipi sbagliati (es. payload HTML
+   * in un campo numerico) vengono scartati/sostituiti, mai trattenuti --- */
+
+  function clampNum(v, min, max, fallback) {
+    if (typeof v !== 'number' || !isFinite(v)) return fallback;
+    return Math.min(max, Math.max(min, v));
+  }
+
+  function clampInt(v, min, max, fallback) {
+    var n = clampNum(v, min, max, null);
+    return n === null ? fallback : Math.round(n);
+  }
+
+  function cleanStr(v, maxLen, fallback) {
+    if (typeof v !== 'string') return fallback === undefined ? null : fallback;
+    return v.length > maxLen ? v.slice(0, maxLen) : v;
+  }
+
+  function cleanBool(v, fallback) {
+    return typeof v === 'boolean' ? v : fallback;
+  }
+
+  /* lastDay canonico 'YYYY-MM-DD' (locale). Formato vecchio app:
+   * Date#toDateString() ("Fri Dec 11 2026"): migra invece di azzerare,
+   * altrimenti la streak ripartiva da 1 a ogni ricarica. */
+  function cleanLastDay(v) {
+    if (typeof v !== 'string') return null;
+    var s = v.trim();
+    var m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (m) {
+      var y = +m[1], mo = +m[2], d = +m[3];
+      var dt = new Date(y, mo - 1, d);
+      return (dt.getFullYear() === y && dt.getMonth() === mo - 1 &&
+        dt.getDate() === d) ? s : null;
+    }
+    if (/^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{4}$/.test(s)) {
+      var parsed = new Date(s);
+      if (!isNaN(parsed.getTime())) {
+        var mm = String(parsed.getMonth() + 1), dd = String(parsed.getDate());
+        return parsed.getFullYear() + '-' + (mm.length < 2 ? '0' : '') + mm +
+          '-' + (dd.length < 2 ? '0' : '') + dd;
+      }
+    }
+    return null;
+  }
+
+  function isUci(v) {
+    return typeof v === 'string' && UCI_RE.test(v);
+  }
+
+  function cleanUciList(v) {
+    if (!Array.isArray(v)) return [];
+    var out = [];
+    for (var i = 0; i < v.length && out.length < MAX_MOVES; i++) {
+      if (isUci(v[i])) out.push(v[i]);
+    }
+    return out;
+  }
+
+  function cleanFen(v) {
+    return (typeof v === 'string' && v.length <= 200 && FEN_RE.test(v.trim()))
+      ? v.trim() : null;
+  }
+
+  function cleanColor(v) {
+    return v === 'b' ? 'b' : 'w';
+  }
+
+  function cleanMode(v) {
+    return (v === 'seria' || v === 'importata' || v === 'allenamento') ? v : 'allenamento';
+  }
+
+  function cleanLevel(v) {
+    if (v === 'importata') return 'importata';
+    return clampInt(v, 600, 2800, null);
+  }
+
+  function safeKey(k) {
+    return typeof k === 'string' && k.length > 0 && k.length <= 120 &&
+      k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
+  }
+
+  /* Mappa chiave -> numero (clampato); chiavi/record invalidi scartati. */
+  function cleanNumMap(v, min, max, maxEntries) {
+    var out = {};
+    if (!isPlainObject(v)) return out;
+    var keys = Object.keys(v);
+    for (var i = 0; i < keys.length && Object.keys(out).length < maxEntries; i++) {
+      var k = keys[i];
+      if (!safeKey(k)) continue;
+      var n = clampNum(v[k], min, max, null);
+      if (n !== null) out[k] = n;
+    }
+    return out;
+  }
+
+  /* ---------------- stato di default ---------------- */
+
+  function defaultState() {
+    return {
+      version: VERSION,
+      recovered: false,
+      settings: {
+        theme: 'auto',
+        boardTheme: 'verde',
+        sound: true,
+        vibrate: true,
+        coords: true,
+        level: 1300,
+        sessionMin: 15,
+        autoQueen: false,
+        antiBlunder: true,
+        showEval: false
+      },
+      profile: {
+        puzzleRating: 1300,
+        themeRatings: {},
+        sessions: 0,
+        lastDay: null,
+        streak: 0
+      },
+      games: [],
+      puzzles: { attempts: 0, solved: 0, byTheme: {}, review: [], seen: {} },
+      openings: { progress: {} },
+      endgames: { done: {} },
+      mistakes: [],
+      /* Biblioteca di studio: progresso partite classiche/lezioni,
+       * studi PGN importati dall'utente e puzzle personali. */
+      studyProgress: { games: {}, lessons: {} },
+      studies: [],
+      personalPuzzles: [],
+      currentGame: null,
+      stats: {
+        gamesPlayed: 0,
+        wins: 0,
+        draws: 0,
+        losses: 0,
+        blunders: 0,
+        errors: 0,
+        accuracySum: 0,
+        accuracyCount: 0,
+        lastBackupAt: null,
+        createdAt: Date.now()
+      }
+    };
+  }
+
+  function sanitizeGrade(g) {
+    if (!isPlainObject(g)) return null;
+    function phase(p) {
+      if (!isPlainObject(p)) return null;
+      return {
+        grade: clampNum(p.grade, 0, 10, 0),
+        accuracy: clampNum(p.accuracy, 0, 100, 0),
+        moves: clampInt(p.moves, 0, MAX_MOVES, 0)
+      };
+    }
+    var phases = isPlainObject(g.phases) ? g.phases : {};
+    return {
+      grade: clampNum(g.grade, 0, 10, null),
+      rawGrade: clampNum(g.rawGrade, 0, 10, null),
+      accuracy: clampNum(g.accuracy, 0, 100, 0),
+      acpl: clampInt(g.acpl, 0, 2000, 0),
+      counts: cleanNumMap(g.counts, 0, 10000, 20),
+      phases: {
+        apertura: phase(phases.apertura),
+        mediogioco: phase(phases.mediogioco),
+        finale: phase(phases.finale)
+      },
+      critical: (Array.isArray(g.critical) ? g.critical : [])
+        .filter(function (n) { return typeof n === 'number' && isFinite(n); })
+        .slice(0, 8).map(function (n) { return Math.round(n); }),
+      cappedByBlunder: cleanBool(g.cappedByBlunder, false),
+      blunderCap: clampNum(g.blunderCap, 0, 10, null),
+      blunders: clampInt(g.blunders, 0, 10000, 0),
+      reliable: cleanBool(g.reliable, true),
+      significantMoves: clampInt(g.significantMoves, 0, MAX_MOVES, 0),
+      moves: clampInt(g.moves, 0, MAX_MOVES, 0)
+    };
+  }
+
+  function sanitizeGame(g) {
+    if (!isPlainObject(g)) return null;
+    var opening = null;
+    if (typeof g.opening === 'string') opening = cleanStr(g.opening, 120).replace(/[<>]/g, '');
+    else if (isPlainObject(g.opening)) {
+      opening = {
+        name: cleanStr(g.opening.name, 120, '').replace(/[<>]/g, ''),
+        eco: cleanStr(g.opening.eco, 10, '')
+      };
+    }
+    /* moveAnalyses NON viene persistita: è ricalcolabile dal PGN e
+     * gonfierebbe la quota a ogni partita analizzata. */
+    return {
+      id: (cleanStr(g.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('game'),
+      date: clampNum(g.date, 0, 4102444800000, Date.now()),
+      playerColor: cleanColor(g.playerColor),
+      level: cleanLevel(g.level),
+      mode: cleanMode(g.mode),
+      result: ['1-0', '0-1', '1/2-1/2', '*'].indexOf(g.result) >= 0 ? g.result : '*',
+      pgn: cleanStr(g.pgn, MAX_PGN_CHARS, ''),
+      movesUci: cleanUciList(g.movesUci),
+      grade: sanitizeGrade(g.grade),
+      opening: opening,
+      startFen: cleanFen(g.startFen),
+      fromFenStart: cleanFen(g.fromFenStart),
+      hintsUsed: clampInt(g.hintsUsed, 0, 10000, 0)
+    };
+  }
+
+  function sanitizeCurrentGame(cg) {
+    if (!isPlainObject(cg)) return null;
+    var clocks = null;
+    if (isPlainObject(cg.clocks)) {
+      clocks = {
+        w: clampNum(cg.clocks.w, 0, 86400000, 0),
+        b: clampNum(cg.clocks.b, 0, 86400000, 0)
+      };
+    }
+    return {
+      id: (cleanStr(cg.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('game'),
+      playerColor: cleanColor(cg.playerColor),
+      level: clampInt(cg.level, 600, 2800, 1300),
+      mode: cleanMode(cg.mode),
+      tc: ['nessuno', '10+5', '5+3', '3+2'].indexOf(cg.tc) >= 0 ? cg.tc : 'nessuno',
+      fen: cleanFen(cg.fen),
+      pgn: cleanStr(cg.pgn, MAX_PGN_CHARS, ''),
+      movesUci: cleanUciList(cg.movesUci),
+      clocks: clocks,
+      hintsUsed: clampInt(cg.hintsUsed, 0, 10000, 0),
+      startedAt: clampNum(cg.startedAt, 0, 4102444800000, Date.now()),
+      orientation: cleanColor(cg.orientation || cg.playerColor),
+      startFen: cleanFen(cg.startFen),
+      fromFenStart: cleanFen(cg.fromFenStart)
+    };
+  }
+
+  function sanitizeMistake(m) {
+    /* bestUci/playedUci obbligatorie e UCI valide: senza, il ripasso
+     * non può funzionare e il record viene scartato. */
+    if (!isPlainObject(m)) return null;
+    var fen = cleanFen(m.fen);
+    var played = isUci(m.playedUci) ? m.playedUci : (isUci(m.move) ? m.move : null);
+    if (!fen || !played || !isUci(m.bestUci)) return null;
+    var now = Date.now();
+    return {
+      id: (cleanStr(m.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('mistake'),
+      fen: fen,
+      playedUci: played,
+      bestUci: m.bestUci,
+      sanPlayed: (cleanStr(m.sanPlayed, 20) || '').replace(/[^a-zA-Z0-9+#=x-]/g, '') || null,
+      sanBest: (cleanStr(m.sanBest, 20) || '').replace(/[^a-zA-Z0-9+#=x-]/g, '') || null,
+      theme: (cleanStr(m.theme, 60) || '').replace(/[^a-zA-Z0-9_-]/g, '') || null,
+      explanation: (cleanStr(m.explanation, 2000) || '').replace(/[<>]/g, '') || null,
+      due: clampNum(m.due, 0, 4102444800000, now + INTERVALS[0] * DAY),
+      intervalDays: clampNum(m.intervalDays, 0, 365, INTERVALS[0]),
+      reps: clampInt(m.reps, 0, 10000, 0),
+      lapses: clampInt(m.lapses, 0, 10000, 0),
+      occurrences: clampInt(m.occurrences, 1, 10000, 1),
+      createdAt: clampNum(m.createdAt, 0, 4102444800000, now),
+      lastSeenAt: clampNum(m.lastSeenAt, 0, 4102444800000, null),
+      lastReviewedAt: clampNum(m.lastReviewedAt, 0, 4102444800000, null)
+    };
+  }
+
+  /* --- biblioteca di studio: titoli importati = input ostile potenziale.
+   * Lunghezze cappate e <> rimossi qui; la UI fa comunque esc() ovunque. --- */
+  var MAX_STUDIES = 100;
+  var MAX_PERSONAL_PUZZLES = 500;
+  var MAX_PUZZLE_MOVES = 60;
+
+  function cleanTitle(v, maxLen) {
+    return (cleanStr(v, maxLen || 200, '') || '').replace(/[<>]/g, '').trim();
+  }
+
+  function sanitizeStudyProgress(sp) {
+    var out = { games: {}, lessons: {} };
+    if (!isPlainObject(sp)) return out;
+    if (isPlainObject(sp.games)) {
+      Object.keys(sp.games).slice(0, 500).forEach(function (k) {
+        var v = sp.games[k];
+        if (!safeKey(k) || !isPlainObject(v)) return;
+        out.games[k] = {
+          ply: clampInt(v.ply, 0, MAX_MOVES, 0),
+          done: cleanBool(v.done, false)
+        };
+      });
+    }
+    if (isPlainObject(sp.lessons)) {
+      Object.keys(sp.lessons).slice(0, 500).forEach(function (k) {
+        var v = sp.lessons[k];
+        if (!safeKey(k)) return;
+        /* done: booleano o timestamp di completamento -> normalizza a true */
+        if (v === true || (typeof v === 'number' && isFinite(v) && v > 0)) {
+          out.lessons[k] = true;
+        }
+      });
+    }
+    return out;
+  }
+
+  function sanitizeStudy(s) {
+    if (!isPlainObject(s)) return null;
+    var movesUci = cleanUciList(s.movesUci);
+    var pgn = cleanStr(s.pgn, MAX_PGN_CHARS, '');
+    if (!movesUci.length && !pgn) return null; // studio vuoto: inutile
+    var year = '';
+    if (typeof s.year === 'number' && isFinite(s.year)) year = String(Math.round(s.year));
+    else year = cleanTitle(s.year, 20);
+    return {
+      id: (cleanStr(s.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('study'),
+      title: cleanTitle(s.title, 200) || 'Studio senza titolo',
+      white: cleanTitle(s.white, 120),
+      black: cleanTitle(s.black, 120),
+      year: year,
+      event: cleanTitle(s.event, 200),
+      result: ['1-0', '0-1', '1/2-1/2', '*'].indexOf(s.result) >= 0 ? s.result : '*',
+      startFen: cleanFen(s.startFen),
+      pgn: pgn,
+      movesUci: movesUci,
+      createdAt: clampNum(s.createdAt, 0, 4102444800000, Date.now())
+    };
+  }
+
+  function sanitizePersonalPuzzle(p) {
+    if (!isPlainObject(p)) return null;
+    var fen = cleanFen(p.fen);
+    if (!fen) return null;
+    var moves = cleanUciList(p.moves).slice(0, MAX_PUZZLE_MOVES);
+    if (!moves.length) return null;
+    return {
+      id: (cleanStr(p.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('ppuzzle'),
+      title: cleanTitle(p.title, 200) || 'Puzzle personale',
+      fen: fen,
+      moves: moves,
+      createdAt: clampNum(p.createdAt, 0, 4102444800000, Date.now())
+    };
+  }
+
+  /* Ricostruisce lo stato dai soli campi noti e validati: campi extra,
+   * tipi sbagliati e stringhe enormi non sopravvivono a load/import/save.
+   * I cap si applicano PRIMA della validazione record-per-record (tieni i
+   * più recenti), così un import da 100k record resta leggero. */
+  function sanitize(state) {
+    var src = isPlainObject(state) ? state : {};
+    var d = defaultState();
+    var settings = isPlainObject(src.settings) ? src.settings : {};
+    var profile = isPlainObject(src.profile) ? src.profile : {};
+    var puzzles = isPlainObject(src.puzzles) ? src.puzzles : {};
+    var openings = isPlainObject(src.openings) ? src.openings : {};
+    var endgames = isPlainObject(src.endgames) ? src.endgames : {};
+    var stats = isPlainObject(src.stats) ? src.stats : {};
+
+    var byTheme = {};
+    if (isPlainObject(puzzles.byTheme)) {
+      Object.keys(puzzles.byTheme).slice(0, 200).forEach(function (k) {
+        var v = puzzles.byTheme[k];
+        if (!safeKey(k) || /[^a-zA-Z0-9_-]/.test(k) || !isPlainObject(v)) return;
+        byTheme[k] = {
+          attempts: clampInt(v.attempts, 0, 1000000, 0),
+          solved: clampInt(v.solved, 0, 1000000, 0)
+        };
+      });
+    }
+
+    /* seen canonico {at,success,hints}; formato vecchio app: timestamp nudo.
+     * Migra invece di scartare, altrimenti ogni save perdeva i puzzle visti. */
+    function seenAt(v) {
+      if (typeof v === 'number' && isFinite(v)) return v;
+      return isPlainObject(v) ? num(v.at, 0) : 0;
+    }
+    var seen = {};
+    if (isPlainObject(puzzles.seen)) {
+      var seenKeys = Object.keys(puzzles.seen).filter(safeKey);
+      seenKeys.sort(function (a, b) {
+        return seenAt(puzzles.seen[a]) - seenAt(puzzles.seen[b]);
+      });
+      seenKeys.slice(-MAX_SEEN).forEach(function (k) {
+        var v = puzzles.seen[k];
+        if (typeof v === 'number' && isFinite(v)) {
+          seen[k] = { at: clampNum(v, 0, 4102444800000, 0), success: false, hints: 0 };
+          return;
+        }
+        if (!isPlainObject(v)) return;
+        seen[k] = {
+          at: clampNum(v.at, 0, 4102444800000, 0),
+          success: cleanBool(v.success, false),
+          hints: clampInt(v.hints, 0, 10, 0)
+        };
+      });
+    }
+
+    /* review canonico: snapshot completo {id,fen,moves,...}. Formato vecchio
+     * app {id,due}: si conserva (fen null, snapshot da ricostruire dal DB
+     * puzzle) invece di scartarlo a ogni save. Dedup per id, vince l'ultimo. */
+    var reviewById = {}, reviewOrder = [];
+    (Array.isArray(puzzles.review) ? puzzles.review.slice(-500) : [])
+      .forEach(function (r) {
+        if (!isPlainObject(r)) return;
+        var id = (typeof r.id === 'string' || typeof r.id === 'number')
+          ? String(r.id).slice(0, 64) : null;
+        var fen = cleanFen(r.fen);
+        if (!fen && id === null) return;
+        var entry = {
+          id: id,
+          fen: fen,
+          moves: cleanUciList(r.moves),
+          rating: clampInt(r.rating, 400, 3000, 1300),
+          themes: (Array.isArray(r.themes) ? r.themes : [])
+            .filter(function (t) { return typeof t === 'string'; })
+            .slice(0, 10)
+            .map(function (t) { return t.slice(0, 60).replace(/[^a-zA-Z0-9_-]/g, ''); })
+            .filter(Boolean),
+          due: clampNum(r.due, 0, 4102444800000, Date.now() + DAY),
+          intervalDays: clampNum(r.intervalDays, 0, 365, 1)
+        };
+        var key = id !== null ? 'id:' + id : 'fen:' + fen;
+        if (!reviewById[key]) reviewOrder.push(key);
+        /* uno snapshot completo non viene degradato da un vecchio {id,due} */
+        if (!reviewById[key] || entry.fen || !reviewById[key].fen) {
+          reviewById[key] = entry;
+        } else {
+          reviewById[key].due = entry.due;
+        }
+      });
+    var review = reviewOrder.map(function (k) { return reviewById[k]; });
+
+    var sessionMin = [5, 15, 30].indexOf(settings.sessionMin) >= 0
+      ? settings.sessionMin : 15;
+
+    return {
+      version: VERSION,
+      recovered: cleanBool(src.recovered, false),
+      settings: {
+        theme: ['auto', 'chiaro', 'scuro', 'light', 'dark'].indexOf(settings.theme) >= 0
+          ? settings.theme : d.settings.theme,
+        boardTheme: cleanStr(settings.boardTheme, 30, d.settings.boardTheme)
+          .replace(/[^a-zA-Z0-9_-]/g, '') || d.settings.boardTheme,
+        sound: cleanBool(settings.sound, d.settings.sound),
+        vibrate: cleanBool(settings.vibrate, d.settings.vibrate),
+        coords: cleanBool(settings.coords, d.settings.coords),
+        level: clampInt(settings.level, 600, 2800, d.settings.level),
+        sessionMin: sessionMin,
+        autoQueen: cleanBool(settings.autoQueen, d.settings.autoQueen),
+        antiBlunder: cleanBool(settings.antiBlunder, d.settings.antiBlunder),
+        showEval: cleanBool(settings.showEval, d.settings.showEval)
+      },
+      profile: {
+        puzzleRating: clampInt(profile.puzzleRating, 400, 3000, 1300),
+        themeRatings: cleanNumMap(profile.themeRatings, 400, 3000, 200),
+        sessions: clampInt(profile.sessions, 0, 1000000, 0),
+        lastDay: cleanLastDay(profile.lastDay),
+        streak: clampInt(profile.streak, 0, 100000, 0)
+      },
+      games: (Array.isArray(src.games) ? src.games.slice(-MAX_GAMES) : [])
+        .map(sanitizeGame).filter(Boolean),
+      puzzles: {
+        attempts: clampInt(puzzles.attempts, 0, 1000000, 0),
+        solved: clampInt(puzzles.solved, 0, 1000000, 0),
+        byTheme: byTheme,
+        review: review,
+        seen: seen
+      },
+      openings: { progress: cleanNumMap(openings.progress, 0, 1000000, 1000) },
+      endgames: { done: cleanNumMap(endgames.done, 0, 4102444800000, 1000) },
+      mistakes: (Array.isArray(src.mistakes) ? src.mistakes.slice(-MAX_MISTAKES) : [])
+        .map(sanitizeMistake).filter(Boolean),
+      studyProgress: sanitizeStudyProgress(src.studyProgress),
+      studies: (Array.isArray(src.studies) ? src.studies.slice(-MAX_STUDIES) : [])
+        .map(sanitizeStudy).filter(Boolean),
+      personalPuzzles: (Array.isArray(src.personalPuzzles)
+        ? src.personalPuzzles.slice(-MAX_PERSONAL_PUZZLES) : [])
+        .map(sanitizePersonalPuzzle).filter(Boolean),
+      currentGame: sanitizeCurrentGame(src.currentGame),
+      stats: {
+        gamesPlayed: clampInt(stats.gamesPlayed, 0, 1000000, 0),
+        wins: clampInt(stats.wins, 0, 1000000, 0),
+        draws: clampInt(stats.draws, 0, 1000000, 0),
+        losses: clampInt(stats.losses, 0, 1000000, 0),
+        blunders: clampInt(stats.blunders, 0, 1000000, 0),
+        errors: clampInt(stats.errors, 0, 1000000, 0),
+        accuracySum: clampNum(stats.accuracySum, 0, 100000000, 0),
+        accuracyCount: clampInt(stats.accuracyCount, 0, 1000000, 0),
+        lastBackupAt: clampNum(stats.lastBackupAt, 0, 4102444800000, null),
+        createdAt: clampNum(stats.createdAt, 0, 4102444800000, d.stats.createdAt)
+      }
+    };
+  }
+
+  /* ---------------- load / save ---------------- */
+
+  function load() {
+    recoveredFlag = false;
+    var raw;
+    try {
+      raw = storageGet();
+    } catch (e) {
+      lastError = e;
+      recoveredFlag = true;
+      var d0 = defaultState();
+      d0.recovered = true;
+      return d0;
+    }
+    if (raw === null || raw === undefined || raw === '') return defaultState();
+    try {
+      var parsed = JSON.parse(raw);
+      if (!isPlainObject(parsed)) throw new Error('stato non valido');
+      if (typeof parsed.version === 'number' && parsed.version > VERSION) {
+        throw new Error('versione futura');
+      }
+      var state = sanitize(parsed);
+      state.recovered = false;
+      return state;
+    } catch (e) {
+      /* JSON corrotto o versione non supportata: default senza crash.
+       * Il dato grezzo viene copiato in CORRUPT_KEY PRIMA che un save
+       * possa sovrascrivere la chiave principale, così la UI può avvisare
+       * (state.recovered / store.recovered()) e il dato resta recuperabile. */
+      lastError = e;
+      recoveredFlag = true;
+      try {
+        if (typeof raw === 'string' && raw && storageGet(CORRUPT_KEY) !== raw) {
+          storageSet(raw.slice(0, MAX_IMPORT_CHARS), CORRUPT_KEY);
+        }
+      } catch (e2) { /* backup best-effort: non bloccare l'avvio */ }
+      var d = defaultState();
+      d.recovered = true;
+      return d;
+    }
+  }
+
+  function serialize(state) {
+    /* Si persiste solo la copia sanitizzata: cap, tipi validati e
+     * moveAnalyses rimosse valgono anche per i save normali, non solo
+     * per load/import. Lo stato in memoria non viene toccato. */
+    var copy = sanitize(state);
+    delete copy.recovered; // flag transitorio, non va persistito
+    return JSON.stringify(copy);
+  }
+
+  function isQuotaError(e) {
+    return !!e && (e.name === 'QuotaExceededError' ||
+      e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014);
+  }
+
+  function writeNow(state) {
+    try {
+      storageSet(serialize(state));
+      lastError = null;
+      lastSaveInfo = { ok: true, trimmed: false, droppedGames: 0,
+        droppedMistakes: 0, reason: null, at: Date.now() };
+      return true;
+    } catch (e) {
+      lastError = e;
+      if (!isQuotaError(e)) {
+        lastSaveInfo = { ok: false, trimmed: false, droppedGames: 0,
+          droppedMistakes: 0, reason: 'error', at: Date.now() };
+        return false;
+      }
+      /* Quota piena: riprova con copie via via più alleggerite. Se una
+       * copia tagliata viene persistita, lo stato in memoria viene
+       * alleggerito allo stesso modo (niente divergenza disco/memoria) e
+       * lastSaveInfo segnala trimmed + quanti record sono caduti, così
+       * la UI può avvisare l'utente. */
+      var attempts = [
+        { games: 50, mistakes: 200, seen: false, review: true, studies: 20, personalPuzzles: 100 },
+        { games: 10, mistakes: 50, seen: false, review: false, studies: 5, personalPuzzles: 20 },
+        { games: 0, mistakes: 0, seen: false, review: false, studies: 0, personalPuzzles: 0 }
+      ];
+      for (var i = 0; i < attempts.length; i++) {
+        var a = attempts[i];
+        try {
+          var trimmed = clone(state);
+          var droppedGames = 0, droppedMistakes = 0;
+          if (Array.isArray(trimmed.games)) {
+            droppedGames = Math.max(0, trimmed.games.length - a.games);
+            trimmed.games = trimmed.games.slice(-a.games || undefined);
+            if (a.games === 0) trimmed.games = [];
+          }
+          if (Array.isArray(trimmed.mistakes)) {
+            droppedMistakes = Math.max(0, trimmed.mistakes.length - a.mistakes);
+            trimmed.mistakes = a.mistakes === 0 ? [] : trimmed.mistakes.slice(-a.mistakes);
+          }
+          if (trimmed.puzzles && isPlainObject(trimmed.puzzles)) {
+            if (!a.seen) trimmed.puzzles.seen = {};
+            if (!a.review) trimmed.puzzles.review = [];
+          }
+          if (Array.isArray(trimmed.studies)) {
+            trimmed.studies = a.studies === 0 ? [] : trimmed.studies.slice(-a.studies);
+          }
+          if (Array.isArray(trimmed.personalPuzzles)) {
+            trimmed.personalPuzzles = a.personalPuzzles === 0 ? []
+              : trimmed.personalPuzzles.slice(-a.personalPuzzles);
+          }
+          storageSet(serialize(trimmed));
+          // Allinea la memoria a ciò che è davvero su disco.
+          if (Array.isArray(state.games)) state.games = trimmed.games;
+          if (Array.isArray(state.mistakes)) state.mistakes = trimmed.mistakes;
+          if (Array.isArray(state.studies)) state.studies = trimmed.studies;
+          if (Array.isArray(state.personalPuzzles)) {
+            state.personalPuzzles = trimmed.personalPuzzles;
+          }
+          if (state.puzzles && isPlainObject(state.puzzles)) {
+            if (!a.seen) state.puzzles.seen = {};
+            if (!a.review) state.puzzles.review = [];
+          }
+          lastError = e;
+          lastSaveInfo = { ok: true, trimmed: true,
+            droppedGames: droppedGames, droppedMistakes: droppedMistakes,
+            reason: 'quota', at: Date.now() };
+          return true;
+        } catch (e2) {
+          lastError = e2;
+          if (!isQuotaError(e2)) break;
+        }
+      }
+      lastSaveInfo = { ok: false, trimmed: true, droppedGames: 0,
+        droppedMistakes: 0, reason: 'quota', at: Date.now() };
+      return false;
+    }
+  }
+
+  /* save(state) debounced; save(state, true) immediato. Ritorna bool:
+   * con debounce true = salvataggio accodato; flush() lo forza. */
+  function save(state, immediate) {
+    if (!isPlainObject(state)) return false;
+    if (immediate) {
+      if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
+      pendingState = null;
+      return writeNow(state);
+    }
+    pendingState = state;
+    if (pendingTimer) clearTimeout(pendingTimer);
+    if (typeof setTimeout === 'function') {
+      pendingTimer = setTimeout(function () {
+        pendingTimer = null;
+        var s = pendingState;
+        pendingState = null;
+        if (s) writeNow(s);
+      }, DEBOUNCE_MS);
+      // In Node non tenere vivo il processo per un salvataggio pendente.
+      if (pendingTimer && typeof pendingTimer.unref === 'function') pendingTimer.unref();
+    } else {
+      return writeNow(state);
+    }
+    return true;
+  }
+
+  function flush() {
+    if (!pendingState) return true;
+    if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
+    var s = pendingState;
+    pendingState = null;
+    return writeNow(s);
+  }
+
+  function clear() {
+    if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
+    pendingState = null;
+    try {
+      storageRemove();
+      storageRemove(CORRUPT_KEY); // azzeramento esplicito: via anche il backup corrotto
+      recoveredFlag = false;
+      lastSaveInfo = null;
+      return true;
+    } catch (e) { lastError = e; return false; }
+  }
+
+  /* ---------------- backup export / import ---------------- */
+
+  function exportBackup(state) {
+    var copy = sanitize(isPlainObject(state) ? state : defaultState());
+    delete copy.recovered;
+    return JSON.stringify({
+      app: 'scacchi-coach',
+      version: VERSION,
+      exportedAt: new Date().toISOString(),
+      state: copy
+    }, null, 2);
+  }
+
+  function checkObjectField(obj, field) {
+    if (obj[field] !== undefined && !isPlainObject(obj[field])) {
+      throw new Error('Backup non valido: il campo "' + field + '" deve essere un oggetto.');
+    }
+  }
+
+  function checkArrayField(obj, field) {
+    if (obj[field] !== undefined && !Array.isArray(obj[field])) {
+      throw new Error('Backup non valido: il campo "' + field + '" deve essere una lista.');
+    }
+  }
+
+  /* Ritorna il nuovo stato validato; NON tocca storage né lo stato corrente.
+   * In caso di problemi lancia Error con messaggio in italiano. */
+  function importBackup(json) {
+    if (typeof json !== 'string' || !json.trim()) {
+      throw new Error('Backup vuoto: incolla o seleziona un file di backup valido.');
+    }
+    if (json.length > MAX_IMPORT_CHARS) {
+      throw new Error('Backup troppo grande: il file supera la dimensione massima importabile.');
+    }
+    var parsed;
+    try {
+      parsed = JSON.parse(json);
+    } catch (e) {
+      throw new Error('Backup illeggibile: il file non contiene JSON valido.');
+    }
+    if (!isPlainObject(parsed)) {
+      throw new Error('Backup non valido: il contenuto deve essere un oggetto JSON.');
+    }
+    // Formato con wrapper {app, version, state} oppure stato "nudo".
+    // Un wrapper con state non-oggetto (es. [] da file troncato/sbagliato)
+    // va RIFIUTATO: prima veniva ignorato e il ripristino azzerava i dati.
+    var raw = parsed;
+    if ('state' in parsed) {
+      if (!isPlainObject(parsed.state)) {
+        throw new Error('Il campo "state" è danneggiato o vuoto, ripristino rifiutato per non perdere i dati attuali.');
+      }
+      if (parsed.app !== undefined && parsed.app !== 'scacchi-coach') {
+        throw new Error('Questo backup non sembra di Scacchi Coach.');
+      }
+      raw = parsed.state;
+    }
+    var version = (typeof parsed.version === 'number') ? parsed.version
+      : (typeof raw.version === 'number' ? raw.version : null);
+    if (version === null) {
+      throw new Error('Backup non valido: manca il numero di versione.');
+    }
+    if (version > VERSION) {
+      throw new Error('Backup di una versione più recente dell\'app (v' + version +
+        '): aggiorna Scacchi Coach prima di importarlo.');
+    }
+    if (version < 1) {
+      throw new Error('Backup non valido: versione ' + version + ' non riconosciuta.');
+    }
+    ['settings', 'profile', 'puzzles', 'openings', 'endgames', 'stats', 'studyProgress']
+      .forEach(function (f) { checkObjectField(raw, f); });
+    ['games', 'mistakes', 'studies', 'personalPuzzles']
+      .forEach(function (f) { checkArrayField(raw, f); });
+    /* Deve esserci almeno una sezione dati vera: {"version":1} da solo (file
+     * troncato/sbagliato) non è un backup e non deve azzerare nulla.
+     * Un backup vecchio/parziale con anche una sola sezione resta valido. */
+    var knownSections = ['settings', 'profile', 'games', 'puzzles',
+      'openings', 'endgames', 'mistakes', 'stats', 'currentGame',
+      'studyProgress', 'studies', 'personalPuzzles'];
+    var hasData = knownSections.some(function (f) {
+      return raw[f] !== undefined && raw[f] !== null;
+    });
+    if (!hasData) {
+      throw new Error('Nessuna sezione dati (settings/profile/games) presente, ripristino rifiutato per non perdere i dati attuali.');
+    }
+    if (raw.currentGame !== undefined && raw.currentGame !== null &&
+        !isPlainObject(raw.currentGame)) {
+      throw new Error('Backup non valido: il campo "currentGame" è danneggiato.');
+    }
+    /* Record singoli danneggiati/invalidi non bloccano l'import:
+     * sanitize li scarta e applica i cap (500 partite, 1000 errori,
+     * tenendo i più recenti). */
+    var state = sanitize(raw);
+    state.recovered = false;
+    return state;
+  }
+
+  /* ---------------- partite ---------------- */
+
+  function addGame(state, game) {
+    if (!isPlainObject(state) || !isPlainObject(game)) return null;
+    if (!Array.isArray(state.games)) state.games = [];
+    var g = sanitizeGame(game);
+    if (!g) return null;
+
+    var existing = -1;
+    for (var i = 0; i < state.games.length; i++) {
+      if (state.games[i] && state.games[i].id === g.id) { existing = i; break; }
+    }
+    if (existing >= 0) {
+      state.games[existing] = g; // aggiornamento: statistiche non raddoppiate
+      return g;
+    }
+    state.games.push(g);
+    if (state.games.length > MAX_GAMES) {
+      state.games = state.games.slice(-MAX_GAMES);
+    }
+    if (!isPlainObject(state.stats)) state.stats = defaultState().stats;
+    state.stats.gamesPlayed = num(state.stats.gamesPlayed, 0) + 1;
+    if (g.result === '1/2-1/2') {
+      state.stats.draws = num(state.stats.draws, 0) + 1;
+    } else if (g.result === '1-0' || g.result === '0-1') {
+      var playerWon = (g.result === '1-0' && g.playerColor !== 'b') ||
+                      (g.result === '0-1' && g.playerColor === 'b');
+      if (playerWon) state.stats.wins = num(state.stats.wins, 0) + 1;
+      else state.stats.losses = num(state.stats.losses, 0) + 1;
+    }
+    if (isPlainObject(g.grade) && typeof g.grade.accuracy === 'number') {
+      state.stats.accuracySum = num(state.stats.accuracySum, 0) + g.grade.accuracy;
+      state.stats.accuracyCount = num(state.stats.accuracyCount, 0) + 1;
+    }
+    return g;
+  }
+
+  /* ---------------- errori e ripasso dilazionato ---------------- */
+
+  function scheduleReview(mistake, success, now) {
+    if (!isPlainObject(mistake)) return mistake;
+    var t = num(now, Date.now());
+    if (success) {
+      var current = num(mistake.intervalDays, 0);
+      var next = INTERVALS[INTERVALS.length - 1];
+      for (var i = 0; i < INTERVALS.length; i++) {
+        if (INTERVALS[i] > current) { next = INTERVALS[i]; break; }
+      }
+      mistake.intervalDays = next;
+      mistake.reps = num(mistake.reps, 0) + 1;
+    } else {
+      mistake.intervalDays = INTERVALS[0];
+      mistake.reps = 0;
+      mistake.lapses = num(mistake.lapses, 0) + 1;
+    }
+    mistake.due = t + mistake.intervalDays * DAY;
+    mistake.lastReviewedAt = t;
+    return mistake;
+  }
+
+  function addMistake(state, mistake) {
+    if (!isPlainObject(state) || !isPlainObject(mistake)) return null;
+    var clean = sanitizeMistake(mistake);
+    if (!clean) return null; // fen/playedUci/bestUci devono essere validi
+    if (!Array.isArray(state.mistakes)) state.mistakes = [];
+    var now = Date.now();
+
+    for (var i = 0; i < state.mistakes.length; i++) {
+      var m = state.mistakes[i];
+      if (m && m.fen === clean.fen && (m.playedUci || null) === clean.playedUci) {
+        /* Stesso errore già noto (tipico: re-analisi della stessa partita).
+         * Aggiorna occorrenze e spiegazione, ma NON resettare la
+         * ripetizione dilazionata se l'utente lo ha già ripassato
+         * (reps > 0): interval/due/reps restano quelli guadagnati.
+         * Reset solo se non è mai stato risolto (reps = 0) oppure se
+         * l'ultimo ripasso riuscito è molto vecchio (>180 giorni) e
+         * la scadenza è già passata da tempo. */
+        ['bestUci', 'sanPlayed', 'sanBest', 'theme', 'explanation'].forEach(function (f) {
+          if (clean[f] !== undefined && clean[f] !== null) m[f] = clean[f];
+        });
+        var reps = clampInt(m.reps, 0, 10000, 0);
+        var lastReview = num(m.lastReviewedAt, num(m.createdAt, now));
+        var staleSolved = reps > 0 && (now - lastReview) > 180 * DAY &&
+          num(m.due, now) <= now;
+        if (reps === 0 || staleSolved) {
+          m.intervalDays = INTERVALS[0];
+          m.due = now + INTERVALS[0] * DAY;
+          if (staleSolved) m.reps = 0;
+        }
+        m.lastSeenAt = now;
+        m.occurrences = num(m.occurrences, 1) + 1;
+        return m;
+      }
+    }
+
+    var fresh = clean;
+    fresh.occurrences = 1;
+    state.mistakes.push(fresh);
+    if (state.mistakes.length > MAX_MISTAKES) {
+      state.mistakes = state.mistakes.slice(-MAX_MISTAKES);
+    }
+    return fresh;
+  }
+
+  function dueMistakes(state, now) {
+    if (!isPlainObject(state) || !Array.isArray(state.mistakes)) return [];
+    var t = num(now, Date.now());
+    return state.mistakes
+      .filter(function (m) { return m && num(m.due, 0) <= t; })
+      .sort(function (a, b) { return num(a.due, 0) - num(b.due, 0); });
+  }
+
+  /* ---------------- puzzle: rating e statistiche ---------------- */
+
+  function expectedScore(userRating, puzzleRating) {
+    return 1 / (1 + Math.pow(10, (puzzleRating - userRating) / 400));
+  }
+
+  function recordPuzzle(state, puzzle, success, hintsUsed, now) {
+    if (!isPlainObject(state) || !isPlainObject(puzzle)) return null;
+    var t = num(now, Date.now());
+    var hints = Math.max(0, Math.floor(num(hintsUsed, 0)));
+    if (!isPlainObject(state.profile)) state.profile = defaultState().profile;
+    if (!isPlainObject(state.puzzles)) state.puzzles = defaultState().puzzles;
+    if (!isPlainObject(state.puzzles.byTheme)) state.puzzles.byTheme = {};
+    if (!isPlainObject(state.puzzles.seen)) state.puzzles.seen = {};
+    if (!Array.isArray(state.puzzles.review)) state.puzzles.review = [];
+    if (!isPlainObject(state.profile.themeRatings)) state.profile.themeRatings = {};
+
+    var userRating = num(state.profile.puzzleRating, 1300);
+    var puzzleRating = num(puzzle.rating, userRating);
+    var expected = expectedScore(userRating, puzzleRating);
+    // Risolvere con molti aiuti vale meno di risolvere da soli.
+    var score = success ? [1, 0.85, 0.7, 0.5][Math.min(hints, 3)] : 0;
+    var delta = Math.round(32 * (score - expected));
+    state.profile.puzzleRating = clampInt(userRating + delta, 400, 3000, 1300);
+
+    state.puzzles.attempts = num(state.puzzles.attempts, 0) + 1;
+    if (success) state.puzzles.solved = num(state.puzzles.solved, 0) + 1;
+
+    var themes = Array.isArray(puzzle.themes) ? puzzle.themes : [];
+    themes.forEach(function (theme) {
+      if (typeof theme !== 'string' || !theme) return;
+      var bt = state.puzzles.byTheme[theme] || { attempts: 0, solved: 0 };
+      bt.attempts = num(bt.attempts, 0) + 1;
+      if (success) bt.solved = num(bt.solved, 0) + 1;
+      state.puzzles.byTheme[theme] = bt;
+
+      var themeRating = num(state.profile.themeRatings[theme], userRating);
+      var tExpected = expectedScore(themeRating, puzzleRating);
+      state.profile.themeRatings[theme] =
+        clampInt(themeRating + 24 * (score - tExpected), 400, 3000, 1300);
+    });
+
+    if (puzzle.id !== undefined && puzzle.id !== null) {
+      state.puzzles.seen[String(puzzle.id)] = {
+        at: t, success: !!success, hints: hints
+      };
+      var seenKeys = Object.keys(state.puzzles.seen);
+      if (seenKeys.length > MAX_SEEN) {
+        seenKeys.sort(function (a, b) {
+          var av = state.puzzles.seen[a], bv = state.puzzles.seen[b];
+          return num(typeof av === 'number' ? av : av && av.at, 0) -
+            num(typeof bv === 'number' ? bv : bv && bv.at, 0);
+        });
+        seenKeys.slice(0, seenKeys.length - MAX_SEEN).forEach(function (k) {
+          delete state.puzzles.seen[k];
+        });
+      }
+    }
+
+    // Coda di ripasso: fallito o risolto con >=2 aiuti entra/resta in coda;
+    // risolto pulito ne esce.
+    var pid = (puzzle.id !== undefined && puzzle.id !== null) ? String(puzzle.id) : null;
+    var inReview = -1;
+    for (var i = 0; i < state.puzzles.review.length; i++) {
+      var r = state.puzzles.review[i];
+      if (r && pid !== null && String(r.id) === pid) { inReview = i; break; }
+    }
+    if (!success || hints >= 2) {
+      var entry = {
+        id: puzzle.id !== undefined ? puzzle.id : null,
+        fen: puzzle.fen || null,
+        moves: Array.isArray(puzzle.moves) ? clone(puzzle.moves) : [],
+        rating: puzzleRating,
+        themes: clone(themes),
+        due: t + DAY,
+        intervalDays: 1
+      };
+      if (inReview >= 0) state.puzzles.review[inReview] = entry;
+      else state.puzzles.review.push(entry);
+    } else if (inReview >= 0) {
+      state.puzzles.review.splice(inReview, 1);
+    }
+
+    return {
+      rating: state.profile.puzzleRating,
+      delta: delta,
+      expected: expected,
+      score: score
+    };
+  }
+
+  /* ---------------- API pubblica ---------------- */
+
+  root.CC = root.CC || {};
+  root.CC.store = {
+    KEY: KEY,
+    VERSION: VERSION,
+    INTERVALS: INTERVALS.slice(),
+    load: load,
+    save: save,
+    flush: flush,
+    clear: clear,
+    defaultState: defaultState,
+    exportBackup: exportBackup,
+    importBackup: importBackup,
+    addGame: addGame,
+    addMistake: addMistake,
+    scheduleReview: scheduleReview,
+    dueMistakes: dueMistakes,
+    recordPuzzle: recordPuzzle,
+    lastError: function () { return lastError; },
+    /* {ok, trimmed, droppedGames, droppedMistakes, reason, at} o null se
+     * non è ancora stato salvato nulla: la UI avvisa se trimmed/!ok. */
+    lastSaveInfo: function () { return lastSaveInfo ? clone(lastSaveInfo) : null; },
+    /* true se l'ultimo load() ha trovato dati corrotti (copia grezza in
+     * CORRUPT_KEY): la UI può avvisare prima del primo save. */
+    recovered: function () { return recoveredFlag; },
+    CORRUPT_KEY: CORRUPT_KEY,
+    sanitize: sanitize,
+    isPersistent: function () { return !!backend; },
+    // Solo per i test: inietta un backend compatibile con localStorage.
+    _setStorageForTests: function (fake) { backend = fake || null; }
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = root.CC.store;
+  }
+})(typeof window !== 'undefined' ? window : globalThis);

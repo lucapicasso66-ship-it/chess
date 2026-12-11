@@ -1,0 +1,1259 @@
+/* Scacchi Coach — js/engine.js
+ * Wrapper Stockfish WASM (lite-single) in Web Worker + motore JS di riserva.
+ * Contratto: vedi SPEC.md. cp/mate SEMPRE dal punto di vista del Bianco.
+ * Nessuna dipendenza obbligatoria: ChessJS usato solo, se presente, per
+ * validare la FEN; il fallback ha generazione mosse propria.
+ */
+(function (root) {
+  'use strict';
+
+  /* ================================================================
+   * Costanti e utilita'
+   * ================================================================ */
+  var MATE = 100000;
+  var INF = 1000000;
+  var FILES = 'abcdefgh';
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function isNum(v) { return typeof v === 'number' && isFinite(v); }
+
+  /* Probabilita' di vittoria (formula Lichess), cp dal lato di chi muove. */
+  function winPct(cp) {
+    if (!isNum(cp)) return 50;
+    cp = clamp(cp, -1500, 1500);
+    return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * cp)) - 1);
+  }
+
+  function turnOfFen(fen) {
+    var p = String(fen || '').trim().split(/\s+/);
+    return p[1] === 'b' ? 'b' : 'w';
+  }
+
+  function chessCtor() {
+    var c = root.ChessJS || (typeof ChessJS !== 'undefined' ? ChessJS : null);
+    return c && c.Chess ? c.Chess : null;
+  }
+
+  /* ================================================================
+   * MOTORE DI RISERVA (fallback JS)
+   * Scacchiera 64 caselle, indice 0=a8 ... 63=h1.
+   * Pezzi: segno = colore (+ bianco, - nero), valore assoluto:
+   * 1 pedone, 2 cavallo, 3 alfiere, 4 torre, 5 donna, 6 re.
+   * ================================================================ */
+  var VAL = [0, 100, 320, 330, 500, 900, 20000];
+
+  /* Tabelle posizionali (Michniewski), righe da traversa 8 a traversa 1,
+   * dal punto di vista del Bianco. Per il Nero si specchia la riga. */
+  var PST = {
+    1: [0,0,0,0,0,0,0,0, 50,50,50,50,50,50,50,50, 10,10,20,30,30,20,10,10,
+        5,5,10,25,25,10,5,5, 0,0,0,20,20,0,0,0, 5,-5,-10,0,0,-10,-5,5,
+        5,10,10,-20,-20,10,10,5, 0,0,0,0,0,0,0,0],
+    2: [-50,-40,-30,-30,-30,-30,-40,-50, -40,-20,0,0,0,0,-20,-40,
+        -30,0,10,15,15,10,0,-30, -30,5,15,20,20,15,5,-30,
+        -30,0,15,20,20,15,0,-30, -30,5,10,15,15,10,5,-30,
+        -40,-20,0,5,5,0,-20,-40, -50,-40,-30,-30,-30,-30,-40,-50],
+    3: [-20,-10,-10,-10,-10,-10,-10,-20, -10,0,0,0,0,0,0,-10,
+        -10,0,5,10,10,5,0,-10, -10,5,5,10,10,5,5,-10,
+        -10,0,10,10,10,10,0,-10, -10,10,10,10,10,10,10,-10,
+        -10,5,0,0,0,0,5,-10, -20,-10,-10,-10,-10,-10,-10,-20],
+    4: [0,0,0,0,0,0,0,0, 5,10,10,10,10,10,10,5, -5,0,0,0,0,0,0,-5,
+        -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5,
+        -5,0,0,0,0,0,0,-5, 0,0,0,5,5,0,0,0],
+    5: [-20,-10,-10,-5,-5,-10,-10,-20, -10,0,0,0,0,0,0,-10,
+        -10,0,5,5,5,5,0,-10, -5,0,5,5,5,5,0,-5, 0,0,5,5,5,5,0,-5,
+        -10,5,5,5,5,5,0,-10, -10,0,5,0,0,0,0,-10,
+        -20,-10,-10,-5,-5,-10,-10,-20],
+    6: [-30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30,
+        -30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30,
+        -20,-30,-30,-40,-40,-30,-30,-20, -10,-20,-20,-20,-20,-20,-20,-10,
+        20,20,0,0,0,0,20,20, 20,30,10,0,0,10,30,20]
+  };
+  var PST_KING_EG = [-50,-40,-30,-20,-20,-30,-40,-50, -30,-20,-10,0,0,-10,-20,-30,
+    -30,-10,20,30,30,20,-10,-30, -30,-10,30,40,40,30,-10,-30,
+    -30,-10,30,40,40,30,-10,-30, -30,-10,20,30,30,20,-10,-30,
+    -30,-30,0,0,0,0,-30,-30, -50,-30,-30,-30,-30,-30,-30,-50];
+
+  function pstVal(st, piece, sq) {
+    var a = Math.abs(piece);
+    var table = (a === 6 && st.kingEg) ? PST_KING_EG : PST[a];
+    var idx = piece > 0 ? sq : ((7 - (sq >> 3)) << 3) | (sq & 7);
+    return VAL[a] + table[idx];
+  }
+
+  function sqName(sq) { return FILES[sq & 7] + (8 - (sq >> 3)); }
+  function moveUci(m) {
+    var u = sqName(m.from) + sqName(m.to);
+    if (m.promo) u += 'nbrq'[m.promo - 2];
+    return u;
+  }
+
+  /* --- parsing FEN --- */
+  function parseFen(fen) {
+    if (typeof fen !== 'string') throw new Error('FEN non valida');
+    var parts = fen.trim().split(/\s+/);
+    if (parts.length < 2) throw new Error('FEN non valida');
+    var rows = parts[0].split('/');
+    if (rows.length !== 8) throw new Error('FEN non valida: servono 8 traverse');
+    var board = new Int8Array(64);
+    var code = { p: 1, n: 2, b: 3, r: 4, q: 5, k: 6 };
+    var kings = { w: 0, b: 0 };
+    for (var r = 0; r < 8; r++) {
+      var f = 0;
+      for (var i = 0; i < rows[r].length; i++) {
+        var ch = rows[r][i];
+        if (ch >= '1' && ch <= '8') { f += ch.charCodeAt(0) - 48; continue; }
+        var a = code[ch.toLowerCase()];
+        if (!a || f > 7) throw new Error('FEN non valida: pezzo sconosciuto');
+        if (a === 1 && (r === 0 || r === 7)) throw new Error('FEN non valida: pedone in prima/ultima traversa');
+        var white = ch === ch.toUpperCase();
+        board[r * 8 + f] = white ? a : -a;
+        if (a === 6) kings[white ? 'w' : 'b']++;
+        f++;
+      }
+      if (f !== 8) throw new Error('FEN non valida: traversa incompleta');
+    }
+    if (kings.w !== 1 || kings.b !== 1) throw new Error('FEN non valida: deve esserci un re per colore');
+    if (parts[1] !== 'w' && parts[1] !== 'b') throw new Error('FEN non valida: turno');
+    var castling = 0;
+    var cstr = parts[2] || '-';
+    if (cstr.indexOf('K') >= 0) castling |= 1;
+    if (cstr.indexOf('Q') >= 0) castling |= 2;
+    if (cstr.indexOf('k') >= 0) castling |= 4;
+    if (cstr.indexOf('q') >= 0) castling |= 8;
+    var ep = -1;
+    if (parts[3] && parts[3] !== '-') {
+      var ef = FILES.indexOf(parts[3][0]);
+      var er = 8 - parseInt(parts[3][1], 10);
+      if (ef < 0 || er < 0 || er > 7) throw new Error('FEN non valida: en passant');
+      ep = er * 8 + ef;
+    }
+    var half = parts[4] != null ? parseInt(parts[4], 10) : 0;
+    if (!isFinite(half) || half < 0) half = 0;
+    return {
+      board: board,
+      turn: parts[1] === 'w' ? 1 : -1,
+      castling: castling,
+      ep: ep,
+      half: half,
+      score: 0,       /* valutazione dal punto di vista del Bianco */
+      kingEg: false
+    };
+  }
+
+  function materialInfo(st) {
+    var nonPawn = 0, pieces = 0, queens = 0;
+    var bishops = 0, knights = 0, bishopColors = 0; /* bitmask colori case */
+    for (var sq = 0; sq < 64; sq++) {
+      var p = st.board[sq];
+      if (!p) continue;
+      pieces++;
+      var a = Math.abs(p);
+      if (a === 2) { knights++; nonPawn += VAL[a]; }
+      else if (a === 3) {
+        bishops++; nonPawn += VAL[a];
+        bishopColors |= 1 << (((sq >> 3) + (sq & 7)) & 1);
+      }
+      else if (a === 4) nonPawn += VAL[a];
+      else if (a === 5) { queens++; nonPawn += VAL[a]; }
+    }
+    /* Materiale insufficiente: stessa logica di chess.js
+       isInsufficientMaterial() — R vs R; R+A vs R; R+C vs R; soli
+       alfieri (qualsiasi numero, anche su entrambi i lati) tutti su
+       case dello stesso colore. NON patta: C vs C, C vs A, 2C vs R,
+       alfieri su colori opposti (il matto resta possibile). */
+    var insufficient =
+      pieces === 2 ||
+      (pieces === 3 && (bishops === 1 || knights === 1)) ||
+      (pieces === bishops + 2 && bishopColors !== 3);
+    return { nonPawn: nonPawn, pieces: pieces, queens: queens,
+             insufficient: insufficient };
+  }
+
+  function computeScore(st) {
+    var s = 0;
+    for (var sq = 0; sq < 64; sq++) {
+      var p = st.board[sq];
+      if (p) s += (p > 0 ? 1 : -1) * pstVal(st, p, sq);
+    }
+    st.score = s;
+    return s;
+  }
+
+  /* --- attacchi --- */
+  var KNIGHT_D = [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]];
+  var KING_D = [[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,-1],[1,0],[1,1]];
+  var BISHOP_D = [[-1,-1],[-1,1],[1,-1],[1,1]];
+  var ROOK_D = [[-1,0],[1,0],[0,-1],[0,1]];
+
+  function isAttacked(st, sq, by) {
+    var b = st.board, r = sq >> 3, f = sq & 7, i, nr, nf, p;
+    /* pedoni: un pedone bianco attacca verso riga-1, quindi sta a riga+1 */
+    var pr = by > 0 ? r + 1 : r - 1;
+    if (pr >= 0 && pr < 8) {
+      if (f > 0 && b[pr * 8 + f - 1] === by * 1) return true;
+      if (f < 7 && b[pr * 8 + f + 1] === by * 1) return true;
+    }
+    for (i = 0; i < 8; i++) {
+      nr = r + KNIGHT_D[i][0]; nf = f + KNIGHT_D[i][1];
+      if (nr >= 0 && nr < 8 && nf >= 0 && nf < 8 && b[nr * 8 + nf] === by * 2) return true;
+      nr = r + KING_D[i][0]; nf = f + KING_D[i][1];
+      if (nr >= 0 && nr < 8 && nf >= 0 && nf < 8 && b[nr * 8 + nf] === by * 6) return true;
+    }
+    var dirs, d;
+    dirs = BISHOP_D;
+    for (d = 0; d < 4; d++) {
+      nr = r; nf = f;
+      while (true) {
+        nr += dirs[d][0]; nf += dirs[d][1];
+        if (nr < 0 || nr > 7 || nf < 0 || nf > 7) break;
+        p = b[nr * 8 + nf];
+        if (p) { if (p === by * 3 || p === by * 5) return true; break; }
+      }
+    }
+    dirs = ROOK_D;
+    for (d = 0; d < 4; d++) {
+      nr = r; nf = f;
+      while (true) {
+        nr += dirs[d][0]; nf += dirs[d][1];
+        if (nr < 0 || nr > 7 || nf < 0 || nf > 7) break;
+        p = b[nr * 8 + nf];
+        if (p) { if (p === by * 4 || p === by * 5) return true; break; }
+      }
+    }
+    return false;
+  }
+
+  function kingSq(st, color) {
+    for (var sq = 0; sq < 64; sq++) if (st.board[sq] === color * 6) return sq;
+    return -1;
+  }
+  function inCheck(st, color) { return isAttacked(st, kingSq(st, color), -color); }
+
+  /* --- generazione mosse pseudo-legali --- */
+  function genPseudo(st) {
+    var b = st.board, turn = st.turn, moves = [];
+    function push(from, to, promo, captured, flags) {
+      moves.push({ from: from, to: to, promo: promo || 0,
+                   captured: captured || 0, flags: flags || 0 });
+    }
+    for (var sq = 0; sq < 64; sq++) {
+      var p = b[sq];
+      if (!p || (p > 0) !== (turn > 0)) continue;
+      var a = Math.abs(p), r = sq >> 3, f = sq & 7, i, nr, nf, to, q;
+      if (a === 1) {
+        var dir = turn > 0 ? -1 : 1;
+        var startRow = turn > 0 ? 6 : 1;
+        var promoRow = turn > 0 ? 0 : 7;
+        nr = r + dir;
+        if (nr >= 0 && nr < 8 && !b[nr * 8 + f]) {
+          to = nr * 8 + f;
+          if (nr === promoRow) { for (i = 2; i <= 5; i++) push(sq, to, i, 0, 0); }
+          else {
+            push(sq, to, 0, 0, 0);
+            if (r === startRow && !b[(r + 2 * dir) * 8 + f]) {
+              push(sq, (r + 2 * dir) * 8 + f, 0, 0, 1); /* flag 1: doppio passo */
+            }
+          }
+        }
+        for (i = -1; i <= 1; i += 2) {
+          nf = f + i; nr = r + dir;
+          if (nf < 0 || nf > 7 || nr < 0 || nr > 7) continue;
+          to = nr * 8 + nf; q = b[to];
+          if (q && (q > 0) !== (turn > 0)) {
+            if (nr === promoRow) { for (var pr2 = 2; pr2 <= 5; pr2++) push(sq, to, pr2, Math.abs(q), 0); }
+            else push(sq, to, 0, Math.abs(q), 0);
+          } else if (!q && to === st.ep) {
+            push(sq, to, 0, 1, 2); /* flag 2: en passant */
+          }
+        }
+      } else if (a === 2 || a === 6) {
+        var offs = a === 2 ? KNIGHT_D : KING_D;
+        for (i = 0; i < 8; i++) {
+          nr = r + offs[i][0]; nf = f + offs[i][1];
+          if (nr < 0 || nr > 7 || nf < 0 || nf > 7) continue;
+          to = nr * 8 + nf; q = b[to];
+          if (!q) push(sq, to, 0, 0, 0);
+          else if ((q > 0) !== (turn > 0)) push(sq, to, 0, Math.abs(q), 0);
+        }
+        if (a === 6) genCastling(st, sq, push);
+      } else {
+        var dirs = a === 3 ? BISHOP_D : (a === 4 ? ROOK_D : KING_D);
+        for (var d = 0; d < dirs.length; d++) {
+          nr = r; nf = f;
+          while (true) {
+            nr += dirs[d][0]; nf += dirs[d][1];
+            if (nr < 0 || nr > 7 || nf < 0 || nf > 7) break;
+            to = nr * 8 + nf; q = b[to];
+            if (!q) push(sq, to, 0, 0, 0);
+            else {
+              if ((q > 0) !== (turn > 0)) push(sq, to, 0, Math.abs(q), 0);
+              break;
+            }
+          }
+        }
+      }
+    }
+    return moves;
+  }
+
+  function genCastling(st, ksq, push) {
+    var b = st.board, turn = st.turn;
+    var home = turn > 0 ? 60 : 4; /* e1 / e8 */
+    if (ksq !== home) return;
+    var enemy = -turn;
+    var kSide = turn > 0 ? 1 : 4, qSide = turn > 0 ? 2 : 8;
+    if ((st.castling & kSide) && b[home + 3] === turn * 4 &&
+        !b[home + 1] && !b[home + 2] &&
+        !isAttacked(st, home, enemy) && !isAttacked(st, home + 1, enemy) &&
+        !isAttacked(st, home + 2, enemy)) {
+      push(home, home + 2, 0, 0, 4); /* flag 4: arrocco */
+    }
+    if ((st.castling & qSide) && b[home - 4] === turn * 4 &&
+        !b[home - 1] && !b[home - 2] && !b[home - 3] &&
+        !isAttacked(st, home, enemy) && !isAttacked(st, home - 1, enemy) &&
+        !isAttacked(st, home - 2, enemy)) {
+      push(home, home - 2, 0, 0, 4);
+    }
+  }
+
+  /* --- make / unmake con punteggio incrementale --- */
+  function makeMove(st, m) {
+    var b = st.board, turn = st.turn;
+    var piece = b[m.from];
+    var capSq = (m.flags & 2) ? m.to + (turn > 0 ? 8 : -8) : m.to;
+    var capturedPiece = b[capSq];
+    var undo = { capturedPiece: capturedPiece, capSq: capSq,
+                 castling: st.castling, ep: st.ep, half: st.half, score: st.score };
+    var delta = 0;
+    delta -= turn * pstVal(st, piece, m.from);
+    var placed = m.promo ? turn * m.promo : piece;
+    delta += turn * pstVal(st, placed, m.to);
+    if (capturedPiece) delta += turn * pstVal(st, capturedPiece, capSq);
+    /* pstVal(captured) e' positivo per il colore catturato: rimuoverlo
+       dalla valutazione del Bianco equivale a +turn*valore. */
+    b[m.from] = 0;
+    if (capturedPiece) b[capSq] = 0;
+    b[m.to] = placed;
+    if (m.flags & 4) { /* arrocco: muovi anche la torre */
+      var rookFrom, rookTo;
+      if (m.to > m.from) { rookFrom = m.from + 3; rookTo = m.from + 1; }
+      else { rookFrom = m.from - 4; rookTo = m.from - 1; }
+      var rook = b[rookFrom];
+      delta -= turn * pstVal(st, rook, rookFrom);
+      delta += turn * pstVal(st, rook, rookTo);
+      b[rookFrom] = 0; b[rookTo] = rook;
+      undo.rookFrom = rookFrom; undo.rookTo = rookTo;
+    }
+    st.score += delta;
+    /* diritti di arrocco */
+    if (Math.abs(piece) === 6) st.castling &= turn > 0 ? ~3 : ~12;
+    if (m.from === 63 || m.to === 63) st.castling &= ~1;
+    if (m.from === 56 || m.to === 56) st.castling &= ~2;
+    if (m.from === 7 || m.to === 7) st.castling &= ~4;
+    if (m.from === 0 || m.to === 0) st.castling &= ~8;
+    st.ep = (m.flags & 1) ? (m.from + m.to) / 2 : -1;
+    st.half = (Math.abs(piece) === 1 || capturedPiece) ? 0 : st.half + 1;
+    st.turn = -turn;
+    return undo;
+  }
+
+  function unmakeMove(st, m, undo) {
+    var b = st.board;
+    st.turn = -st.turn;
+    var turn = st.turn;
+    var placed = b[m.to];
+    b[m.from] = m.promo ? turn * 1 : placed;
+    b[m.to] = 0;
+    if (undo.capturedPiece) b[undo.capSq] = undo.capturedPiece;
+    if (m.flags & 4) {
+      b[undo.rookFrom] = b[undo.rookTo];
+      b[undo.rookTo] = 0;
+    }
+    st.castling = undo.castling;
+    st.ep = undo.ep;
+    st.half = undo.half;
+    st.score = undo.score;
+  }
+
+  /* Pezzi inchiodati sul re: mappa casella -> {dr,df,dist} dove dist e'
+   * la distanza del pezzo attaccante dal re. Una mossa del pezzo
+   * inchiodato e' legale solo se resta sul segmento re-attaccante. */
+  function computePins(st, ksq, turn) {
+    var b = st.board, pins = {}, kr = ksq >> 3, kf = ksq & 7;
+    for (var d = 0; d < 8; d++) {
+      var dr = KING_D[d][0], df = KING_D[d][1];
+      var diag = dr !== 0 && df !== 0;
+      var candSq = -1, r = kr, f = kf, dist = 0;
+      while (true) {
+        r += dr; f += df; dist++;
+        if (r < 0 || r > 7 || f < 0 || f > 7) break;
+        var p = b[r * 8 + f];
+        if (!p) continue;
+        if (candSq < 0) {
+          if ((p > 0) === (turn > 0)) { candSq = r * 8 + f; continue; }
+          break; /* primo pezzo nemico: nessuna inchiodatura */
+        }
+        if ((p > 0) !== (turn > 0)) {
+          var a = Math.abs(p);
+          if (a === 5 || (diag && a === 3) || (!diag && a === 4)) {
+            pins[candSq] = { dr: dr, df: df, dist: dist };
+          }
+        }
+        break;
+      }
+    }
+    return pins;
+  }
+
+  function legalMoves(st, filterFn) {
+    var pseudo = genPseudo(st), out = [], turn = st.turn;
+    if (filterFn) pseudo = pseudo.filter(filterFn);
+    var ksq = kingSq(st, turn);
+    var checked = isAttacked(st, ksq, -turn);
+    var pins = checked ? null : computePins(st, ksq, turn);
+    for (var i = 0; i < pseudo.length; i++) {
+      var m = pseudo[i];
+      if (!checked && m.from !== ksq && !(m.flags & 2) && !pins[m.from]) {
+        out.push(m); /* chiaramente legale */
+        continue;
+      }
+      if (!checked && pins[m.from] && m.from !== ksq && !(m.flags & 2)) {
+        var pin = pins[m.from];
+        var dr = (m.to >> 3) - (ksq >> 3), df = (m.to & 7) - (ksq & 7);
+        var k = pin.dr !== 0 ? dr / pin.dr : df / pin.df;
+        if (k >= 1 && k <= pin.dist && dr === k * pin.dr && df === k * pin.df) {
+          out.push(m);
+        }
+        continue;
+      }
+      var undo = makeMove(st, m);
+      if (!isAttacked(st, kingSq(st, turn), -turn)) out.push(m);
+      unmakeMove(st, m, undo);
+    }
+    return out;
+  }
+
+  function orderMoves(st, moves) {
+    var b = st.board;
+    for (var i = 0; i < moves.length; i++) {
+      var m = moves[i], s = 0;
+      if (m.captured) s += 10000 + VAL[m.captured] * 10 - VAL[Math.abs(b[m.from])] / 10;
+      if (m.promo) s += 9000 + VAL[m.promo];
+      m._ord = s;
+    }
+    moves.sort(function (x, y) { return y._ord - x._ord; });
+    return moves;
+  }
+
+  /* --- ricerca negamax alpha-beta + quiescence ---
+   * Budget nodi/tempo: posizioni assurde (es. 30 donne da FEN libera)
+   * fanno esplodere la quiescence sulle catture. Oltre il budget la
+   * ricerca ritorna subito la valutazione statica (approssimata):
+   * la radice ha sempre una bestmove legale e il thread non si
+   * blocca mai oltre ~1,5 s. Il flag e' "sticky" per la singola
+   * analisi, cosi' anche lo svolgimento dei loop ai livelli
+   * superiori resta istantaneo. */
+  var searchBudget = null; /* {deadline, nodes, maxNodes, exhausted} */
+
+  function budgetExhausted() {
+    var b = searchBudget;
+    if (!b) return false;
+    if (b.exhausted) return true;
+    b.nodes++;
+    if (b.nodes >= b.maxNodes) { b.exhausted = true; return true; }
+    if ((b.nodes & 2047) === 0 && Date.now() >= b.deadline) {
+      b.exhausted = true;
+      return true;
+    }
+    return false;
+  }
+
+  function qsearch(st, alpha, beta, ply) {
+    if (budgetExhausted()) return { score: st.turn * st.score, pv: [] };
+    if (st.half >= 100) return { score: 0, pv: [] };
+    var turn = st.turn;
+    var checked = inCheck(st, turn);
+    var standPat = turn * st.score;
+    var best = -INF, bestPv = [];
+    if (!checked) {
+      if (ply >= 24) return { score: standPat, pv: [] };
+      best = standPat;
+      if (standPat >= beta) return { score: standPat, pv: [] };
+      if (standPat > alpha) alpha = standPat;
+    }
+    var moves = checked
+      ? legalMoves(st)
+      : legalMoves(st, function (m) { return m.captured || m.promo === 5; });
+    if (!moves.length) {
+      if (checked) return { score: -MATE + ply, pv: [] };
+      /* nessuna cattura: potrebbe essere stallo */
+      if (!legalMoves(st).length) return { score: 0, pv: [] };
+      return { score: standPat, pv: [] };
+    }
+    orderMoves(st, moves);
+    for (var i = 0; i < moves.length; i++) {
+      var m = moves[i];
+      /* delta pruning: cattura che non puo' risalire fino ad alpha */
+      if (!checked && m.captured && m.promo !== 5 &&
+          standPat + VAL[m.captured] + 200 <= alpha) continue;
+      var undo = makeMove(st, m);
+      var child = qsearch(st, -beta, -alpha, ply + 1);
+      unmakeMove(st, m, undo);
+      var score = -child.score;
+      if (score > best) { best = score; bestPv = [moveUci(m)].concat(child.pv); }
+      if (score > alpha) alpha = score;
+      if (alpha >= beta) break;
+    }
+    return { score: best, pv: bestPv };
+  }
+
+  function search(st, depth, alpha, beta, ply) {
+    if (budgetExhausted()) return { score: st.turn * st.score, pv: [] };
+    if (st.half >= 100) return { score: 0, pv: [] };
+    if (depth <= 0) return qsearch(st, alpha, beta, ply);
+    var moves = legalMoves(st);
+    if (!moves.length) {
+      return { score: inCheck(st, st.turn) ? -MATE + ply : 0, pv: [] };
+    }
+    orderMoves(st, moves);
+    var best = -INF, bestPv = [];
+    for (var i = 0; i < moves.length; i++) {
+      var m = moves[i];
+      var undo = makeMove(st, m);
+      var child = search(st, depth - 1, -beta, -alpha, ply + 1);
+      unmakeMove(st, m, undo);
+      var score = -child.score;
+      if (score > best) { best = score; bestPv = [moveUci(m)].concat(child.pv); }
+      if (score > alpha) alpha = score;
+      if (alpha >= beta) break;
+    }
+    return { score: best, pv: bestPv };
+  }
+
+  function scoreToLine(score, pv, depth, turn, multipv) {
+    /* score: dal lato di chi muove alla radice. Conversione a Bianco. */
+    var cp = null, mate = null;
+    if (Math.abs(score) > MATE - 1000) {
+      var moves;
+      if (score > 0) moves = Math.ceil((MATE - score) / 2);
+      else moves = -Math.ceil((MATE + score) / 2);
+      mate = turn > 0 ? moves : -moves;
+    } else {
+      cp = Math.round(turn > 0 ? score : -score);
+    }
+    return { multipv: multipv, depth: depth, cp: cp, mate: mate, pv: pv };
+  }
+
+  function fallbackAnalyzeSync(fen, opts) {
+    opts = opts || {};
+    /* cap 64: la selezione debole del fallback valuta TUTTE le mosse */
+    var multipv = clamp(Math.round(opts.multipv || 1), 1, 64);
+    var st = parseFen(fen);
+    var info = materialInfo(st);
+    st.kingEg = info.queens === 0 || info.nonPawn <= 2600;
+    computeScore(st);
+    var moves = legalMoves(st);
+    if (!moves.length) {
+      return { bestmove: null, lines: [], engine: 'fallback',
+               terminal: inCheck(st, st.turn) ? 'checkmate' : 'stalemate' };
+    }
+    if (info.insufficient || st.half >= 100) {
+      return { bestmove: null, lines: [], engine: 'fallback', terminal: 'draw' };
+    }
+    var depth = (info.nonPawn <= 2000 || info.pieces <= 14) ? 4 : 3;
+    if (isNum(opts.depth)) depth = clamp(Math.round(opts.depth), 1, 6);
+    /* Budget duro: mai freeze oltre ~1,5 s, anche con FEN assurde.
+       Se opts.movetime e' presente (analyze normalizza a 800 ms di
+       default) lo si rispetta entro [200, 1500] ms. */
+    var budgetMs = isNum(opts.movetime)
+      ? clamp(Math.round(opts.movetime), 200, 1500) : 1200;
+    var prevBudget = searchBudget;
+    searchBudget = { deadline: Date.now() + budgetMs, nodes: 0,
+                     maxNodes: 400000, exhausted: false };
+    try {
+    orderMoves(st, moves);
+    var turn = st.turn, results = [], i, m, undo, child;
+    /* Pre-ricerca superficiale per ordinare le mosse alla radice:
+       le candidate migliori per prime alzano subito la soglia. */
+    if (depth >= 3 && moves.length > multipv) {
+      var pre = moves.map(function (mv) {
+        var u = makeMove(st, mv);
+        var c = search(st, depth - 2, -INF, INF, 1);
+        unmakeMove(st, mv, u);
+        return { m: mv, s: -c.score };
+      });
+      pre.sort(function (x, y) { return y.s - x.s; });
+      moves = pre.map(function (x) { return x.m; });
+    }
+    /* Ricerca radice con soglia: una mossa entra nelle prime `multipv`
+       solo se supera la K-esima; la finestra beta=-soglia rende il
+       punteggio esatto quando la supera, e pota forte quando no. */
+    for (i = 0; i < moves.length; i++) {
+      m = moves[i];
+      var threshold = results.length >= multipv
+        ? results[multipv - 1].score : -INF;
+      undo = makeMove(st, m);
+      child = search(st, depth - 1, -INF,
+                     threshold === -INF ? INF : -threshold, 1);
+      unmakeMove(st, m, undo);
+      var score = -child.score;
+      if (score > threshold) {
+        results.push({ score: score, pv: [moveUci(m)].concat(child.pv) });
+        results.sort(function (x, y) { return y.score - x.score; });
+        if (results.length > multipv) results.length = multipv;
+      }
+    }
+    var lines = results.slice(0, multipv).map(function (r, idx) {
+      return scoreToLine(r.score, r.pv, depth, turn, idx + 1);
+    });
+    return { bestmove: lines.length ? lines[0].pv[0] : null,
+             lines: lines, engine: 'fallback' };
+    } finally {
+      searchBudget = prevBudget;
+    }
+  }
+
+  function fallbackPerft(fen, depth) {
+    var st = parseFen(fen);
+    computeScore(st);
+    function rec(d) {
+      if (d === 0) return 1;
+      var moves = legalMoves(st), n = 0;
+      for (var i = 0; i < moves.length; i++) {
+        var undo = makeMove(st, moves[i]);
+        n += rec(d - 1);
+        unmakeMove(st, moves[i], undo);
+      }
+      return n;
+    }
+    return rec(depth);
+  }
+
+  /* ================================================================
+   * STOCKFISH IN WEB WORKER
+   * ================================================================ */
+  var worker = null;
+  var workerBlobs = [];        /* blob URL da revocare alla chiusura */
+  var engineMode = null;       /* null | 'stockfish' | 'fallback' */
+  var initPromise = null;
+  var initGen = 0;             /* incrementato da terminate(): invalida
+                                  un handshake ancora in corso */
+  var failures = 0;            /* dopo 2 guasti si resta sul fallback
+                                  per tutta la sessione */
+  var waiters = [];            /* attese handshake:
+                                  {match, resolve, reject, timer} */
+  var currentSearch = null;    /* ricerca in corso sul worker */
+
+  function b64ToBlob(b64, type) {
+    var bin = atob(b64);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: type });
+  }
+
+  function isGitHubPages() {
+    var host = root.location && root.location.hostname;
+    return !!host && /\.github\.io$/i.test(host);
+  }
+
+  /* GitHub Pages (pubblicazione text-only, vedi tools/build_pages.py):
+   * il binario .wasm non viene pubblicato, al suo posto c'è
+   * vendor/stockfish-19-lite-single.wasm.b64.txt. Lo scarichiamo
+   * (dalla cache del service worker, offline dopo la prima visita),
+   * lo decodifichiamo in Blob e passiamo l'URL blob nell'hash del
+   * worker, stesso protocollo del single-file. Fuori da *.github.io
+   * questo percorso non viene mai preso. */
+  async function createGitHubPagesWorker() {
+    var resp;
+    if (typeof AbortController !== 'undefined') {
+      var ctrl = new AbortController();
+      var timer = setTimeout(function () { ctrl.abort(); }, 20000);
+      try {
+        resp = await fetch('vendor/stockfish-19-lite-single.wasm.b64.txt',
+                           { signal: ctrl.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    } else {
+      resp = await fetch('vendor/stockfish-19-lite-single.wasm.b64.txt');
+    }
+    if (!resp || !resp.ok) {
+      throw new Error('wasm base64 non disponibile su GitHub Pages');
+    }
+    var b64 = (await resp.text()).replace(/\s+/g, '');
+    /* 'AGFzbQ' = base64 di \0asm: controllo rapido anti-404/captive */
+    if (b64.indexOf('AGFzbQ') !== 0) {
+      throw new Error('wasm base64 non valido');
+    }
+    var wasmUrl = URL.createObjectURL(b64ToBlob(b64, 'application/wasm'));
+    workerBlobs = [wasmUrl];
+    return new Worker('vendor/stockfish-19-lite-single.js#' +
+                      encodeURIComponent(wasmUrl));
+  }
+
+  async function createWorker() {
+    if (root.__SF_WASM_B64 && root.__SF_JS_SRC) {
+      /* single-file: wasm e worker da blob, hash = URL del wasm
+         (protocollo stockfish.js) */
+      var wasmUrl = URL.createObjectURL(
+        b64ToBlob(root.__SF_WASM_B64, 'application/wasm'));
+      var jsUrl = URL.createObjectURL(
+        new Blob([root.__SF_JS_SRC], { type: 'text/javascript' }));
+      workerBlobs = [wasmUrl, jsUrl];
+      return new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl));
+    }
+    if (isGitHubPages()) return createGitHubPagesWorker();
+    workerBlobs = [];
+    return new Worker('vendor/stockfish-19-lite-single.js');
+  }
+
+  /* Uccide il worker e RIFIUTA tutte le attese handshake pendenti:
+     nessuna Promise deve restare appesa (era il bug: onerror prima di
+     uciok lasciava init() in attesa per sempre e bloccava la coda). */
+  function killWorker(reason) {
+    if (worker) {
+      try { worker.terminate(); } catch (e) { /* gia' morto */ }
+      worker = null;
+    }
+    if (typeof URL !== 'undefined' && URL.revokeObjectURL) {
+      workerBlobs.forEach(function (u) {
+        try { URL.revokeObjectURL(u); } catch (e) { /* ignora */ }
+      });
+    }
+    workerBlobs = [];
+    var pending = waiters;
+    waiters = [];
+    pending.forEach(function (w) {
+      clearTimeout(w.timer);
+      w.reject(reason || new Error('worker Stockfish chiuso'));
+    });
+  }
+
+  function waitForLine(match, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      var w = { match: match, resolve: resolve, reject: reject, timer: null };
+      w.timer = setTimeout(function () {
+        var i = waiters.indexOf(w);
+        if (i >= 0) waiters.splice(i, 1);
+        reject(new Error('timeout motore'));
+      }, timeoutMs);
+      waiters.push(w);
+    });
+  }
+
+  function onWorkerMessage(e) {
+    var line = typeof e.data === 'string' ? e.data : String(e.data || '');
+    for (var i = waiters.length - 1; i >= 0; i--) {
+      if (waiters[i].match(line)) {
+        var w = waiters.splice(i, 1)[0];
+        clearTimeout(w.timer);
+        w.resolve(line);
+      }
+    }
+    if (currentSearch) currentSearch.onLine(line);
+  }
+
+  function onWorkerError() {
+    /* Errore del worker (es. MIME wasm sbagliato): mai Promise appese.
+       killWorker rifiuta le attese handshake, quindi un init() in corso
+       cade nel suo catch e risolve 'fallback'. */
+    var search = currentSearch;
+    currentSearch = null;
+    var handshakeInCorso = !!initPromise && !engineMode;
+    killWorker(new Error('worker Stockfish in errore'));
+    if (search) {
+      failures++;
+      engineMode = failures >= 2 ? 'fallback' : null;
+      initPromise = null;
+      search.fail(new Error('worker Stockfish in errore'));
+    } else if (!handshakeInCorso) {
+      /* errore a riposo, dopo un init riuscito */
+      failures++;
+      engineMode = failures >= 2 ? 'fallback' : null;
+      initPromise = null;
+    }
+    /* se l'handshake era in corso, conteggio e stato li gestisce
+       il catch di init() (niente doppio conteggio) */
+  }
+
+  function init() {
+    if (engineMode) return Promise.resolve(engineMode);
+    if (initPromise) return initPromise;
+    if (typeof Worker === 'undefined') {
+      engineMode = 'fallback';
+      return Promise.resolve(engineMode);
+    }
+    var gen = initGen;
+    initPromise = (async function () {
+      try {
+        var w = await createWorker();
+        if (gen !== initGen) {
+          /* terminate() mentre scaricavamo il wasm base64: non
+             lasciare un worker orfano in giro */
+          try { w.terminate(); } catch (e) { /* gia' morto */ }
+          killWorker(new Error('motore terminato'));
+          return 'fallback';
+        }
+        worker = w;
+        /* handler con identita': eventi di un worker vecchio (dopo
+           terminate + nuovo init) vengono ignorati */
+        w.onmessage = function (e) { if (worker === w) onWorkerMessage(e); };
+        w.onerror = function () { if (worker === w) onWorkerError(); };
+        var uciOk = waitForLine(function (l) { return l.trim() === 'uciok'; }, 15000);
+        /* Se postMessage lancia in sincrono, l'await qui sotto non
+           viene mai raggiunto e killWorker rifiuterebbe uciOk senza
+           nessun handler: unhandled rejection. Il catch vuoto
+           registra un handler; l'await continua a vedere il rifiuto
+           originale quando invece ci si arriva. */
+        uciOk.catch(function () {});
+        w.postMessage('uci');
+        await uciOk;
+        w.postMessage('setoption name Hash value 32');
+        w.postMessage('setoption name MultiPV value 1');
+        var ready = waitForLine(function (l) { return l.trim() === 'readyok'; }, 8000);
+        ready.catch(function () {});
+        w.postMessage('isready');
+        await ready;
+        if (gen !== initGen) return 'fallback'; /* terminate() nel mezzo */
+        failures = 0;
+        engineMode = 'stockfish';
+        return engineMode;
+      } catch (err) {
+        /* onerror prima di uciok, timeout, Worker che lancia, o
+           terminate() durante l'handshake: in ogni caso si risolve
+           'fallback' per questa chiamata, mai appesi. */
+        if (gen !== initGen) return 'fallback'; /* terminate ha gia'
+          resettato lo stato: non toccarlo */
+        killWorker(err);
+        failures++;
+        /* max 2 tentativi handshake per sessione: al primo guasto la
+           prossima analyze riprova una volta, al secondo si resta sul
+           fallback senza riprovare a ogni analisi */
+        engineMode = failures >= 2 ? 'fallback' : null;
+        initPromise = null;
+        return 'fallback';
+      }
+    })();
+    return initPromise;
+  }
+
+  function parseInfoLine(line, turn) {
+    var t = line.split(/\s+/);
+    if (t[0] !== 'info') return null;
+    var depth = 0, multipv = 1, cp = null, mate = null, pv = null, bound = false;
+    for (var i = 1; i < t.length; i++) {
+      var tok = t[i];
+      if (tok === 'depth') depth = parseInt(t[++i], 10) || 0;
+      else if (tok === 'multipv') multipv = parseInt(t[++i], 10) || 1;
+      else if (tok === 'score') {
+        var kind = t[++i], val = parseInt(t[++i], 10);
+        if (kind === 'cp' && isFinite(val)) cp = val;
+        else if (kind === 'mate' && isFinite(val)) mate = val;
+        if (t[i + 1] === 'lowerbound' || t[i + 1] === 'upperbound') bound = true;
+      } else if (tok === 'pv') {
+        pv = t.slice(i + 1).filter(function (x) {
+          return /^[a-h][1-8][a-h][1-8][nbrq]?$/.test(x);
+        });
+        break;
+      }
+    }
+    if (!pv || !pv.length || bound) return null;
+    if (cp === null && mate === null) return null;
+    var sign = turn === 'w' ? 1 : -1;
+    return {
+      multipv: multipv,
+      depth: depth,
+      cp: cp === null ? null : cp * sign,
+      mate: mate === null ? null : mate * sign,
+      pv: pv
+    };
+  }
+
+  /* Ricerca Stockfish: risolve sempre (mai appesa). In caso di timeout
+   * manda stop, attende un attimo, poi riavvia il worker e risponde
+   * col fallback per questa richiesta. */
+  function stockfishAnalyze(fen, opts) {
+    return new Promise(function (resolve) {
+      var turn = turnOfFen(fen);
+      var linesByPv = {};
+      var settled = false;
+      var stopTimer = null, hardTimer = null;
+
+      function finish(result) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(stopTimer);
+        clearTimeout(hardTimer);
+        if (currentSearch === search) currentSearch = null;
+        resolve(result);
+      }
+      function fallbackResult() {
+        try { return fallbackAnalyzeSync(fen, opts); }
+        catch (e) {
+          return { bestmove: null, lines: [], engine: 'fallback',
+                   error: String(e && e.message || e) };
+        }
+      }
+      function collect(bestmove) {
+        var lines = Object.keys(linesByPv)
+          .map(function (k) { return linesByPv[k]; })
+          .sort(function (x, y) { return x.multipv - y.multipv; })
+          .slice(0, opts.multipv);
+        if (!lines.length && bestmove) {
+          lines = [{ multipv: 1, depth: 0, cp: null, mate: null, pv: [bestmove] }];
+        }
+        return { bestmove: bestmove, lines: lines, engine: 'stockfish' };
+      }
+
+      var search = {
+        onLine: function (line) {
+          if (line.indexOf('bestmove') === 0) {
+            var bm = line.split(/\s+/)[1];
+            finish(collect(bm && bm !== '(none)' ? bm : null));
+            return;
+          }
+          var parsed = parseInfoLine(line, turn);
+          if (parsed) {
+            var prev = linesByPv[parsed.multipv];
+            if (!prev || parsed.depth >= prev.depth) linesByPv[parsed.multipv] = parsed;
+          }
+        },
+        fail: function () { finish(fallbackResult()); }
+      };
+      currentSearch = search;
+
+      try {
+        worker.postMessage('setoption name MultiPV value ' + opts.multipv);
+        worker.postMessage('setoption name Skill Level value ' +
+          (opts.skill != null ? opts.skill : 20));
+        if (opts.elo != null) {
+          worker.postMessage('setoption name UCI_LimitStrength value true');
+          worker.postMessage('setoption name UCI_Elo value ' + opts.elo);
+        } else {
+          worker.postMessage('setoption name UCI_LimitStrength value false');
+        }
+        worker.postMessage('position fen ' + fen);
+        var go = 'go movetime ' + opts.movetime;
+        if (opts.depth) go += ' depth ' + opts.depth;
+        worker.postMessage(go);
+      } catch (e) {
+        onWorkerError();
+        return;
+      }
+
+      hardTimer = setTimeout(function () {
+        /* Stockfish non ha risposto: stop + breve grazia, poi riavvio. */
+        try { worker && worker.postMessage('stop'); } catch (e) { /* ignora */ }
+        stopTimer = setTimeout(function () {
+          if (settled) return;
+          killWorker();
+          failures++;
+          engineMode = failures >= 2 ? 'fallback' : null;
+          initPromise = null;
+          finish(fallbackResult());
+        }, 800);
+      }, opts.movetime + 2500);
+    });
+  }
+
+  /* ================================================================
+   * Coda seriale: una ricerca alla volta.
+   * stop() annulla le richieste in coda e ferma quella in corso
+   * (Stockfish risponde con bestmove, quindi la Promise si chiude).
+   * ================================================================ */
+  var queueChain = Promise.resolve();
+  var generation = 0;
+
+  function enqueue(fn, cancelledValue) {
+    var gen = generation;
+    function run() {
+      if (gen !== generation) return cancelledValue;
+      return fn();
+    }
+    var p = queueChain.then(run, run);
+    queueChain = p.then(function () {}, function () {});
+    return p;
+  }
+
+  function normalizeOpts(opts) {
+    opts = opts || {};
+    return {
+      movetime: clamp(Math.round(isNum(opts.movetime) ? opts.movetime : 800), 10, 30000),
+      multipv: clamp(Math.round(isNum(opts.multipv) ? opts.multipv : 3), 1, 20),
+      skill: isNum(opts.skill) ? clamp(Math.round(opts.skill), 0, 20) : null,
+      elo: isNum(opts.elo) ? clamp(Math.round(opts.elo), 1320, 3190) : null,
+      depth: isNum(opts.depth) ? clamp(Math.round(opts.depth), 1, 40) : null
+    };
+  }
+
+  /* Validazione + posizione terminale. Ritorna un risultato pronto
+   * oppure null se si puo' analizzare. */
+  function preCheck(fen) {
+    var Chess = chessCtor();
+    if (Chess) {
+      try { new Chess(fen); }
+      catch (e) {
+        return { bestmove: null, lines: [], engine: engineMode || 'fallback',
+                 error: 'Posizione non valida' };
+      }
+    }
+    try {
+      var st = parseFen(fen);
+      var info = materialInfo(st);
+      var moves = legalMoves(st);
+      if (!moves.length) {
+        return { bestmove: null, lines: [], engine: engineMode || 'fallback',
+                 terminal: inCheck(st, st.turn) ? 'checkmate' : 'stalemate' };
+      }
+      if (info.insufficient || st.half >= 100) {
+        return { bestmove: null, lines: [], engine: engineMode || 'fallback',
+                 terminal: 'draw' };
+      }
+    } catch (e) {
+      return { bestmove: null, lines: [], engine: engineMode || 'fallback',
+               error: String(e && e.message || e) };
+    }
+    return null;
+  }
+
+  async function analyzeRaw(fen, opts) {
+    var o = normalizeOpts(opts);
+    var pre = preCheck(fen);
+    if (pre) return pre;
+    var mode = await init();
+    if (mode === 'stockfish' && worker) return stockfishAnalyze(fen, o);
+    try { return fallbackAnalyzeSync(fen, o); }
+    catch (e) {
+      return { bestmove: null, lines: [], engine: 'fallback',
+               error: String(e && e.message || e) };
+    }
+  }
+
+  function analyze(fen, opts) {
+    return enqueue(function () { return analyzeRaw(fen, opts); },
+      { bestmove: null, lines: [], engine: engineMode || 'fallback', cancelled: true });
+  }
+
+  /* ================================================================
+   * Mossa per livello, con errori umani controllati sotto 1400
+   * ================================================================ */
+  function interp(points, x) {
+    if (x <= points[0][0]) return points[0][1];
+    for (var i = 1; i < points.length; i++) {
+      if (x <= points[i][0]) {
+        var x0 = points[i - 1][0], y0 = points[i - 1][1];
+        var x1 = points[i][0], y1 = points[i][1];
+        return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+      }
+    }
+    return points[points.length - 1][1];
+  }
+  /* Selezione debole a fasce di perdita win% (punti percentuali):
+       buona <=5, imprecisione 5-10, errore 10-20, blunder >20.
+     Prima si estrae la fascia con probabilita' per livello, poi la
+     mossa dentro la fascia (softmax sulla perdita). Cosi' anche in
+     posizioni tranquille — dove le top-10 perdono tutte <2 punti —
+     un 600 sbaglia spesso davvero, perche' il pool e' ampio
+     (Stockfish MultiPV 20, fallback tutte le mosse legali) e le
+     fasce errore/blunder vengono estratte con probabilita' esplicita.
+     Se una fascia e' vuota in questa posizione, le probabilita' si
+     rinormalizzano sulle fasce disponibili. */
+  var BAND_PROB = [ /* [elo, buona, imprecisione, errore, blunder] */
+    [600, 0.38, 0.24, 0.20, 0.18],
+    [800, 0.48, 0.25, 0.17, 0.10],
+    [1000, 0.58, 0.19, 0.15, 0.08],
+    [1200, 0.70, 0.17, 0.09, 0.04],
+    [1300, 0.76, 0.14, 0.065, 0.035],
+    [1500, 0.86, 0.09, 0.035, 0.015],
+    [1800, 0.96, 0.032, 0.007, 0.001],
+    [2000, 0.98, 0.018, 0.002, 0]
+  ];
+  /* Temperatura dentro la fascia: piu' alta = scelta piu' uniforme. */
+  var TEMP = [[600, 9], [800, 7], [1000, 5.5], [1200, 4],
+              [1400, 2.6], [1800, 1.2], [2000, 1.0]];
+  /* Perdita massima (punti win%) accettabile per una mossa scelta:
+     evita catastrofi assurde ai livelli medio-alti. */
+  var MAXLOSS = [[600, 100], [800, 78], [1000, 68], [1200, 60],
+                 [1400, 52], [1800, 38], [2000, 30]];
+
+  function bandProbs(level) {
+    var out = [0, 0, 0, 0];
+    for (var b = 0; b < 4; b++) {
+      out[b] = interp(BAND_PROB.map(function (r) { return [r[0], r[b + 1]]; }), level);
+    }
+    var sum = out.reduce(function (a, x) { return a + x; }, 0) || 1;
+    return out.map(function (x) { return x / sum; });
+  }
+  function bandOf(loss) {
+    return loss <= 5 ? 0 : (loss <= 10 ? 1 : (loss <= 20 ? 2 : 3));
+  }
+
+  function lineWinPctForMover(line, turn) {
+    if (line.mate != null) {
+      var moverMate = turn === 'w' ? line.mate : -line.mate;
+      return moverMate > 0 ? 100 : 0;
+    }
+    if (line.cp == null) return 50;
+    return winPct(turn === 'w' ? line.cp : -line.cp);
+  }
+
+  function pickWeakMove(result, fen, level) {
+    var turn = turnOfFen(fen);
+    var lines = (result.lines || []).filter(function (l) {
+      return l.pv && l.pv.length;
+    });
+    if (!lines.length) return result.bestmove || null;
+    if (lines.length === 1) return lines[0].pv[0];
+    var scored = lines.map(function (l) {
+      var moverMate = l.mate == null ? null : (turn === 'w' ? l.mate : -l.mate);
+      return { uci: l.pv[0], wp: lineWinPctForMover(l, turn), moverMate: moverMate };
+    });
+    var bestWp = Math.max.apply(null, scored.map(function (s) { return s.wp; }));
+    scored.forEach(function (s) { s.loss = bestWp - s.wp; });
+    var maxLoss = interp(MAXLOSS, level);
+    var pool = scored.filter(function (s) {
+      if (s.loss > maxLoss) return false;
+      /* non regalare matto in 1 da 800 in su, quasi mai nemmeno sotto */
+      if (level >= 800 && s.moverMate === -1 && bestWp > 0) return false;
+      return true;
+    });
+    if (!pool.length) pool = [scored[0]];
+
+    /* 1) estrai la fascia tra quelle presenti nella posizione */
+    var probs = bandProbs(level);
+    var bands = [[], [], [], []];
+    pool.forEach(function (s) { bands[bandOf(s.loss)].push(s); });
+    var avail = bands.map(function (b, i) { return b.length ? probs[i] : 0; });
+    var totP = avail.reduce(function (a, x) { return a + x; }, 0);
+    var bandIdx = 0;
+    if (totP > 0) {
+      var r = Math.random() * totP;
+      for (var i = 0; i < 4; i++) {
+        r -= avail[i];
+        if (r <= 0 && bands[i].length) { bandIdx = i; break; }
+        if (i === 3) bandIdx = bands[3].length ? 3 : bandIdx;
+      }
+      if (!bands[bandIdx].length) {
+        /* fallback numerico: prima fascia disponibile */
+        bandIdx = bands.findIndex(function (b) { return b.length; });
+      }
+    }
+    var inBand = bands[bandIdx];
+
+    /* 2) dentro la fascia, softmax sulla perdita: preferisce gli
+       errori "umani" (appena sopra soglia) alle catastrofi */
+    var temp = interp(TEMP, level);
+    var bandMin = Math.min.apply(null, inBand.map(function (s) { return s.loss; }));
+    var weights = inBand.map(function (s) {
+      var w = Math.exp(-(s.loss - bandMin) / temp);
+      if (s.moverMate === -1) w *= 0.12; /* matto regalato: rarissimo */
+      return w;
+    });
+    var total = weights.reduce(function (a, b) { return a + b; }, 0);
+    var r2 = Math.random() * total;
+    for (var j = 0; j < inBand.length; j++) {
+      r2 -= weights[j];
+      if (r2 <= 0) return inBand[j].uci;
+    }
+    return inBand[inBand.length - 1].uci;
+  }
+
+  async function bestMoveRaw(fen, levelElo) {
+    var level = clamp(Math.round(isNum(levelElo) ? levelElo : 1300), 600, 2800);
+    var pre = preCheck(fen);
+    if (pre) return null;
+    var mode = await init();
+
+    if (mode === 'stockfish' && level >= 1400) {
+      var mt = level >= 2400 ? 1000 : (level >= 2000 ? 700 : 500);
+      var res = await analyzeRaw(fen, { movetime: mt, multipv: 1, elo: level });
+      return res.bestmove || null;
+    }
+    if (mode === 'fallback' && level >= 2000) {
+      var resF = await analyzeRaw(fen, { multipv: 1 });
+      return resF.bestmove || null;
+    }
+    /* Livelli bassi (o fallback sotto 2000): pool AMPIO + scelta a
+       fasce di perdita win% (vedi pickWeakMove). Con le sole top-10
+       in posizione tranquilla non esistono errori da scegliere e i
+       livelli risultavano indistinguibili. Profondita'/tempo ridotti
+       ai bassi livelli: il bot "vede" meno lontano, come un umano. */
+    var weak;
+    if (mode === 'stockfish') {
+      var depthCap = level < 800 ? 6 : (level < 1000 ? 7 :
+                     (level < 1100 ? 8 : (level < 1200 ? 9 :
+                     (level < 1300 ? 10 : 11))));
+      var movetime = level < 900 ? 150 : (level < 1200 ? 250 : 350);
+      weak = await analyzeRaw(fen, {
+        movetime: movetime, multipv: 20, depth: depthCap
+      });
+    } else {
+      /* fallback: valuta TUTTE le mosse legali a profondita' ridotta */
+      var legalCount = 20;
+      try { legalCount = legalMoves(parseFen(fen)).length; } catch (e) { /* preCheck ha gia' validato */ }
+      var fbDepth = level < 1100 ? 2 : 3;
+      try {
+        weak = fallbackAnalyzeSync(fen, { multipv: legalCount, depth: fbDepth });
+      } catch (e) {
+        return null;
+      }
+    }
+    if (!weak.bestmove && !(weak.lines && weak.lines.length)) return null;
+    return pickWeakMove(weak, fen, level);
+  }
+
+  function bestMoveForLevel(fen, levelElo) {
+    return enqueue(function () { return bestMoveRaw(fen, levelElo); }, null);
+  }
+
+  /* ================================================================
+   * stop / terminate
+   * ================================================================ */
+  function stop() {
+    generation++; /* annulla le richieste ancora in coda */
+    if (worker && currentSearch) {
+      try { worker.postMessage('stop'); } catch (e) { /* ignora */ }
+    }
+  }
+
+  function terminate() {
+    generation++;
+    initGen++; /* un handshake in corso si chiude su 'fallback'
+                  senza sovrascrivere questo reset */
+    var search = currentSearch;
+    currentSearch = null;
+    killWorker(new Error('motore terminato'));
+    engineMode = null;
+    initPromise = null;
+    failures = 0;
+    if (search) search.fail(new Error('motore terminato'));
+  }
+
+  /* ================================================================
+   * API pubblica
+   * ================================================================ */
+  root.CC = root.CC || {};
+  root.CC.engine = {
+    init: init,
+    analyze: analyze,
+    bestMoveForLevel: bestMoveForLevel,
+    stop: stop,
+    terminate: terminate,
+    /* per i test */
+    _fallbackAnalyze: function (fen, opts) {
+      try { return Promise.resolve(fallbackAnalyzeSync(fen, normalizeOpts(opts))); }
+      catch (e) {
+        return Promise.resolve({ bestmove: null, lines: [], engine: 'fallback',
+                                 error: String(e && e.message || e) });
+      }
+    },
+    _fallbackPerft: fallbackPerft,
+    _pickWeakMove: pickWeakMove,
+    _bandProbs: bandProbs,
+    _winPct: winPct,
+    _mode: function () { return engineMode; }
+  };
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = root.CC.engine;
+  }
+})(typeof window !== 'undefined' ? window : globalThis);
