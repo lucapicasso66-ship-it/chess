@@ -562,9 +562,34 @@ function cpOfLine(line) {
   return line.cp || 0;
 }
 function engineReady() { return !!(CC.engine && CC.engine.analyze); }
+function engineErrorText(err) {
+  if (!err) return '';
+  var kinds = {
+    'fetch-wasm': 'download del motore non riuscito',
+    'fetch-wasm-timeout': 'download del motore troppo lento',
+    'handshake-timeout': 'Stockfish non ha risposto all’avvio',
+    'search-timeout': 'Stockfish non ha risposto nella ricerca',
+    'worker': 'errore del worker Stockfish',
+    'handshake': 'avvio Stockfish fallito'
+  };
+  return kinds[err.kind] || err.message || 'Stockfish non disponibile';
+}
 function updateEngineLabel(kind) {
   var status = $('#engine-status');
-  if (status && kind) status.textContent = kind === 'stockfish' ? 'Stockfish attivo ✓' : 'motore di riserva';
+  if (!status) return;
+  if (!kind && CC.engine && CC.engine.lastEngine) kind = CC.engine.lastEngine();
+  if (!kind) return;
+  status.textContent = kind === 'stockfish' ? 'Stockfish attivo ✓' : 'motore di riserva';
+  if (kind === 'stockfish') {
+    status.title = 'Stockfish è attivo e ha calcolato l’ultima ricerca.';
+  } else {
+    var err = CC.engine && CC.engine.lastEngineError ? CC.engine.lastEngineError() : null;
+    status.title = 'Motore di riserva attivo' + (err ? ': ' + engineErrorText(err) : '') +
+      '. Stockfish verrà riprovato automaticamente.';
+  }
+}
+function syncEngineLabel() {
+  if (CC.engine && CC.engine.lastEngine) updateEngineLabel(CC.engine.lastEngine());
 }
 function analyze(fen, opts) {
   if (engineReady()) {
@@ -577,7 +602,12 @@ function analyze(fen, opts) {
   return Promise.reject(new Error('Motore non disponibile'));
 }
 function bestMove(fen, level, style) {
-  if (CC.engine && CC.engine.bestMoveForLevel) return CC.engine.bestMoveForLevel(fen, level, style);
+  if (CC.engine && CC.engine.bestMoveForLevel) {
+    return Promise.resolve(CC.engine.bestMoveForLevel(fen, level, style)).then(function (uci) {
+      syncEngineLabel();
+      return uci;
+    });
+  }
   /* fallback: cattura migliore o mossa casuale legale */
   return new Promise(function (resolve) {
     var c = tryChess(fen); if (!c) return resolve(null);
@@ -649,7 +679,10 @@ function normalizeFullResult(r) {
 function bestMoveFull(fen, ms) {
   ms = validEngineMaxMs(ms);
   if (CC.engine && CC.engine.bestMoveFull) {
-    return Promise.resolve(CC.engine.bestMoveFull(fen, ms)).then(normalizeFullResult);
+    return Promise.resolve(CC.engine.bestMoveFull(fen, ms)).then(function (r) {
+      syncEngineLabel();
+      return normalizeFullResult(r);
+    });
   }
   if (engineReady()) {
     return analyze(fen, { movetime: ms, multipv: 1 }).then(function (r) {
@@ -3013,7 +3046,7 @@ function startBotGame(bot, color) {
 function botLadderHtml() {
   var lad = botLadder();
   return '<div class="card"><h3 style="margin-top:0">🏆 Sfida i bot — la scala</h3>' +
-    '<p class="muted">Batti un bot per sbloccare il successivo. Ogni bot ha uno stile vero nel motore, non solo un livello.</p>' +
+    '<p class="muted">Scala da 700 a 2200: batti un bot per sbloccare il successivo. Ogni bot ha uno stile vero nel motore, non solo un livello.</p>' +
     '<div class="bot-grid">' + BOTS.map(function (bot, i) {
       var unlocked = i < lad.unlocked, beaten = lad.beaten.indexOf(bot.id) >= 0;
       return '<button type="button" class="bot-card' + (unlocked ? '' : ' locked') + (beaten ? ' beaten' : '') +
@@ -4245,6 +4278,17 @@ function renderGame(view, game) {
           .then(function (uci) { return uci ? { uci: uci } : null; });
     movePromise.then(function (res) {
       var uci = res && res.uci;
+      syncEngineLabel();
+      var usedFallback = (res && res.engine === 'fallback') ||
+        (CC.engine && CC.engine.lastEngine && CC.engine.lastEngine() === 'fallback');
+      if (usedFallback) {
+        var ferr = CC.engine && CC.engine.lastEngineError ? CC.engine.lastEngineError() : null;
+        lastEngineInfo = '⚠ Ultima mossa dal motore di riserva, non Stockfish' +
+          (ferr ? ' (' + engineErrorText(ferr) + ')' : '') +
+          '. Riprovo Stockfish alla prossima mossa.';
+      } else if (!game.engineMax) {
+        lastEngineInfo = 'Ultima mossa: Stockfish ✓';
+      }
       if (game.engineMax && res) {
         var bits = [];
         if (res.depth) bits.push('profondità ' + res.depth);
@@ -4252,7 +4296,11 @@ function renderGame(view, game) {
         if (et) bits.push('valutazione ' + et);
         if (res.engine === 'fallback') bits.push('motore interno di riserva, non Stockfish');
         else if (res.degraded) bits.push('piena forza dedicata non disponibile: analisi lunga senza indebolimento');
-        lastEngineInfo = bits.length ? 'Ultima mossa Stockfish Max: ' + bits.join(' · ') : '';
+        lastEngineInfo = bits.length
+          ? (usedFallback ? '⚠ ' : '') + 'Ultima mossa ' +
+            (usedFallback ? 'motore di riserva' : 'Stockfish Max') + ': ' + bits.join(' · ') +
+            (usedFallback ? '. Riprovo Stockfish alla prossima mossa.' : '')
+          : lastEngineInfo;
       }
       var wait = Math.max(0, 350 - (now() - started));
       setTimeout(function () {
@@ -5549,17 +5597,23 @@ function init() {
   document.addEventListener('click', function () { setTimeout(function () { syncAriaPressed(document); }, 0); });
   moduleCheck();
   var status = $('#engine-status');
+  if (CC.engine && CC.engine.onEngine) {
+    CC.engine.onEngine(function (kind) { updateEngineLabel(kind); });
+  }
   if (CC.engine && CC.engine.init) {
     /* Primo handshake fallito != fallback per sempre: il motore riprova
        alla prossima analisi; qui ritentiamo anche l'init e aggiorniamo
        l'etichetta, che altrimenti resterebbe "motore interno" stantia. */
     var tryEngineInit = function (attempt) {
-      CC.engine.init().then(function (kind) {
+      /* reset reale: dopo 2 guasti il fallback era sticky e init()
+         senza reset non riprovava mai davvero. */
+      CC.engine.init(attempt ? { reset: true } : undefined).then(function (kind) {
         updateEngineLabel(kind);
         if (kind !== 'stockfish' && attempt < 3)
           setTimeout(function () { tryEngineInit(attempt + 1); }, 4000 * (attempt + 1));
       }).catch(function () {
-        updateEngineLabel('fallback');
+        syncEngineLabel();
+        if (!CC.engine.lastEngine || !CC.engine.lastEngine()) updateEngineLabel('fallback');
         if (attempt < 3) setTimeout(function () { tryEngineInit(attempt + 1); }, 4000 * (attempt + 1));
       });
     };

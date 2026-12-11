@@ -728,6 +728,58 @@
   var appliedOpts = { hash: null, multipv: null, skill: null,
                       limit: null, elo: null };
   var hashMaxMb = null;        /* max Hash dichiarato dal motore */
+  var lastEngineUsed = null;   /* 'stockfish' | 'fallback' | null */
+  var lastEngineErr = null;    /* {kind, message, at} ultimo fallback */
+  var onEngineCb = null;
+  var recoveryAttempts = 0;    /* reset automatici dopo fallback sticky */
+  var lastRecoveryAt = 0;
+  var MAX_RECOVERY_ATTEMPTS = 8;
+
+  function engineError(kind, message) {
+    var e = new Error(message);
+    e.engineKind = kind;
+    return e;
+  }
+  function classifyEngineError(err, fallbackKind) {
+    if (err && err.engineKind) return err.engineKind;
+    if (err && err.kind) return err.kind;
+    var msg = String(err && err.message || err || '');
+    if (/abort/i.test(msg) || (err && err.name === 'AbortError')) return 'fetch-wasm-timeout';
+    if (/wasm|fetch|network|base64/i.test(msg)) return 'fetch-wasm';
+    if (/timeout/i.test(msg)) return 'handshake-timeout';
+    if (/worker/i.test(msg)) return 'worker';
+    return fallbackKind || 'worker';
+  }
+  function noteEngine(kind, err, fallbackKind) {
+    if (kind !== 'stockfish' && kind !== 'fallback') return;
+    lastEngineUsed = kind;
+    if (kind === 'stockfish') {
+      lastEngineErr = null;
+      recoveryAttempts = 0;
+    } else if (err) {
+      lastEngineErr = {
+        kind: classifyEngineError(err, fallbackKind),
+        message: String(err && err.message || err),
+        at: Date.now()
+      };
+    }
+    if (onEngineCb) {
+      try { onEngineCb(kind, lastEngineErr); } catch (e) { /* UI non deve rompere il motore */ }
+    }
+  }
+  function lastEngine() { return lastEngineUsed; }
+  function lastEngineError() {
+    return lastEngineErr ? { kind: lastEngineErr.kind, message: lastEngineErr.message, at: lastEngineErr.at } : null;
+  }
+  function onEngine(cb) { onEngineCb = typeof cb === 'function' ? cb : null; }
+  function resetFailures() {
+    failures = 0;
+    recoveryAttempts = 0;
+    lastRecoveryAt = 0;
+    if (engineMode === 'fallback') engineMode = null;
+    if (!worker) initPromise = null;
+    return engineMode || null;
+  }
 
   function b64ToBlob(b64, type) {
     var bin = atob(b64);
@@ -749,26 +801,41 @@
    * worker, stesso protocollo del single-file. Fuori da *.github.io
    * questo percorso non viene mai preso. */
   async function createGitHubPagesWorker() {
-    var resp;
+    var resp, b64;
     if (typeof AbortController !== 'undefined') {
       var ctrl = new AbortController();
-      var timer = setTimeout(function () { ctrl.abort(); }, 20000);
+      var timer = setTimeout(function () { ctrl.abort(); }, 30000);
       try {
         resp = await fetch('vendor/stockfish-19-lite-single.wasm.b64.txt',
                            { signal: ctrl.signal });
+        if (!resp || !resp.ok) {
+          throw engineError('fetch-wasm', 'wasm base64 non disponibile su GitHub Pages');
+        }
+        b64 = (await resp.text()).replace(/\s+/g, '');
+      } catch (e) {
+        if (e && e.engineKind) throw e;
+        if (e && e.name === 'AbortError') {
+          throw engineError('fetch-wasm-timeout', 'download wasm Stockfish troppo lento');
+        }
+        throw engineError('fetch-wasm', String(e && e.message || e));
       } finally {
         clearTimeout(timer);
       }
     } else {
-      resp = await fetch('vendor/stockfish-19-lite-single.wasm.b64.txt');
+      try {
+        resp = await fetch('vendor/stockfish-19-lite-single.wasm.b64.txt');
+        if (!resp || !resp.ok) {
+          throw engineError('fetch-wasm', 'wasm base64 non disponibile su GitHub Pages');
+        }
+        b64 = (await resp.text()).replace(/\s+/g, '');
+      } catch (e) {
+        if (e && e.engineKind) throw e;
+        throw engineError('fetch-wasm', String(e && e.message || e));
+      }
     }
-    if (!resp || !resp.ok) {
-      throw new Error('wasm base64 non disponibile su GitHub Pages');
-    }
-    var b64 = (await resp.text()).replace(/\s+/g, '');
     /* 'AGFzbQ' = base64 di \0asm: controllo rapido anti-404/captive */
     if (b64.indexOf('AGFzbQ') !== 0) {
-      throw new Error('wasm base64 non valido');
+      throw engineError('fetch-wasm', 'wasm base64 non valido');
     }
     var wasmUrl = URL.createObjectURL(b64ToBlob(b64, 'application/wasm'));
     return { worker: new Worker('vendor/stockfish-19-lite-single.js#' +
@@ -822,7 +889,7 @@
       w.timer = setTimeout(function () {
         var i = waiters.indexOf(w);
         if (i >= 0) waiters.splice(i, 1);
-        reject(new Error('timeout motore'));
+        reject(engineError('handshake-timeout', 'timeout handshake Stockfish'));
       }, timeoutMs);
       waiters.push(w);
     });
@@ -851,27 +918,36 @@
     var search = currentSearch;
     currentSearch = null;
     var handshakeInCorso = !!initPromise && !engineMode;
-    killWorker(new Error('worker Stockfish in errore'));
+    killWorker(engineError('worker', 'worker Stockfish in errore'));
     if (search) {
       failures++;
       engineMode = failures >= 2 ? 'fallback' : null;
       initPromise = null;
-      search.fail(new Error('worker Stockfish in errore'));
+      noteEngine('fallback', engineError('worker', 'worker Stockfish in errore'));
+      search.fail(engineError('worker', 'worker Stockfish in errore'));
     } else if (!handshakeInCorso) {
       /* errore a riposo, dopo un init riuscito */
       failures++;
       engineMode = failures >= 2 ? 'fallback' : null;
       initPromise = null;
+      noteEngine('fallback', engineError('worker', 'worker Stockfish in errore'));
     }
     /* se l'handshake era in corso, conteggio e stato li gestisce
        il catch di init() (niente doppio conteggio) */
   }
 
-  function init() {
+  function init(opts) {
+    if (opts && (opts.force || opts.reset)) {
+      /* Retry reale dai retry UI / nuova partita: senza questo, dopo
+         2 guasti engineMode restava 'fallback' e init() non riprovava
+         mai. Se Stockfish e' gia' attivo non si tocca nulla. */
+      if (engineMode !== 'stockfish' && !initPromise) resetFailures();
+    }
     if (engineMode) return Promise.resolve(engineMode);
     if (initPromise) return initPromise;
     if (typeof Worker === 'undefined') {
       engineMode = 'fallback';
+      noteEngine('fallback', engineError('worker', 'Web Worker non disponibile'));
       return Promise.resolve(engineMode);
     }
     var gen = initGen;
@@ -898,7 +974,7 @@
            terminate + nuovo init) vengono ignorati */
         w.onmessage = function (e) { if (worker === w) onWorkerMessage(e); };
         w.onerror = function () { if (worker === w) onWorkerError(); };
-        var uciOk = waitForLine(function (l) { return l.trim() === 'uciok'; }, 12000);
+        var uciOk = waitForLine(function (l) { return l.trim() === 'uciok'; }, 20000);
         /* Se postMessage lancia in sincrono, l'await qui sotto non
            viene mai raggiunto e killWorker rifiuterebbe uciOk senza
            nessun handler: unhandled rejection. Il catch vuoto
@@ -911,7 +987,7 @@
         w.postMessage('setoption name MultiPV value 1');
         appliedOpts.hash = 32;
         appliedOpts.multipv = 1;
-        var ready = waitForLine(function (l) { return l.trim() === 'readyok'; }, 6000);
+        var ready = waitForLine(function (l) { return l.trim() === 'readyok'; }, 10000);
         ready.catch(function () {});
         w.postMessage('isready');
         await ready;
@@ -921,6 +997,7 @@
            e' riavviato bene. Si azzera solo a ricerca riuscita
            (collect) o con terminate() esplicito. */
         engineMode = 'stockfish';
+        noteEngine('stockfish');
         return engineMode;
       } catch (err) {
         /* onerror prima di uciok, timeout, Worker che lancia, o
@@ -929,6 +1006,7 @@
         if (gen !== initGen) return 'fallback'; /* terminate ha gia'
           resettato lo stato: non toccarlo */
         killWorker(err);
+        noteEngine('fallback', err, 'handshake');
         failures++;
         /* max 2 tentativi handshake per sessione: al primo guasto la
            prossima analyze riprova una volta, al secondo si resta sul
@@ -939,6 +1017,39 @@
       }
     })();
     return initPromise;
+  }
+
+  /* Init con retry immediato e recupero dal fallback sticky.
+     - primo init fallito (failures=1, mode null): riprova subito,
+       cosi' la mossa corrente puo' ancora essere Stockfish;
+     - fallback sticky (2 guasti): reset + retry, ma con backoff
+       (5 s per mosse bot/Max, 30 s per analisi in batch) e cap di
+       tentativi per sessione; un reset esplicito UI li riabilita. */
+  async function ensureStockfish(kind) {
+    var mode = await init();
+    if (mode === 'stockfish') return mode;
+    if (engineMode !== 'fallback' && failures > 0 && failures < 2) {
+      mode = await init();
+      if (mode === 'stockfish') return mode;
+    }
+    if (engineMode === 'fallback' && recoveryAttempts < MAX_RECOVERY_ATTEMPTS) {
+      var nowMs = Date.now();
+      var cooldown = kind === 'analyze' ? 30000 : 5000;
+      if (nowMs - lastRecoveryAt >= cooldown) {
+        lastRecoveryAt = nowMs;
+        recoveryAttempts++;
+        var attempts = recoveryAttempts;
+        failures = 0;
+        engineMode = null;
+        initPromise = null;
+        mode = await init();
+        /* init riuscito azzera recoveryAttempts via noteEngine;
+           se fallisce, conserva il conteggio per il cap. */
+        if (mode !== 'stockfish') recoveryAttempts = attempts;
+        return mode;
+      }
+    }
+    return mode;
   }
 
   function parseInfoLine(line, turn) {
@@ -991,7 +1102,8 @@
         if (currentSearch === search) currentSearch = null;
         resolve(result);
       }
-      function fallbackResult() {
+      function fallbackResult(reason) {
+        noteEngine('fallback', reason || engineError('worker', 'ricerca Stockfish fallita'));
         try { return fallbackAnalyzeSync(fen, opts); }
         catch (e) {
           return { bestmove: null, lines: [], engine: 'fallback',
@@ -1007,6 +1119,7 @@
       }
       function collect(bestmove) {
         failures = 0; /* ricerca riuscita: azzera i guasti consecutivi */
+        noteEngine('stockfish');
         /* bestmove legale? Se il worker ha risposto per una posizione
            vecchia, non propagare una mossa illegale alla UI. */
         var legal = null;
@@ -1073,7 +1186,7 @@
             if (!prev || parsed.depth >= prev.depth) linesByPv[parsed.multipv] = parsed;
           }
         },
-        fail: function () { finish(fallbackResult()); }
+        fail: function (reason) { finish(fallbackResult(reason)); }
       };
       currentSearch = search;
 
@@ -1116,7 +1229,7 @@
           failures++;
           engineMode = failures >= 2 ? 'fallback' : null;
           initPromise = null;
-          finish(fallbackResult());
+          finish(fallbackResult(engineError('search-timeout', 'timeout ricerca Stockfish')));
         }, 400);
       }, opts.movetime + clamp(opts.movetime, 600, 1500));
     });
@@ -1191,8 +1304,9 @@
     var o = normalizeOpts(opts);
     var pre = preCheck(fen);
     if (pre) return pre;
-    var mode = await init();
+    var mode = await ensureStockfish('analyze');
     if (mode === 'stockfish' && worker) return stockfishAnalyze(fen, o);
+    noteEngine('fallback', lastEngineErr || engineError('worker', 'Stockfish non disponibile'));
     try { return fallbackAnalyzeSync(fen, o); }
     catch (e) {
       return { bestmove: null, lines: [], engine: 'fallback',
@@ -1623,7 +1737,7 @@
     style = validStyle(style);
     var pre = preCheck(fen);
     if (pre) return null;
-    var mode = await init();
+    var mode = await ensureStockfish('bestmove');
 
     /* Senza personalita' i livelli alti usano l'Elo nativo Stockfish
        (multipv 1). Con personalita' serve un pool di candidate anche
@@ -1661,12 +1775,14 @@
       var legalCount = 20;
       try { legalCount = legalMoves(parseFen(fen)).length; } catch (e) { /* preCheck ha gia' validato */ }
       var fbDepth = level < 1100 ? 2 : (level >= 2000 ? 4 : 3);
+      noteEngine('fallback', lastEngineErr || engineError('worker', 'Stockfish non disponibile'));
       try {
         weak = fallbackAnalyzeSync(fen, { multipv: legalCount, depth: fbDepth });
       } catch (e) {
         return null;
       }
     }
+    if (weak && weak.engine) noteEngine(weak.engine, weak.engine === 'fallback' ? lastEngineErr : null);
     if (!weak.bestmove && !(weak.lines && weak.lines.length)) return null;
     return pickWeakMove(weak, fen, level, style);
   }
@@ -1709,13 +1825,14 @@
                    100, 30000);
     var pre = preCheck(fen);
     if (pre) return fullShape(pre, mt);
-    var mode = await init();
+    var mode = await ensureStockfish('bestmove');
     if (mode === 'stockfish' && worker) {
       var res = await analyzeRaw(fen, {
         movetime: mt, multipv: 1, skill: 20, hash: 128, full: true
       });
       return fullShape(res, mt);
     }
+    noteEngine('fallback', lastEngineErr || engineError('worker', 'Stockfish non disponibile'));
     /* Fallback onesto: iterazioni a profondita' crescente, si tiene
        l'ultima completata entro il budget; quella che lo esaurisce
        viene scartata (risultati parziali alla radice). */
@@ -1775,6 +1892,8 @@
     engineMode = null;
     initPromise = null;
     failures = 0;
+    recoveryAttempts = 0;
+    lastRecoveryAt = 0;
     if (search) search.fail(new Error('motore terminato'));
   }
 
@@ -1789,6 +1908,10 @@
     bestMoveFull: bestMoveFull,
     stop: stop,
     terminate: terminate,
+    lastEngine: lastEngine,
+    lastEngineError: lastEngineError,
+    onEngine: onEngine,
+    resetFailures: resetFailures,
     /* per i test */
     _fallbackAnalyze: function (fen, opts) {
       try { return Promise.resolve(fallbackAnalyzeSync(fen, normalizeOpts(opts))); }
