@@ -571,6 +571,8 @@ function engineErrorText(err) {
     'handshake-timeout': 'Stockfish non ha risposto all’avvio',
     'search-timeout': 'Stockfish non ha risposto nella ricerca',
     'worker': 'errore del worker Stockfish',
+    'fetch-worker': 'worker Stockfish scaricato troncato/non valido',
+    'timeout': 'timeout totale del motore',
     'handshake': 'avvio Stockfish fallito'
   };
   return kinds[err.kind] || err.message || 'Stockfish non disponibile';
@@ -1025,7 +1027,18 @@ CC.createServiceWorkerUpdateManager = createServiceWorkerUpdateManager;
 function engineDiagnosticText() {
   var kind = CC.engine && CC.engine.lastEngine ? CC.engine.lastEngine() : null;
   if (kind === 'stockfish') return 'Stockfish attivo ✓';
-  if (kind === 'fallback') return 'motore di riserva (Stockfish non attivo)';
+  if (kind === 'fallback') {
+    var err = CC.engine && CC.engine.lastEngineError
+      ? CC.engine.lastEngineError() : null;
+    /* Motivo SPECIFICO: fase e dettaglio (fetch HTTP/size, timeout
+       uciok/readyok, errore worker), non un generico "non attivo". */
+    var detail = err
+      ? engineErrorText(err) +
+        (err.message && err.message !== engineErrorText(err)
+          ? ' — ' + String(err.message).slice(0, 300) : '')
+      : 'motivo non registrato';
+    return 'motore di riserva (Stockfish non attivo): ' + detail;
+  }
   return 'verifica in corso…';
 }
 function renderSwDiagnostics() {
@@ -1043,8 +1056,13 @@ function renderSwDiagnostics() {
     '<button class="btn primary block" id="pg-sw-check">' +
     (info.hasWaiting || info.pendingReload ? 'Applica aggiornamento' : 'Controlla aggiornamenti') +
     '</button>' +
+    '<button class="btn block" id="pg-repair-stockfish" style="margin-top:8px">' +
+    '🔧 Ripara Stockfish</button>' +
     '<p class="muted small">Gli aggiornamenti non cancellano partite, progressi o backup: ' +
-    'i dati restano sul telefono. Se una partita è in corso, l’aggiornamento aspetta la fine.</p>';
+    'i dati restano sul telefono. Se una partita è in corso, l’aggiornamento aspetta la fine.</p>' +
+    '<p class="muted small">🔧 Ripara Stockfish cancella solo le cache dell’app ' +
+    '(non il modello Maia, non partite/progressi in localStorage), forza il controllo ' +
+    'aggiornamenti e ricarica: serve se resta “motore di riserva”. Richiede connessione.</p>';
   var btn = $('#pg-sw-check', el);
   if (btn) btn.onclick = function () {
     var nowInfo = swUpdateManager.status();
@@ -1064,6 +1082,34 @@ function renderSwDiagnostics() {
             (after.currentVersion ? ' (versione ' + after.currentVersion + ')' : '') + '.',
           5000);
     });
+  };
+  var repairBtn = $('#pg-repair-stockfish', el);
+  if (repairBtn) repairBtn.onclick = function () {
+    repairBtn.disabled = true;
+    repairBtn.textContent = '🔧 Riparazione in corso…';
+    /* Dati prima di tutto: salva e svuota la coda di scrittura;
+       localStorage NON viene cancellato dalla riparazione. */
+    try { flushSave(); } catch (e) {}
+    try { save(true); } catch (e) {}
+    var repair = (CC.engine && CC.engine.repairStockfish)
+      ? CC.engine.repairStockfish()
+      : Promise.resolve(null);
+    Promise.resolve(repair).catch(function () { return null; })
+      .then(function () {
+        /* Forza update SW (sw.js fresco), poi ricarica in ogni caso:
+           senza cache app, index/asset/WASM arrivano dalla rete. */
+        var check = swUpdateManager
+          ? swUpdateManager.check(true).catch(function () { return null; })
+          : Promise.resolve(null);
+        return Promise.race([
+          check,
+          new Promise(function (r) { setTimeout(r, 8000); })
+        ]);
+      })
+      .then(function () {
+        try { flushSave(); } catch (e) {}
+        location.reload();
+      });
   };
 }
 function analyze(fen, opts) {
@@ -5005,12 +5051,27 @@ function renderGame(view, game) {
     if (clone.isCheckmate()) return Promise.resolve(commit());
     if (training && settings().antiBlunder && engineReady()) {
       busy = true; syncUndo(); say('<div class="fb-title"><span class="spin"></span> Controllo la mossa…</div>');
-      return Promise.all([
-        analyze(fenBefore, { movetime: 450, multipv: 1 }),
-        analyze(clone.fen(), { movetime: 450, multipv: 1 })
-      ]).then(function (res) {
+      /* Deadline DURA 6 s per l'intero controllo: le due analyze
+         sono in coda seriale e con Stockfish guasto l'init in serie
+         bloccava la mossa >100 s. Scaduti i 6 s (o senza dati
+         affidabili) la mossa passa: mai "Controllo la mossa…" eterno. */
+      var antiBlunderCheck = Promise.all([
+        analyze(fenBefore, { movetime: 450, multipv: 1, deadlineMs: 6000 }),
+        analyze(clone.fen(), { movetime: 450, multipv: 1, deadlineMs: 6000 })
+      ]);
+      var antiBlunderTimeout = new Promise(function (resolve) {
+        setTimeout(function () { resolve(null); }, 6000);
+      });
+      return Promise.race([antiBlunderCheck, antiBlunderTimeout])
+      .then(function (res) {
         busy = false; syncUndo();
         if (over || !ct.alive()) return false; /* partita finita/scartata nel frattempo: niente modale ne' mosse */
+        if (!res || !res[0] || !res[1] ||
+            !(res[0].lines && res[0].lines[0]) ||
+            !(res[1].lines && res[1].lines[0]) ||
+            res[0].timeout || res[1].timeout ||
+            res[0].cancelled || res[1].cancelled)
+          return commit(); /* timeout/dati assenti: lascia passare */
         var bestCp = cpOfLine(res[0].lines && res[0].lines[0]);
         var afterCp = cpOfLine(res[1].lines && res[1].lines[0]);
         var wpBest = game.playerColor === 'w' ? winPct(bestCp) : 100 - winPct(bestCp);

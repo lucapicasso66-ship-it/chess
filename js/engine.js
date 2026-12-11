@@ -735,6 +735,7 @@
   var lastRecoveryAt = 0;
   var MAX_RECOVERY_ATTEMPTS = 8;
   var lastBypassAt = 0;        /* anti-doppio bypass ravvicinato */
+  var strongRepairDone = false; /* purge totale cache: 1 volta/sessione */
 
   function engineError(kind, message) {
     var e = new Error(message);
@@ -778,6 +779,7 @@
     recoveryAttempts = 0;
     lastRecoveryAt = 0;
     lastBypassAt = 0;
+    strongRepairDone = false;
     if (engineMode === 'fallback') engineMode = null;
     if (!worker) initPromise = null;
     return engineMode || null;
@@ -861,7 +863,7 @@
     if (typeof AbortController !== 'undefined') {
       var ctrl = new AbortController();
       opts.signal = ctrl.signal;
-      timer = setTimeout(function () { ctrl.abort(); }, 30000);
+      timer = setTimeout(function () { ctrl.abort(); }, bypassCache ? 20000 : 15000);
     }
     try {
       var resp = await fetch(target, opts);
@@ -875,7 +877,7 @@
       if (e && e.engineKind) throw e;
       if (e && e.name === 'AbortError') {
         throw engineError('fetch-wasm-timeout',
-          'download Stockfish troppo lento: ' + url);
+          'download Stockfish troppo lento (>15-20 s): ' + url);
       }
       throw engineError('fetch-wasm', String(e && e.message || e));
     } finally {
@@ -939,6 +941,34 @@
           return Promise.resolve(j).catch(function () { return false; });
         }));
       }));
+  }
+
+  /* Riparazione FORTE: cancella TUTTE le cache dell'app
+     (scacchi-coach-*), mai quelle Maia (maia3-*) ne' di altre app.
+     Serve quando la corruzione non e' nelle sole entry motore ma
+     nella generazione cache intera (profilo vecchio: bypass gia'
+     fallito). localStorage/dati utente non vengono toccati.
+     Il SW ricrea la cache corrente al primo fetch riuscito. */
+  async function purgeAllAppCaches() {
+    var cacheStorage = root.caches ||
+      (typeof caches !== 'undefined' ? caches : null);
+    if (!cacheStorage || !cacheStorage.keys || !cacheStorage.delete) return [];
+    var names = await cacheStorage.keys();
+    var ours = names.filter(function (n) {
+      return /^scacchi-coach-/.test(n) && !/^maia3-/.test(n);
+    });
+    var results = await Promise.all(ours.map(function (n) {
+      return Promise.resolve(cacheStorage.delete(n))
+        .then(function (ok) { return ok ? n : null; })
+        .catch(function () { return null; });
+    }));
+    return results.filter(Boolean);
+  }
+
+  function isOnline() {
+    var nav = root.navigator ||
+      (typeof navigator !== 'undefined' ? navigator : null);
+    return !(nav && nav.onLine === false);
   }
 
   /* Secondo tentativo dopo fetch/handshake fallito: worker JS e
@@ -1013,13 +1043,16 @@
     });
   }
 
-  function waitForLine(match, timeoutMs) {
+  function waitForLine(match, timeoutMs, phase) {
     return new Promise(function (resolve, reject) {
       var w = { match: match, resolve: resolve, reject: reject, timer: null };
       w.timer = setTimeout(function () {
         var i = waiters.indexOf(w);
         if (i >= 0) waiters.splice(i, 1);
-        reject(engineError('handshake-timeout', 'timeout handshake Stockfish'));
+        reject(engineError('handshake-timeout',
+          'timeout handshake Stockfish: nessuna risposta "' +
+          (phase || 'uciok') + '" entro ' +
+          Math.round(timeoutMs / 1000) + ' s'));
       }, timeoutMs);
       waiters.push(w);
     });
@@ -1041,26 +1074,31 @@
     if (currentSearch) currentSearch.onLine(line);
   }
 
-  function onWorkerError() {
+  function onWorkerError(ev) {
+    var detail = ev && ev.message
+      ? 'worker Stockfish in errore: ' + ev.message +
+        (ev.filename ? ' (' + ev.filename +
+          (ev.lineno ? ':' + ev.lineno : '') + ')' : '')
+      : 'worker Stockfish in errore (nessun dettaglio dal browser)';
     /* Errore del worker (es. MIME wasm sbagliato): mai Promise appese.
        killWorker rifiuta le attese handshake, quindi un init() in corso
        cade nel suo catch e risolve 'fallback'. */
     var search = currentSearch;
     currentSearch = null;
     var handshakeInCorso = !!initPromise && !engineMode;
-    killWorker(engineError('worker', 'worker Stockfish in errore'));
+    killWorker(engineError('worker', detail));
     if (search) {
       failures++;
       engineMode = failures >= 2 ? 'fallback' : null;
       initPromise = null;
-      noteEngine('fallback', engineError('worker', 'worker Stockfish in errore'));
-      search.fail(engineError('worker', 'worker Stockfish in errore'));
+      noteEngine('fallback', engineError('worker', detail));
+      search.fail(engineError('worker', detail));
     } else if (!handshakeInCorso) {
       /* errore a riposo, dopo un init riuscito */
       failures++;
       engineMode = failures >= 2 ? 'fallback' : null;
       initPromise = null;
-      noteEngine('fallback', engineError('worker', 'worker Stockfish in errore'));
+      noteEngine('fallback', engineError('worker', detail));
     }
     /* se l'handshake era in corso, conteggio e stato li gestisce
        il catch di init() (niente doppio conteggio) */
@@ -1088,13 +1126,13 @@
     /* handler con identita': eventi di un worker vecchio (dopo
        terminate + nuovo init) vengono ignorati */
     w.onmessage = function (e) { if (worker === w) onWorkerMessage(e); };
-    w.onerror = function () { if (worker === w) onWorkerError(); };
+    w.onerror = function (ev) { if (worker === w) onWorkerError(ev); };
     /* Timeout adeguati ma non infiniti: il percorso normale da cache
        deve rispondere in pochi secondi; il bypass ha appena
        scaricato e validato gli asset, gli diamo più margine per la
        compilazione WASM su telefoni lenti. */
     var uciOk = waitForLine(function (l) { return l.trim() === 'uciok'; },
-                            bypass ? 25000 : 15000);
+                            bypass ? 12000 : 7000, 'uciok');
     /* Se postMessage lancia in sincrono, l'await non viene raggiunto
        e killWorker rifiuterebbe uciOk senza handler: il catch vuoto
        registra un handler, l'await vede comunque il rifiuto. */
@@ -1107,7 +1145,7 @@
     appliedOpts.hash = 32;
     appliedOpts.multipv = 1;
     var ready = waitForLine(function (l) { return l.trim() === 'readyok'; },
-                            bypass ? 15000 : 10000);
+                            bypass ? 8000 : 5000, 'readyok');
     ready.catch(function () {});
     w.postMessage('isready');
     await ready;
@@ -1134,7 +1172,7 @@
       var firstErr = null;
       try {
         var mode = await attemptInit(gen, false);
-        if (mode === 'cancelled') return 'fallback';
+        if (mode === 'cancelled' || gen !== initGen) return 'fallback';
         /* failures NON si azzera all'handshake normale: due ricerche
            fallite di fila restano due anche se nel mezzo il worker si
            e' riavviato bene. Si azzera a ricerca riuscita, terminate()
@@ -1163,6 +1201,45 @@
         } catch (err2) {
           if (gen !== initGen) return 'fallback';
           killWorker(err2);
+          /* Riparazione FORTE, una sola volta per sessione e solo
+             online: bypass sulle sole entry motore non e' bastato
+             (profilo vecchio), quindi via TUTTE le cache app
+             (mai Maia) e retry con asset freschi no-store. */
+          if (!strongRepairDone && isOnline() &&
+              !(root.__SF_WASM_B64 && root.__SF_JS_SRC)) {
+            strongRepairDone = true;
+            var purged = [];
+            try { purged = await purgeAllAppCaches(); }
+            catch (e) { /* best effort: il retry prova comunque */ }
+            if (gen !== initGen) return 'fallback';
+            lastBypassAt = Date.now();
+            try {
+              var repaired2 = await attemptInit(gen, true);
+              if (repaired2 === 'cancelled' || gen !== initGen)
+                return 'fallback';
+              failures = 0;
+              engineMode = 'stockfish';
+              noteEngine('stockfish');
+              return engineMode;
+            } catch (err3) {
+              if (gen !== initGen) return 'fallback';
+              killWorker(err3);
+              var combined3 = engineError(
+                classifyEngineError(err3, 'handshake'),
+                'Stockfish non attivo dopo riparazione forte ' +
+                '(cache app cancellate: ' + purged.length +
+                '); retry no-store fallito: ' +
+                String(err3 && err3.message || err3) +
+                ' (bypass: ' + String(err2 && err2.message || err2) +
+                '; primo tentativo: ' +
+                String(firstErr && firstErr.message || firstErr) + ')');
+              noteEngine('fallback', combined3, 'handshake');
+              failures++;
+              engineMode = failures >= 2 ? 'fallback' : null;
+              initPromise = null;
+              return 'fallback';
+            }
+          }
           var combined = engineError(
             classifyEngineError(err2, 'handshake'),
             'Stockfish non ha risposto all\'avvio; retry bypass cache fallito: ' +
@@ -1193,8 +1270,12 @@
      - fallback sticky (2 guasti): reset + retry, ma con backoff
        (5 s per mosse bot/Max, 30 s per analisi in batch) e cap di
        tentativi per sessione; un reset esplicito UI li riabilita. */
-  async function ensureStockfish(kind) {
+  async function ensureStockfish(kind, ctx) {
     var mode = await init();
+    /* Deadline dell'operazione quasi scaduta: niente nuovi retry
+       init in serie (era la catena >100 s dell'anti-blunder). */
+    if (ctx && (ctx.aborted || Date.now() > ctx.deadlineAt - 1500))
+      return mode;
     if (mode === 'stockfish') return mode;
     if (engineMode !== 'fallback' && failures > 0 && failures < 2) {
       mode = await init();
@@ -1354,7 +1435,15 @@
             if (!prev || parsed.depth >= prev.depth) linesByPv[parsed.multipv] = parsed;
           }
         },
-        fail: function (reason) { finish(fallbackResult(reason)); }
+        fail: function (reason) { finish(fallbackResult(reason)); },
+        /* Deadline totale scaduta: chiudi SUBITO senza ricerca
+           sincrona di riserva (la UI ha gia' la sua risposta). */
+        abort: function (reason) {
+          finish({ bestmove: null, lines: [], engine: 'fallback',
+                   timeout: true,
+                   error: String(reason && reason.message || reason ||
+                                 'timeout totale motore') });
+        }
       };
       currentSearch = search;
 
@@ -1410,16 +1499,92 @@
    * ================================================================ */
   var queueChain = Promise.resolve();
   var generation = 0;
+  var activeOp = null; /* operazione in esecuzione (per l'abort) */
 
-  function enqueue(fn, cancelledValue) {
+  /* Uccide worker/init/search dell'operazione corrente: nessuna
+     ricerca zombie deve tenere occupata la coda o rispondere per
+     una posizione vecchia. initGen++ invalida handshake/fetch in
+     corso (i loro catch vedono gen cambiata e non toccano stato). */
+  function abortCurrentOperation(reason) {
+    initGen++;
+    var search = currentSearch;
+    currentSearch = null;
+    killWorker(reason);
+    if (search && search.abort) search.abort(reason);
+    else if (search) search.fail(reason);
+    engineMode = null;
+    initPromise = null;
+    failures = Math.min(failures + 1, 2);
+    noteEngine('fallback', reason, 'timeout');
+  }
+
+  /* Coda seriale con DEADLINE DURA TOTALE (attesa in coda + init +
+     ricerca), misurata dall'accodamento. Alla scadenza:
+       - in coda: risolve col valore di timeout, senza toccare
+         l'operazione altrui in corso;
+       - in esecuzione: abort worker/init/search, risolve col
+         valore di timeout e libera la coda subito, anche se la
+         Promise interna (fetch/handshake zombie) si chiude dopo.
+     timeoutValue: valore o funzione che lo produce (fallback
+     sincrono breve, cosi' bot/Max hanno sempre una mossa legale). */
+  function enqueue(fn, cancelledValue, deadlineMs, timeoutValue) {
     var gen = generation;
-    function run() {
-      if (gen !== generation) return cancelledValue;
-      return fn();
+    var ctx = {
+      aborted: false,
+      deadlineAt: Date.now() + (deadlineMs || 12000)
+    };
+    var settled = false;
+    var timer = null;
+    var resolveOuter;
+    var outer = new Promise(function (resolve) { resolveOuter = resolve; });
+    function settle(value) {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (activeOp === ctx) activeOp = null;
+      resolveOuter(value);
     }
-    var p = queueChain.then(run, run);
-    queueChain = p.then(function () {}, function () {});
-    return p;
+    function timeoutResult() {
+      try {
+        return typeof timeoutValue === 'function'
+          ? timeoutValue() : (timeoutValue !== undefined
+              ? timeoutValue : cancelledValue);
+      } catch (e) { return cancelledValue; }
+    }
+    timer = setTimeout(function () {
+      if (settled) return;
+      ctx.aborted = true;
+      var wasActive = activeOp === ctx;
+      var reason = engineError('timeout',
+        'timeout totale motore (' +
+        Math.round((deadlineMs || 12000) / 1000) +
+        ' s: attesa+avvio+ricerca)');
+      /* Prima la risposta alla UI, poi la pulizia: un eventuale
+         fallback sincrono nel valore di timeout e' breve/budgetato. */
+      settle(timeoutResult());
+      if (wasActive) abortCurrentOperation(reason);
+    }, deadlineMs || 12000);
+    function run() {
+      if (settled || ctx.aborted) return;
+      if (gen !== generation) { settle(cancelledValue); return; }
+      activeOp = ctx;
+      var inner;
+      try { inner = fn(ctx); }
+      catch (e) { settle(cancelledValue); return; }
+      Promise.resolve(inner).then(settle, function () {
+        settle(cancelledValue);
+      });
+    }
+    queueChain = queueChain.then(run, run).then(function () {
+      /* La catena avanza quando l'operazione esterna si chiude
+         (anche per deadline), non quando lo zombie interno finisce. */
+      return outer;
+    });
+    return outer;
+  }
+
+  function opAborted(ctx) {
+    return !!(ctx && (ctx.aborted || Date.now() > ctx.deadlineAt));
   }
 
   function normalizeOpts(opts) {
@@ -1434,7 +1599,11 @@
          in stockfishAnalyze scala con movetime (fino a 30 s qui),
          quindi analyze a 10 s non va in falso timeout. */
       hash: isNum(opts.hash) ? clamp(Math.round(opts.hash), 1, 1024) : 32,
-      full: !!opts.full
+      full: !!opts.full,
+      deadlineMs: isNum(opts.deadlineMs)
+        ? clamp(Math.round(opts.deadlineMs), 500, 60000)
+        : (isNum(opts.timeoutMs)
+            ? clamp(Math.round(opts.timeoutMs), 500, 60000) : null)
     };
   }
 
@@ -1468,11 +1637,14 @@
     return null;
   }
 
-  async function analyzeRaw(fen, opts) {
+  async function analyzeRaw(fen, opts, ctx) {
     var o = normalizeOpts(opts);
     var pre = preCheck(fen);
     if (pre) return pre;
-    var mode = await ensureStockfish('analyze');
+    var mode = await ensureStockfish('analyze', ctx);
+    if (opAborted(ctx))
+      return { bestmove: null, lines: [], engine: 'fallback',
+               timeout: true, error: 'timeout totale motore' };
     if (mode === 'stockfish' && worker) return stockfishAnalyze(fen, o);
     noteEngine('fallback', lastEngineErr || engineError('worker', 'Stockfish non disponibile'));
     try { return fallbackAnalyzeSync(fen, o); }
@@ -1483,8 +1655,28 @@
   }
 
   function analyze(fen, opts) {
-    return enqueue(function () { return analyzeRaw(fen, opts); },
-      { bestmove: null, lines: [], engine: engineMode || 'fallback', cancelled: true });
+    var o = normalizeOpts(opts);
+    /* Deadline dura totale: default 12 s (init+ricerca), oppure
+       opts.deadlineMs (anti-blunder UI: 6 s per la coppia). */
+    var deadline = o.deadlineMs || 12000;
+    return enqueue(function (ctx) { return analyzeRaw(fen, opts, ctx); },
+      { bestmove: null, lines: [], engine: engineMode || 'fallback', cancelled: true },
+      deadline,
+      function () {
+        noteEngine('fallback',
+          engineError('timeout', 'timeout totale motore (' +
+            Math.round(deadline / 1000) + ' s)'), 'timeout');
+        try {
+          var r = fallbackAnalyzeSync(fen, {
+            multipv: o.multipv, movetime: Math.min(o.movetime, 1000)
+          });
+          r.timeout = true;
+          return r;
+        } catch (e) {
+          return { bestmove: null, lines: [], engine: 'fallback',
+                   timeout: true, error: String(e && e.message || e) };
+        }
+      });
   }
 
   /* ================================================================
@@ -1900,12 +2092,13 @@
     return inBand[inBand.length - 1].uci;
   }
 
-  async function bestMoveRaw(fen, levelElo, style) {
+  async function bestMoveRaw(fen, levelElo, style, ctx) {
     var level = clamp(Math.round(isNum(levelElo) ? levelElo : 1300), 600, 2800);
     style = validStyle(style);
     var pre = preCheck(fen);
     if (pre) return null;
-    var mode = await ensureStockfish('bestmove');
+    var mode = await ensureStockfish('bestmove', ctx);
+    if (opAborted(ctx)) return null;
 
     /* Senza personalita' i livelli alti usano l'Elo nativo Stockfish
        (multipv 1). Con personalita' serve un pool di candidate anche
@@ -1913,11 +2106,11 @@
        stessa selezione a fasce (a 2000+: 98% fascia buona). */
     if (mode === 'stockfish' && level >= 1400 && !style) {
       var mt = level >= 2400 ? 1000 : (level >= 2000 ? 700 : 500);
-      var res = await analyzeRaw(fen, { movetime: mt, multipv: 1, elo: level });
+      var res = await analyzeRaw(fen, { movetime: mt, multipv: 1, elo: level }, ctx);
       return res.bestmove || null;
     }
     if (mode === 'fallback' && level >= 2000 && !style) {
-      var resF = await analyzeRaw(fen, { multipv: 1 });
+      var resF = await analyzeRaw(fen, { multipv: 1 }, ctx);
       return resF.bestmove || null;
     }
     /* Livelli bassi (o fallback sotto 2000): pool AMPIO + scelta a
@@ -1937,7 +2130,7 @@
                      (level < 2200 ? 700 : (level < 2400 ? 900 : 1200)))));
       weak = await analyzeRaw(fen, {
         movetime: movetime, multipv: 20, depth: depthCap
-      });
+      }, ctx);
     } else {
       /* fallback: valuta TUTTE le mosse legali a profondita' ridotta */
       var legalCount = 20;
@@ -1956,7 +2149,27 @@
   }
 
   function bestMoveForLevel(fen, levelElo, style) {
-    return enqueue(function () { return bestMoveRaw(fen, levelElo, style); }, null);
+    /* Deadline dura 12 s: al timeout una mossa legale dal fallback
+       debole, mai null/stuck in partita. */
+    return enqueue(
+      function (ctx) { return bestMoveRaw(fen, levelElo, style, ctx); },
+      null, 12000,
+      function () {
+        noteEngine('fallback',
+          engineError('timeout', 'timeout totale motore (12 s)'), 'timeout');
+        try {
+          var legalCount = legalMoves(parseFen(fen)).length;
+          if (!legalCount) return null;
+          var level = clamp(Math.round(isNum(levelElo) ? levelElo : 1300),
+                            600, 2800);
+          var weak = fallbackAnalyzeSync(fen, {
+            multipv: legalCount, depth: level < 1100 ? 2 : 3,
+            movetime: 1000
+          });
+          return pickWeakMove(weak, fen, level, validStyle(style)) ||
+                 weak.bestmove || null;
+        } catch (e) { return null; }
+      });
   }
 
   /* ================================================================
@@ -1985,19 +2198,23 @@
     if (res && res.terminal) out.terminal = res.terminal;
     if (res && res.error) out.error = res.error;
     if (res && res.cancelled) out.cancelled = true;
+    if (res && res.timeout) out.timeout = true;
     return out;
   }
 
-  async function bestMoveFullRaw(fen, movetimeMs) {
+  async function bestMoveFullRaw(fen, movetimeMs, ctx) {
     var mt = clamp(Math.round(isNum(movetimeMs) ? movetimeMs : 3000),
                    100, 30000);
     var pre = preCheck(fen);
     if (pre) return fullShape(pre, mt);
-    var mode = await ensureStockfish('bestmove');
+    var mode = await ensureStockfish('bestmove', ctx);
+    if (opAborted(ctx))
+      return fullShape({ bestmove: null, lines: [], engine: 'fallback',
+                         timeout: true }, mt);
     if (mode === 'stockfish' && worker) {
       var res = await analyzeRaw(fen, {
         movetime: mt, multipv: 1, skill: 20, hash: 128, full: true
-      });
+      }, ctx);
       return fullShape(res, mt);
     }
     noteEngine('fallback', lastEngineErr || engineError('worker', 'Stockfish non disponibile'));
@@ -2035,9 +2252,27 @@
   function bestMoveFull(fen, movetimeMs) {
     var mt = clamp(Math.round(isNum(movetimeMs) ? movetimeMs : 3000),
                    100, 30000);
-    return enqueue(function () { return bestMoveFullRaw(fen, mt); },
+    /* Deadline dura: tempo di calcolo scelto + 3 s per avvio/coda. */
+    return enqueue(function (ctx) { return bestMoveFullRaw(fen, mt, ctx); },
       fullShape({ bestmove: null, lines: [], cancelled: true,
-                  engine: engineMode || 'fallback' }, mt));
+                  engine: engineMode || 'fallback' }, mt),
+      mt + 3000,
+      function () {
+        noteEngine('fallback',
+          engineError('timeout', 'timeout totale motore (' +
+            Math.round((mt + 3000) / 1000) + ' s)'), 'timeout');
+        try {
+          var r = fallbackAnalyzeSync(fen, {
+            multipv: 1, depth: 3, movetime: Math.min(mt, 1500)
+          });
+          r.timeout = true;
+          return fullShape(r, mt);
+        } catch (e) {
+          return fullShape({ bestmove: null, lines: [],
+                             engine: 'fallback', timeout: true,
+                             error: String(e && e.message || e) }, mt);
+        }
+      });
   }
 
   /* ================================================================
@@ -2066,6 +2301,31 @@
     if (search) search.fail(new Error('motore terminato'));
   }
 
+  /* Riparazione manuale (pulsante Progressi): ferma il motore,
+     cancella TUTTE le cache app (mai Maia, mai localStorage),
+     azzera guasti/backoff. La UI poi forza update SW e ricarica:
+     al riavvio asset e WASM arrivano freschi dalla rete. */
+  async function repairStockfish() {
+    generation++;
+    initGen++;
+    var search = currentSearch;
+    currentSearch = null;
+    killWorker(engineError('worker', 'riparazione Stockfish in corso'));
+    if (search && search.abort) search.abort(
+      engineError('worker', 'riparazione Stockfish in corso'));
+    engineMode = null;
+    initPromise = null;
+    failures = 0;
+    recoveryAttempts = 0;
+    lastRecoveryAt = 0;
+    lastBypassAt = 0;
+    strongRepairDone = false;
+    var purged = [];
+    try { purged = await purgeAllAppCaches(); }
+    catch (e) { /* Cache Storage assente: la UI ricarica comunque */ }
+    return { purgedCaches: purged };
+  }
+
   /* ================================================================
    * API pubblica
    * ================================================================ */
@@ -2081,6 +2341,7 @@
     lastEngineError: lastEngineError,
     onEngine: onEngine,
     resetFailures: resetFailures,
+    repairStockfish: repairStockfish,
     /* per i test */
     _fallbackAnalyze: function (fen, opts) {
       try { return Promise.resolve(fallbackAnalyzeSync(fen, normalizeOpts(opts))); }
