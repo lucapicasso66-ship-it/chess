@@ -465,6 +465,16 @@
     });
   }
 
+  // SAN in input: se e' italiana (D/T/A/C, o R=Re) resta com'e'; se e'
+  // inglese (K/Q/B/N, promozioni =Q ecc.) viene convertita. La R da
+  // sola e' ambigua (Re italiano / Rook inglese): senza UCI si assume
+  // italiana, con UCI decide la mossa vera (vedi explainMove).
+  function normalizeSanInput(san) {
+    if (typeof san !== 'string' || !san) return '';
+    if (/^[DTAC]/.test(san) || /=DTAC/.test(san)) return san;
+    return sanIt(san);
+  }
+
   function sanOf(fen, uci) {
     var r = applyUci(fen, uci);
     return r ? sanIt(r.move.san) : (uci || '');
@@ -994,7 +1004,7 @@
    *              sanPlayed?, sanBest?})
    * cp/mate dal punto di vista del Bianco. -> {title, body, rule, theme}
    */
-  function explainMove(input) {
+  function explainMoveUncached(input) {
     input = input || {};
     var fen = input.fenBefore;
     var parsedBefore = parseFenBoard(fen);
@@ -1004,8 +1014,8 @@
     var bestUci = input.bestUci || null;
     var playedIsBest = !!(playedUci && bestUci && playedUci === bestUci);
 
-    var sanPlayed = input.sanPlayed || (playedUci ? sanOf(fen, playedUci) : '');
-    var sanBest = input.sanBest || (bestUci ? sanOf(fen, bestUci) : '');
+    var sanPlayed = normalizeSanInput(input.sanPlayed);
+    var sanBest = normalizeSanInput(input.sanBest);
 
     var wpLoss = null;
     if (isNum(input.cpBest) && isNum(input.cpAfter)) {
@@ -1016,6 +1026,10 @@
 
     var playedRes = playedUci ? applyUci(fen, playedUci) : null;
     var bestRes = bestUci ? applyUci(fen, bestUci) : null;
+    // SAN coerente in italiano: se la mossa UCI e' legale, la SAN la
+    // calcoliamo noi (input inglese/italiano/ambiguo non conta).
+    if (playedRes) sanPlayed = sanIt(playedRes.move.san);
+    if (bestRes) sanBest = sanIt(bestRes.move.san);
     var fenAfterPlayed = playedRes ? playedRes.chess.fen() : null;
     var fenAfterBest = bestRes ? bestRes.chess.fen() : null;
 
@@ -1028,6 +1042,10 @@
     var bestPart = (!playedIsBest && sanBest)
       ? ' Meglio ' + sanBest + '.'
       : '';
+    // Framing uniforme dei rami posizionali/tattici sulla migliore.
+    var bestPrefix = playedIsBest ? prefix
+      : (sanPlayed && sanBest ? 'Hai giocato ' + sanPlayed + '. Meglio ' + sanBest + ': '
+        : (sanBest ? 'Meglio ' + sanBest + ': ' : prefix));
 
     // Guadagno materiale nella variante principale della migliore (gate PV
     // per le tattiche: se la PV non guadagna, non si dichiara vincente).
@@ -1050,8 +1068,9 @@
         playedEndedOk = true;
       }
     }
-    var mateInevitable = mateBestAgainst && !playedEndedOk &&
-      (mateAfterAgainst || !isNum(input.mateAfter));
+    // Solo se il matto e' confermato ANCHE dopo la giocata: con
+    // mateAfter null il matto e' stato evitato, non era inevitabile.
+    var mateInevitable = mateBestAgainst && mateAfterAgainst && !playedEndedOk;
     if (!mateInevitable && fenAfterPlayed && fen) {
       // Verifica esaustiva: l'avversario matta in 1 dopo la giocata e
       // avrebbe mattato in 1 dopo QUALSIASI mossa legale.
@@ -1079,7 +1098,26 @@
         'Questa mossa non e\' la causa della sconfitta.');
     }
 
-    /* 1. Matto: dato dalla migliore, mancato, o subito dopo la giocata */
+    /* 1. Matto: dato dalla giocata, evitato, mancato, o subito dopo */
+    if (playedRes && playedRes.chess.isCheckmate()) {
+      return result('matto', 'Scacco matto',
+        prefix + (playedIsBest ? 'e\' matto' : 'Matto') +
+        ': il re avversario non ha case di fuga ne\' difese.');
+    }
+    if (mateBestAgainst && input.mateAfter === null && !playedEndedOk) {
+      return result('matto', 'Matto evitato',
+        prefix + 'La posizione minacciava un matto forzato, ma dopo la tua ' +
+        'mossa il matto non e\' piu\' forzato: lo hai evitato' +
+        (wpLoss !== null && wpLoss >= 10
+          ? ', anche se la posizione resta difficile.'
+          : '.'));
+    }
+    if (mateAfterAgainst && !mateBestAgainst) {
+      var mateInAgainst = Math.abs(input.mateAfter);
+      return result('matto', 'Matto forzato subito',
+        prefix + 'Ora l\'avversario ha un matto forzato in ' + mateInAgainst +
+        (mateInAgainst === 1 ? ' mossa.' : ' mosse.') + bestPart);
+    }
     var bestIsMate = !!(bestRes && bestRes.chess.isCheckmate());
     var mateBestForMover = isNum(input.mateBest) &&
       ((color === 'w' && input.mateBest > 0) || (color === 'b' && input.mateBest < 0));
@@ -1107,11 +1145,6 @@
         }
       }
     }
-    if (bestIsMate && playedIsBest) {
-      return result('matto', 'Scacco matto',
-        prefix + 'e\' matto: il re avversario non ha case di fuga ne\' difese.');
-    }
-
     /* 2. Pezzo in presa dopo la mossa giocata (cattura legale + SEE > 0).
        Solo se la valutazione conferma una perdita reale: evita sia claim
        contraddetti dal motore sia calcoli inutili sulle mosse buone. */
@@ -1151,7 +1184,7 @@
         var tNames = fork.targets.map(function (t) {
           return PIECE_IT[t.type] + ' in ' + t.square;
         }).join(' e ');
-        var forkBody = (playedIsBest ? prefix : 'La mossa migliore e\' ' + sanBest + ': ') +
+        var forkBody = bestPrefix +
           PIECE_IT[fork.pieceType] + ' crea una forchetta attaccando contemporaneamente ' +
           tNames + '. L\'avversario non puo\' salvare tutto.';
         return result('forchetta', playedIsBest ? 'Forchetta' : 'Forchetta mancata', forkBody);
@@ -1159,7 +1192,7 @@
       var pin = pvContradicts ? null
         : pinByMovedPiece(fenAfterBest, bestTo, color, deltaBestEarly);
       if (pin && (pin.absolute || pin.pinned.value >= 300)) {
-        var pinBody = (playedIsBest ? prefix : 'La mossa migliore e\' ' + sanBest + ': ') +
+        var pinBody = bestPrefix +
           PIECE_IT[pin.pinned.type] + ' in ' + pin.pinned.square + ' resta inchiodato' +
           (pin.absolute
             ? ': dietro c\'e\' il re, quindi non puo\' muoversi.'
@@ -1195,18 +1228,18 @@
     }
 
     /* 5. Materiale nella variante principale */
-    var deltaPlayed = pvMaterialDelta(fen, input.pvPlayed, color);
+    var deltaPlayed = deltaPlayedEarly;
     if (!playedIsBest && deltaPlayed !== null && deltaPlayed <= -200) {
       var pvSan = pvToSan(fen, input.pvPlayed, 6).join(' ');
       return result('materiale', 'Perdita di materiale',
         prefix + 'Nella variante principale (' + pvSan + ') resti sotto di circa ' +
         fmtPawns(-deltaPlayed) + ' pedoni.' + bestPart);
     }
-    var deltaBest = pvMaterialDelta(fen, input.pvBest, color);
+    var deltaBest = deltaBestEarly;
     if (deltaBest !== null && deltaBest >= 200 && (playedIsBest || wpLoss === null || wpLoss >= 5)) {
       var pvSanB = pvToSan(fen, input.pvBest, 6).join(' ');
       return result('materiale', playedIsBest ? 'Guadagno di materiale' : 'Materiale mancato',
-        (playedIsBest ? prefix : 'Con ' + sanBest + ' ') +
+        bestPrefix +
         'nella variante principale (' + pvSanB + ') guadagni circa ' +
         fmtPawns(deltaBest) + ' pedoni.');
     }
@@ -1237,7 +1270,7 @@
           seeNet(bestMap.map, bestUci.slice(2, 4), opp(color), bestMap.ep) <= 0 &&
           !(parsedBefore && isPassedPawn(parsedBefore.map, bestUci.slice(0, 2)))) {
         return result('pedone-passato', 'Pedone passato',
-          (playedIsBest ? prefix : 'Con ' + sanBest + ' ') +
+          bestPrefix +
           'crei un pedone passato in ' + bestUci.slice(2, 4) +
           ': nessun pedone avversario puo\' fermarlo sulle colonne vicine.' + pvCostNote);
       }
@@ -1269,7 +1302,7 @@
         }
         if (ownPawns === 0 && !blockedByOwn) {
           return result('colonna-aperta', enemyPawns === 0 ? 'Colonna aperta' : 'Colonna semiaperta',
-            (playedIsBest ? prefix : 'Con ' + sanBest + ' ') +
+            bestPrefix +
             'la torre occupa la colonna ' + file +
             (enemyPawns === 0 ? ', completamente aperta' : ', senza pedoni tuoi davanti') +
             ': da li\' preme sui pezzi avversari' +
@@ -1284,7 +1317,7 @@
     if (bestRes && bestRes.move.flags &&
         (bestRes.move.flags.indexOf('k') !== -1 || bestRes.move.flags.indexOf('q') !== -1)) {
       return result('sviluppo', 'Arrocco',
-        (playedIsBest ? prefix : 'Era il momento di arroccare con ' + sanBest + ': ') +
+          bestPrefix +
         'il re va al sicuro e la torre entra in gioco.' + pvCostNote);
     }
     if (bestRes && (bestRes.move.piece === 'n' || bestRes.move.piece === 'b')) {
@@ -1301,7 +1334,7 @@
           ? (kSqBefore === 'g1' || kSqBefore === 'c1')
           : (kSqBefore === 'g8' || kSqBefore === 'c8');
         return result('sviluppo', 'Sviluppo',
-          (playedIsBest ? prefix : 'Meglio sviluppare con ' + sanBest + ': ') +
+          bestPrefix +
           PIECE_IT[bestRes.move.piece] + ' entra in gioco' +
           (hasCastlingRights && !alreadyCastled
             ? ' e prepara l\'arrocco.'
@@ -1315,7 +1348,7 @@
       var toSq = bestUci.slice(2, 4);
       if (['d4', 'e4', 'd5', 'e5'].indexOf(toSq) !== -1) {
         return result('centro', 'Centro',
-          (playedIsBest ? prefix : 'Con ' + sanBest + ' ') +
+          bestPrefix +
           'occupi il centro: piu\' spazio per i tuoi pezzi e meno per l\'avversario.' + pvCostNote);
       }
     }
@@ -1341,6 +1374,29 @@
       (cpDiff !== null ? ' di circa ' + fmtPawns(cpDiff) + ' pedoni' : '') +
       ', ma non emerge una tattica semplice da nominare: il vantaggio e\' posizionale' +
       (pvBestSan ? ' e si vede nella variante ' + pvBestSan + '.' : '.'));
+  }
+
+  /* Cache spiegazioni: la revisione ri-renderizza le stesse mosse;
+     chiave = input serializzato, LRU piccola, output identico. */
+  var explainCache = new Map();
+  function explainMove(input) {
+    var key = null;
+    try { key = JSON.stringify(input || {}); } catch (e) { key = null; }
+    if (key && explainCache.has(key)) {
+      var hit = explainCache.get(key);
+      explainCache.delete(key);
+      explainCache.set(key, hit);
+      return { title: hit.title, body: hit.body, rule: hit.rule, theme: hit.theme };
+    }
+    var out = explainMoveUncached(input);
+    if (key) {
+      explainCache.set(key, out);
+      if (explainCache.size > 64) {
+        explainCache.delete(explainCache.keys().next().value);
+      }
+      return { title: out.title, body: out.body, rule: out.rule, theme: out.theme };
+    }
+    return out;
   }
 
   /* ---------------- lezioni post-partita ---------------- */
@@ -1549,12 +1605,31 @@
    * 2: pezzo da muovere + zona
    * 3: mossa completa in notazione italiana
    */
-  function hintFor(fen, bestUci, level, theme) {
+  var hintCache = new Map();
+  function hintFor(fen, bestUci, level, theme, opts) {
     var lv = clamp(isNum(level) ? Math.round(level) : 1, 1, 3);
+    var cacheKey = [fen, bestUci, lv, theme || '',
+      opts ? JSON.stringify(opts) : ''].join('|');
+    if (hintCache.has(cacheKey)) return hintCache.get(cacheKey);
+    var out = hintForUncached(fen, bestUci, lv, theme, opts);
+    hintCache.set(cacheKey, out);
+    if (hintCache.size > 64) hintCache.delete(hintCache.keys().next().value);
+    return out;
+  }
+
+  function hintForUncached(fen, bestUci, lv, theme, opts) {
     var parsed = parseFenBoard(fen);
     var parts = uciParts(bestUci);
+    // UCI non legale in questa posizione: nessun suggerimento inventato
+    // (niente pezzo/casa/mossa), solo l'indizio tematico se noto.
+    var legalRes = (fen && bestUci) ? applyUci(fen, bestUci) : null;
+    if (!legalRes) {
+      if (lv === 1 && theme && THEME_HINT[theme]) return THEME_HINT[theme];
+      return 'Non ho una mossa verificata per questa posizione: cerca ' +
+        'nell\'ordine scacchi, catture e minacce, e confronta le candidate.';
+    }
     var piece = (parsed && parts) ? parsed.map[parts.from] : null;
-    var san = bestUci ? sanOf(fen, bestUci) : '';
+    var san = sanIt(legalRes.move.san);
 
     if (lv === 3) {
       return san ? 'La mossa e\' ' + san + ' (' + bestUci.slice(0, 2) + '-' + bestUci.slice(2, 4) + ').'
@@ -1590,7 +1665,23 @@
         }
       }
     }
-    return 'Cerca nell\'ordine: scacchi, catture, minacce. C\'e\' una mossa nettamente migliore delle altre.';
+    // "Nettamente migliore" solo se il gap con la seconda e' noto e
+    // ampio; senza dati (o gap piccolo) non si afferma.
+    var gap = null;
+    if (opts) {
+      if (isNum(opts.wpGap)) gap = opts.wpGap;
+      else if (isNum(opts.altWpLoss)) gap = opts.altWpLoss;
+      else if (isNum(opts.cpBest) && isNum(opts.cpSecond)) {
+        var mover = parsed ? parsed.turn : 'w';
+        gap = Math.abs(winPctFor(mover, opts.cpBest) -
+                       winPctFor(mover, opts.cpSecond));
+      }
+    }
+    if (gap !== null && gap >= 8) {
+      return 'Cerca nell\'ordine: scacchi, catture, minacce. C\'e\' una mossa nettamente migliore delle altre.';
+    }
+    return 'Cerca nell\'ordine: scacchi, catture, minacce, e confronta le ' +
+      'mosse candidate: la migliore potrebbe esserlo di poco.';
   }
 
 

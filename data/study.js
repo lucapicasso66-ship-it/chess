@@ -445,7 +445,7 @@
           "28": "Dh4: la donna si unisce all'attacco, il Bianco è sotto pressione seria.",
           "30": "...Cxf2!! Sacrificio di cavallo: se il re cattura, seguono scacchi devastanti.",
           "31": "Te2! La difesa giusta: la torre copre la seconda traversa e risponde a ogni scacco.",
-          "34": "Axh2+ e ...Ag3: gli alfieri neri entrano, ma Capablanca restituisce materiale al momento giusto.",
+          "34": "Ah2+ e ...Ag3: gli alfieri neri entrano, ma Capablanca restituisce materiale al momento giusto.",
           "37": "Txf2: il Bianco rende parte del materiale per spegnere l'attacco.",
           "41": "Ad2! Finalmente si sviluppa l'ultimo pezzo: il segnale che l'attacco è finito.",
           "45": "Rd3 e poi Rc2: il re bianco cammina verso la sicurezza sul lato di donna.",
@@ -466,7 +466,7 @@
               },
               {
                 "uci": "g1f1",
-                "label": "Tf1",
+                "label": "Rf1",
                 "why": "Il re si sposta ma il cavallo resta in f2 e l'attacco nero continua a pieno ritmo."
               },
               {
@@ -890,7 +890,7 @@
               },
               {
                 "uci": "b2c3",
-                "label": "Dc3",
+                "label": "Dxc3",
                 "why": "La donna resta esposta e il Bianco guadagna tempi attaccandola."
               }
             ],
@@ -1019,10 +1019,10 @@
           "a4a7"
         ],
         "notes": {
-          "15": "Axh6 e Dxh6: Kasparov elimina l'alfiere g7, il difensore delle case scure.",
+          "15": "Ah6! Kasparov offre l'alfiere a quello in fianchetto: dopo ...Axh6 il difensore delle case scure lascia la diagonale a1-h8 e le case scure intorno al re nero restano deboli.",
           "21": "0-0-0: entrambi arroccano lungo, la battaglia sarà sul lato di donna.",
           "27": "Cb3 e Ca5: il cavallo punta a b7 e c6, vicino al re nero.",
-          "36": "Ah3! L'alfiere entra sulla diagonale c8-h3 e resta in gioco fino alla fine.",
+          "36": "Aa8: Topalov ritira l'alfiere in angolo, sulla diagonale a8-h1. Resta in gioco, ma lontano dal centro dell'azione: alla prossima Kasparov giocherà Ah3, mettendo il proprio alfiere sulla diagonale c8-h3.",
           "38": "...d5: Topalov controbatte al centro, la posizione esplode.",
           "42": "...d4: il pedone avanza e apre linee, ma anche la strada alle torri bianche.",
           "43": "Cd5! Il cavallo salta su una casa coperta da quattro pezzi per aprire la colonna e.",
@@ -1126,7 +1126,7 @@
             },
             {
               "uci": "a1b1",
-              "label": "Tb1",
+              "label": "Rb1",
               "why": "Perdi un tempo decisivo: il re nero entra nel quadrato e ferma il pedone."
             }
           ],
@@ -1163,7 +1163,7 @@
             {
               "uci": "c1c4",
               "label": "Tc4",
-              "why": "La torre va sulla quarta traversa: da lì farà da ponte, riparando il re dagli scacchi quando uscirà."
+              "why": "La torre va sulla quarta traversa: da lì farà da ponte, riparando il re dagli scacchi quando uscirà. Anche Re8 vince, ma il ponte è il metodo modello da imparare."
             },
             {
               "uci": "c1c8",
@@ -1172,12 +1172,12 @@
             },
             {
               "uci": "d8e8",
-              "label": "Te8",
-              "why": "Il re si sposta e la torre nera lo insegue con scacchi: si vince solo con calcoli lunghi, il ponte è più semplice."
+              "label": "Re8",
+              "why": "Re8 vince anche, ma è più lunga: il re si sposta, la torre nera lo insegue con scacchi e servono calcoli precisi. Il ponte in c4 è il metodo modello, più semplice da ripetere."
             }
           ],
           "correctUci": "c1c4",
-          "why": "Tc4! È il ponte di Lucena: re in c7, scacchi neri, re in b6 e torre che si interpone in c6. Il pedone promuove."
+          "why": "Tc4! È il ponte di Lucena: re in c7, scacchi neri, re in b6 e torre che si interpone in c6. Il pedone promuove. Anche Re8 vince, ma il ponte è il metodo modello."
         }
       },
       {
@@ -1218,7 +1218,7 @@
             },
             {
               "uci": "f2e2",
-              "label": "Te2",
+              "label": "Re2",
               "why": "Perdi un tempo: il pedone arriva in a2 e la torre deve tornare indietro in fretta."
             }
           ],
@@ -1448,7 +1448,7 @@
             },
             {
               "uci": "e1f1",
-              "label": "Tf1",
+              "label": "Rf1",
               "why": "Mossa lenta: il Nero può spingere d4 e liberarsi del pedone isolato."
             }
           ],
@@ -1484,17 +1484,17 @@
           "options": [
             {
               "uci": "e1e2",
-              "label": "Te2",
+              "label": "Re2",
               "why": "Verso il centro: da e2 il re raggiunge entrambe le ali e sostiene i pedoni."
             },
             {
               "uci": "e1f1",
-              "label": "Tf1",
+              "label": "Rf1",
               "why": "Resta sul lato di re, lontano dall'azione: il Nero centralizza per primo."
             },
             {
               "uci": "e1d1",
-              "label": "Td1",
+              "label": "Rd1",
               "why": "Si allontana dal centro e lascia l'iniziativa al re avversario."
             }
           ],

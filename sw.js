@@ -9,10 +9,25 @@
  * dimenticare, niente skew tra index.html nuovo e asset vecchi).
  * La nuova cache fa cancellare in activate solo le vecchie cache
  * 'scacchi-coach-*', mai quelle di altre app sullo stesso origin.
+ *
+ * Strategia anti-skew: TUTTO cache-first dalla cache di QUESTA
+ * versione, navigazioni incluse. Index e asset arrivano sempre
+ * dalla stessa generazione: mai index nuovo con JS vecchio (o
+ * viceversa) come poteva succedere con navigazioni network-first
+ * e asset cache-first. Il prezzo è che un aggiornamento si vede
+ * solo quando il nuovo SW si attiva: alla riapertura dell'app
+ * (niente skipWaiting automatico a metà partita) oppure subito
+ * se l'app invia il messaggio SKIP_WAITING. Il controllo di
+ * aggiornamento del browser a ogni navigazione resta attivo
+ * anche servendo l'index dalla cache, quindi la nuova versione
+ * viene comunque scoperta e precaricata in background. La rete
+ * serve solo per ciò che in cache manca (primo avvio senza SW
+ * attivo, cache svuotata dal browser), con guardia anti
+ * captive-portal sulle navigazioni.
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+770ef8e752a9';
+var APP_VERSION = '1.0.0+f65afe5f8efb';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -72,6 +87,54 @@ function iconResponse(name) {
   });
 }
 
+/* Il motore ha bisogno di UNA delle due forme del WASM: binario
+ * (PWA zip/locale) o base64 testuale (GitHub Pages). Se mancano
+ * entrambe l'app si installa lo stesso (core offline intatto,
+ * fallback JS del motore), ma deve restare una traccia verificabile:
+ * flag JSON in cache + messaggio ai client, così l'app può avvisare
+ * invece di scoprire il problema a partita iniziata. */
+var WASM_URLS = [
+  './vendor/stockfish-19-lite-single.wasm',
+  './vendor/stockfish-19-lite-single.wasm.b64.txt'
+];
+var PRECACHE_STATUS_URL = './precache-status.json';
+
+function wasmInCache(cache) {
+  return Promise.all(WASM_URLS.map(function (url) {
+    return cache.match(url).then(function (hit) { return !!hit; },
+      function () { return false; });
+  })).then(function (hits) { return hits.indexOf(true) >= 0; });
+}
+
+function verifyWasm(cache) {
+  return wasmInCache(cache).then(function (ok) {
+    if (ok) return true;
+    /* Un solo ritento: rete ballerina al primo install non deve
+     * lasciare l'app senza motore fino al prossimo aggiornamento. */
+    return Promise.all(WASM_URLS.map(function (url) {
+      return cache.add(url).catch(function () { /* assente in questa
+        distribuzione: è atteso per una delle due forme */ });
+    })).then(function () { return wasmInCache(cache); });
+  }).then(function (ok) {
+    var status = { ok: ok, version: APP_VERSION,
+      missing: ok ? [] : WASM_URLS.slice(), at: Date.now() };
+    var flag = cache.put(PRECACHE_STATUS_URL, new Response(
+      JSON.stringify(status),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    )).catch(function () {});
+    if (ok) return flag;
+    return flag.then(function () {
+      return self.clients.matchAll({ includeUncontrolled: true })
+        .then(function (clients) {
+          clients.forEach(function (client) {
+            client.postMessage({ type: 'PRECACHE_INCOMPLETE',
+              missing: status.missing, version: APP_VERSION });
+          });
+        }).catch(function () {});
+    });
+  }).catch(function () { /* verifica best-effort: mai bloccare install */ });
+}
+
 self.addEventListener('install', function (event) {
   event.waitUntil(
     caches.open(CACHE).then(function (cache) {
@@ -86,7 +149,9 @@ self.addEventListener('install', function (event) {
           jobs.push(cache.put('./icons/' + name, iconResponse(name))
             .catch(function () {}));
         });
-        return Promise.all(jobs);
+        return Promise.all(jobs).then(function () {
+          return verifyWasm(cache);
+        });
       });
     })
     /* Niente skipWaiting automatico: una nuova versione si attiva alla
@@ -154,12 +219,18 @@ self.addEventListener('fetch', function (event) {
     /* Metti in cache le risposte same-origin riuscite, così anche
      * eventuali risorse non precaricate restano disponibili offline.
      * Per le navigazioni solo HTML vero: una pagina di captive
-     * portal (o un errore) non deve avvelenare la copia offline. */
+     * portal (o un errore) non deve avvelenare la copia offline.
+     * L'index di navigazione va anche sotto './index.html', la
+     * chiave che la navigazione cache-first cerca per prima
+     * (la richiesta può essere su '/' o su un percorso con query). */
     if (response && response.ok && response.type === 'basic' &&
         (!isNavigation || isHtml(response))) {
       var copy = response.clone();
+      var indexCopy = isNavigation ? response.clone() : null;
       caches.open(CACHE).then(function (cache) {
-        return cache.put(request, copy);
+        var jobs = [cache.put(request, copy)];
+        if (indexCopy) jobs.push(cache.put('./index.html', indexCopy));
+        return Promise.all(jobs);
       }).then(cacheWriteDone, cacheWriteDone);
     } else {
       cacheWriteDone();
@@ -167,9 +238,18 @@ self.addEventListener('fetch', function (event) {
     return response;
   }
 
+  /* Match SOLO nella cache di questa versione: caches.match globale
+   * potrebbe pescare da una cache vecchia non ancora cancellata (o
+   * di un'altra app sullo stesso origin) e ricreare lo skew. */
+  function matchOwnCache(what) {
+    return caches.open(CACHE).then(function (cache) {
+      return cache.match(what, { ignoreSearch: true });
+    }).catch(function () { return undefined; });
+  }
+
   function offlineFallback() {
     if (request.mode === 'navigate') {
-      return caches.match('./index.html', { ignoreSearch: true });
+      return matchOwnCache('./index.html');
     }
     return new Response('Risorsa non disponibile offline', {
       status: 504,
@@ -178,32 +258,36 @@ self.addEventListener('fetch', function (event) {
     });
   }
 
-  function cachedNavigation() {
-    return caches.match(request, { ignoreSearch: true })
-      .then(function (cached) { return cached || offlineFallback(); });
-  }
-
   if (request.mode === 'navigate') {
-    /* Navigazioni NETWORK-FIRST: un nuovo index.html arriva subito
-     * quando c'è rete (e aggiorna la cache); offline si serve la
-     * copia in cache. Anche una risposta HTTP d'errore (404/500) o
-     * non-HTML (captive portal) ricade sulla cache se esiste, e
-     * non viene mai messa in cache. Gli asset restano cache-first
-     * qui sotto e si aggiornano col nome cache da hash. */
+    /* Navigazioni CACHE-FIRST come gli asset (vedi header): index e
+     * asset sempre della stessa generazione, aggiornamento intero
+     * quando il nuovo SW si attiva. Rete solo se in cache non c'è
+     * nessun index (primo avvio / cache svuotata): in quel caso
+     * guardia anti captive-portal — si mette in cache solo HTML
+     * vero con status ok; un errore o una pagina non-HTML viene
+     * servita com'è (non c'è alternativa) ma mai cachata. */
     event.respondWith(
-      fetch(request).then(function (response) {
-        if (!response.ok || !isHtml(response)) {
-          cacheWriteDone();
-          return cachedNavigation().then(function (cached) {
-            /* offlineFallback() è un 504 sintetico: se non c'è una
-             * copia vera in cache, meglio la risposta di rete. */
-            return (cached && cached.status !== 504) ? cached : response;
+      matchOwnCache('./index.html').then(function (cached) {
+        if (cached) { cacheWriteDone(); return cached; }
+        return matchOwnCache(request).then(function (byUrl) {
+          if (byUrl) { cacheWriteDone(); return byUrl; }
+          return fetch(request).then(function (response) {
+            if (!response.ok || !isHtml(response)) {
+              cacheWriteDone();
+              return response;
+            }
+            return putInCache(response, true);
+          }).catch(function () {
+            cacheWriteDone();
+            return offlineFallback().then(function (fallback) {
+              return fallback || new Response(
+                'App non ancora disponibile offline', {
+                  status: 504, statusText: 'Offline',
+                  headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+                });
+            });
           });
-        }
-        return putInCache(response, true);
-      }).catch(function () {
-        cacheWriteDone();
-        return cachedNavigation();
+        });
       })
     );
     return;
@@ -211,7 +295,7 @@ self.addEventListener('fetch', function (event) {
 
   /* Asset: CACHE-FIRST (veloce e offline), rete solo se manca. */
   event.respondWith(
-    caches.match(request, { ignoreSearch: true }).then(function (cached) {
+    matchOwnCache(request).then(function (cached) {
       if (cached) { cacheWriteDone(); return cached; }
       return fetch(request).then(function (response) {
         return putInCache(response, false);

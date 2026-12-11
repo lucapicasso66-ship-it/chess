@@ -97,6 +97,7 @@
     var board = new Int8Array(64);
     var code = { p: 1, n: 2, b: 3, r: 4, q: 5, k: 6 };
     var kings = { w: 0, b: 0 };
+    var counts = { w: [0,0,0,0,0,0,0], b: [0,0,0,0,0,0,0] };
     for (var r = 0; r < 8; r++) {
       var f = 0;
       for (var i = 0; i < rows[r].length; i++) {
@@ -107,6 +108,7 @@
         if (a === 1 && (r === 0 || r === 7)) throw new Error('FEN non valida: pedone in prima/ultima traversa');
         var white = ch === ch.toUpperCase();
         board[r * 8 + f] = white ? a : -a;
+        counts[white ? 'w' : 'b'][a]++;
         if (a === 6) kings[white ? 'w' : 'b']++;
         f++;
       }
@@ -114,30 +116,80 @@
     }
     if (kings.w !== 1 || kings.b !== 1) throw new Error('FEN non valida: deve esserci un re per colore');
     if (parts[1] !== 'w' && parts[1] !== 'b') throw new Error('FEN non valida: turno');
+    if (parts.length > 6) throw new Error('FEN non valida: troppi campi');
+    /* FEN evidentemente illegali: rifiutate, non analizzate come se
+       fossero posizioni vere. (Diritti di arrocco / en passant
+       incoerenti vengono invece normalizzati sotto: sono il refuso
+       piu' comune nelle FEN copiate a mano.) */
+    ['w', 'b'].forEach(function (c) {
+      var n = counts[c], total = n[1]+n[2]+n[3]+n[4]+n[5]+n[6];
+      var excess = Math.max(0, n[5]-1) + Math.max(0, n[4]-2) +
+                   Math.max(0, n[3]-2) + Math.max(0, n[2]-2);
+      if (n[1] > 8 || total > 16 || excess > 8 - n[1]) {
+        throw new Error('FEN non valida: materiale impossibile');
+      }
+    });
     var castling = 0;
     var cstr = parts[2] || '-';
+    if (!/^(-|[KQkq]{1,4})$/.test(cstr) ||
+        new Set(cstr.replace('-', '')).size !== cstr.replace('-', '').length) {
+      throw new Error('FEN non valida: arrocco');
+    }
     if (cstr.indexOf('K') >= 0) castling |= 1;
     if (cstr.indexOf('Q') >= 0) castling |= 2;
     if (cstr.indexOf('k') >= 0) castling |= 4;
     if (cstr.indexOf('q') >= 0) castling |= 8;
+    /* Normalizzazione onesta: un diritto senza re/torre in casa non
+       esiste, viene tolto invece di generare arrocchi fantasma. */
+    if (board[60] !== 6) castling &= ~3;
+    if (board[4] !== -6) castling &= ~12;
+    if (board[63] !== 4) castling &= ~1;
+    if (board[56] !== 4) castling &= ~2;
+    if (board[7] !== -4) castling &= ~4;
+    if (board[0] !== -4) castling &= ~8;
+    var turn = parts[1] === 'w' ? 1 : -1;
     var ep = -1;
     if (parts[3] && parts[3] !== '-') {
+      if (!/^[a-h][36]$/.test(parts[3])) throw new Error('FEN non valida: en passant');
       var ef = FILES.indexOf(parts[3][0]);
       var er = 8 - parseInt(parts[3][1], 10);
-      if (ef < 0 || er < 0 || er > 7) throw new Error('FEN non valida: en passant');
       ep = er * 8 + ef;
+      /* Coerenza en passant: traversa giusta per il turno, pedone
+         avversario appena avanzato presente, case libere. Se non
+         torna, la casa viene ignorata (normalizzazione). */
+      var pawnSq = ep + (turn > 0 ? 8 : -8);
+      var originSq = ep + (turn > 0 ? -8 : 8);
+      var epOk = (turn > 0 ? er === 2 : er === 5) && !board[ep] &&
+        board[pawnSq] === -turn && !board[originSq];
+      if (!epOk) ep = -1;
+    }
+    if (parts[4] != null && !/^\d+$/.test(parts[4])) {
+      throw new Error('FEN non valida: contatore semimosse');
+    }
+    if (parts[5] != null && !/^[1-9]\d*$/.test(parts[5])) {
+      throw new Error('FEN non valida: numero mossa');
     }
     var half = parts[4] != null ? parseInt(parts[4], 10) : 0;
-    if (!isFinite(half) || half < 0) half = 0;
-    return {
+    var st = {
       board: board,
-      turn: parts[1] === 'w' ? 1 : -1,
+      turn: turn,
       castling: castling,
       ep: ep,
       half: half,
       score: 0,       /* valutazione dal punto di vista del Bianco */
       kingEg: false
     };
+    var wk = kingSq(st, 1), bk = kingSq(st, -1);
+    if (Math.abs((wk >> 3) - (bk >> 3)) <= 1 &&
+        Math.abs((wk & 7) - (bk & 7)) <= 1) {
+      throw new Error('FEN non valida: re adiacenti');
+    }
+    /* Chi non deve muovere non puo' essere sotto scacco: significherebbe
+       che la mossa precedente ha lasciato il proprio re in presa. */
+    if (isAttacked(st, kingSq(st, -turn), turn)) {
+      throw new Error('FEN non valida: re avversario sotto scacco');
+    }
+    return st;
   }
 
   function materialInfo(st) {
@@ -470,9 +522,14 @@
 
   function qsearch(st, alpha, beta, ply) {
     if (budgetExhausted()) return { score: st.turn * st.score, pv: [] };
-    if (st.half >= 100) return { score: 0, pv: [] };
     var turn = st.turn;
     var checked = inCheck(st, turn);
+    /* Il matto gia' dato prevale sulla regola delle 50 mosse: prima
+       si verifica il terminale, poi il contatore. */
+    if (checked && !legalMoves(st).length) {
+      return { score: -MATE + ply, pv: [] };
+    }
+    if (st.half >= 100) return { score: 0, pv: [] };
     var standPat = turn * st.score;
     var best = -INF, bestPv = [];
     if (!checked) {
@@ -509,12 +566,12 @@
 
   function search(st, depth, alpha, beta, ply) {
     if (budgetExhausted()) return { score: st.turn * st.score, pv: [] };
-    if (st.half >= 100) return { score: 0, pv: [] };
     if (depth <= 0) return qsearch(st, alpha, beta, ply);
     var moves = legalMoves(st);
     if (!moves.length) {
       return { score: inCheck(st, st.turn) ? -MATE + ply : 0, pv: [] };
     }
+    if (st.half >= 100) return { score: 0, pv: [] };
     orderMoves(st, moves);
     var best = -INF, bestPv = [];
     for (var i = 0; i < moves.length; i++) {
@@ -544,6 +601,19 @@
     return { multipv: multipv, depth: depth, cp: cp, mate: mate, pv: pv };
   }
 
+  /* Esiste una mossa che da' matto subito? Con halfmove >= 100 la
+     patta per 50 mosse non va dichiarata prima di averlo chiesto:
+     il matto in 1 vince la partita. */
+  function hasMateIn1(st, moves) {
+    for (var i = 0; i < moves.length; i++) {
+      var undo = makeMove(st, moves[i]);
+      var mate = inCheck(st, st.turn) && !legalMoves(st).length;
+      unmakeMove(st, moves[i], undo);
+      if (mate) return true;
+    }
+    return false;
+  }
+
   function fallbackAnalyzeSync(fen, opts) {
     opts = opts || {};
     /* cap 64: la selezione debole del fallback valuta TUTTE le mosse */
@@ -557,7 +627,7 @@
       return { bestmove: null, lines: [], engine: 'fallback',
                terminal: inCheck(st, st.turn) ? 'checkmate' : 'stalemate' };
     }
-    if (info.insufficient || st.half >= 100) {
+    if (info.insufficient || (st.half >= 100 && !hasMateIn1(st, moves))) {
       return { bestmove: null, lines: [], engine: 'fallback', terminal: 'draw' };
     }
     var depth = (info.nonPawn <= 2000 || info.pieces <= 14) ? 4 : 3;
@@ -638,8 +708,9 @@
   var initPromise = null;
   var initGen = 0;             /* incrementato da terminate(): invalida
                                   un handshake ancora in corso */
-  var failures = 0;            /* dopo 2 guasti si resta sul fallback
-                                  per tutta la sessione */
+  var failures = 0;            /* guasti consecutivi: a 2 si resta sul
+                                  fallback finche' terminate() esplicito
+                                  non riabilita Stockfish */
   var waiters = [];            /* attese handshake:
                                   {match, resolve, reject, timer} */
   var currentSearch = null;    /* ricerca in corso sul worker */
@@ -686,9 +757,8 @@
       throw new Error('wasm base64 non valido');
     }
     var wasmUrl = URL.createObjectURL(b64ToBlob(b64, 'application/wasm'));
-    workerBlobs = [wasmUrl];
-    return new Worker('vendor/stockfish-19-lite-single.js#' +
-                      encodeURIComponent(wasmUrl));
+    return { worker: new Worker('vendor/stockfish-19-lite-single.js#' +
+                      encodeURIComponent(wasmUrl)), blobs: [wasmUrl] };
   }
 
   async function createWorker() {
@@ -699,12 +769,12 @@
         b64ToBlob(root.__SF_WASM_B64, 'application/wasm'));
       var jsUrl = URL.createObjectURL(
         new Blob([root.__SF_JS_SRC], { type: 'text/javascript' }));
-      workerBlobs = [wasmUrl, jsUrl];
-      return new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl));
+      return { worker: new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl)),
+               blobs: [wasmUrl, jsUrl] };
     }
     if (isGitHubPages()) return createGitHubPagesWorker();
-    workerBlobs = [];
-    return new Worker('vendor/stockfish-19-lite-single.js');
+    return { worker: new Worker('vendor/stockfish-19-lite-single.js'),
+             blobs: [] };
   }
 
   /* Uccide il worker e RIFIUTA tutte le attese handshake pendenti:
@@ -786,20 +856,28 @@
     var gen = initGen;
     initPromise = (async function () {
       try {
-        var w = await createWorker();
+        var created = await createWorker();
+        var w = created.worker;
         if (gen !== initGen) {
-          /* terminate() mentre scaricavamo il wasm base64: non
-             lasciare un worker orfano in giro */
+          /* terminate() mentre scaricavamo il wasm base64: chiudi SOLO
+             questo worker e i suoi blob. killWorker() ucciderebbe il
+             worker nuovo eventualmente gia' avviato da un init
+             successivo (race Pages: vecchia fetch, nuovo motore). */
           try { w.terminate(); } catch (e) { /* gia' morto */ }
-          killWorker(new Error('motore terminato'));
+          if (typeof URL !== 'undefined' && URL.revokeObjectURL) {
+            created.blobs.forEach(function (u) {
+              try { URL.revokeObjectURL(u); } catch (e) { /* ignora */ }
+            });
+          }
           return 'fallback';
         }
         worker = w;
+        workerBlobs = created.blobs;
         /* handler con identita': eventi di un worker vecchio (dopo
            terminate + nuovo init) vengono ignorati */
         w.onmessage = function (e) { if (worker === w) onWorkerMessage(e); };
         w.onerror = function () { if (worker === w) onWorkerError(); };
-        var uciOk = waitForLine(function (l) { return l.trim() === 'uciok'; }, 15000);
+        var uciOk = waitForLine(function (l) { return l.trim() === 'uciok'; }, 12000);
         /* Se postMessage lancia in sincrono, l'await qui sotto non
            viene mai raggiunto e killWorker rifiuterebbe uciOk senza
            nessun handler: unhandled rejection. Il catch vuoto
@@ -810,12 +888,15 @@
         await uciOk;
         w.postMessage('setoption name Hash value 32');
         w.postMessage('setoption name MultiPV value 1');
-        var ready = waitForLine(function (l) { return l.trim() === 'readyok'; }, 8000);
+        var ready = waitForLine(function (l) { return l.trim() === 'readyok'; }, 6000);
         ready.catch(function () {});
         w.postMessage('isready');
         await ready;
         if (gen !== initGen) return 'fallback'; /* terminate() nel mezzo */
-        failures = 0;
+        /* failures NON si azzera all'handshake: due ricerche fallite
+           di fila devono restare due anche se nel mezzo il worker si
+           e' riavviato bene. Si azzera solo a ricerca riuscita
+           (collect) o con terminate() esplicito. */
         engineMode = 'stockfish';
         return engineMode;
       } catch (err) {
@@ -894,11 +975,62 @@
                    error: String(e && e.message || e) };
         }
       }
+      function lineKey(l) {
+        /* punteggio dal lato di chi muove, per ordinare le linee */
+        var m = l.mate == null ? null : (turn === 'w' ? l.mate : -l.mate);
+        if (m != null) return m > 0 ? 100000 - m : -100000 - m;
+        if (l.cp == null) return -Infinity;
+        return turn === 'w' ? l.cp : -l.cp;
+      }
       function collect(bestmove) {
-        var lines = Object.keys(linesByPv)
+        failures = 0; /* ricerca riuscita: azzera i guasti consecutivi */
+        /* bestmove legale? Se il worker ha risposto per una posizione
+           vecchia, non propagare una mossa illegale alla UI. */
+        var legal = null;
+        try {
+          legal = {};
+          legalMoves(parseFen(fen)).forEach(function (m) {
+            legal[moveUci(m)] = true;
+          });
+        } catch (e) { legal = null; }
+        if (bestmove && legal && !legal[bestmove]) bestmove = null;
+        var all = Object.keys(linesByPv)
           .map(function (k) { return linesByPv[k]; })
-          .sort(function (x, y) { return x.multipv - y.multipv; })
-          .slice(0, opts.multipv);
+          .filter(function (l) {
+            return l.pv && l.pv.length && (!legal || legal[l.pv[0]]);
+          });
+        /* Solo linee alla profondita' massima raggiunta: mescolare
+           profondita' diverse rende secondBest incoerente (puo'
+           sembrare migliore della migliore). Eccezione: la linea
+           della bestmove, che deve restare prima e invariata anche
+           se e' dell'iterazione precedente. */
+        var maxDepth = all.reduce(function (a, l) {
+          return Math.max(a, l.depth || 0);
+        }, 0);
+        var seen = {}, lines = [];
+        all.filter(function (l) { return (l.depth || 0) === maxDepth; })
+          .sort(function (x, y) { return lineKey(y) - lineKey(x); })
+          .forEach(function (l) {
+            if (seen[l.pv[0]]) return;
+            seen[l.pv[0]] = true;
+            lines.push(l);
+          });
+        if (bestmove && !seen[bestmove]) {
+          var bmLine = all.filter(function (l) {
+            return l.pv[0] === bestmove;
+          }).sort(function (x, y) { return (y.depth || 0) - (x.depth || 0); })[0];
+          lines.unshift(bmLine || { multipv: 1, depth: maxDepth,
+            cp: null, mate: null, pv: [bestmove] });
+        } else if (bestmove) {
+          lines.sort(function (x, y) {
+            if (x.pv[0] === bestmove) return -1;
+            if (y.pv[0] === bestmove) return 1;
+            return lineKey(y) - lineKey(x);
+          });
+        }
+        lines = lines.slice(0, opts.multipv);
+        lines.forEach(function (l, i) { l.multipv = i + 1; });
+        if (!bestmove && lines.length) bestmove = lines[0].pv[0];
         if (!lines.length && bestmove) {
           lines = [{ multipv: 1, depth: 0, cp: null, mate: null, pv: [bestmove] }];
         }
@@ -951,8 +1083,8 @@
           engineMode = failures >= 2 ? 'fallback' : null;
           initPromise = null;
           finish(fallbackResult());
-        }, 800);
-      }, opts.movetime + 2500);
+        }, 400);
+      }, opts.movetime + clamp(opts.movetime, 600, 1500));
     });
   }
 
@@ -1005,7 +1137,7 @@
         return { bestmove: null, lines: [], engine: engineMode || 'fallback',
                  terminal: inCheck(st, st.turn) ? 'checkmate' : 'stalemate' };
       }
-      if (info.insufficient || st.half >= 100) {
+      if (info.insufficient || (st.half >= 100 && !hasMateIn1(st, moves))) {
         return { bestmove: null, lines: [], engine: engineMode || 'fallback',
                  terminal: 'draw' };
       }
@@ -1066,15 +1198,20 @@
     [1300, 0.76, 0.14, 0.065, 0.035],
     [1500, 0.86, 0.09, 0.035, 0.015],
     [1800, 0.96, 0.032, 0.007, 0.001],
-    [2000, 0.98, 0.018, 0.002, 0]
+    [2000, 0.98, 0.018, 0.002, 0],
+    [2200, 0.992, 0.007, 0.001, 0],
+    [2400, 0.997, 0.0025, 0.0005, 0],
+    [2800, 1, 0, 0, 0]
   ];
   /* Temperatura dentro la fascia: piu' alta = scelta piu' uniforme. */
   var TEMP = [[600, 9], [800, 7], [1000, 5.5], [1200, 4],
-              [1400, 2.6], [1800, 1.2], [2000, 1.0]];
+              [1400, 2.6], [1800, 1.2], [2000, 1.0], [2200, 0.7],
+              [2400, 0.5], [2800, 0.35]];
   /* Perdita massima (punti win%) accettabile per una mossa scelta:
      evita catastrofi assurde ai livelli medio-alti. */
   var MAXLOSS = [[600, 100], [800, 78], [1000, 68], [1200, 60],
-                 [1400, 52], [1800, 38], [2000, 30]];
+                 [1400, 52], [1800, 38], [2000, 30], [2200, 22],
+                 [2400, 16], [2800, 10]];
 
   function bandProbs(level) {
     var out = [0, 0, 0, 0];
@@ -1472,9 +1609,11 @@
       var depthCap = level < 800 ? 6 : (level < 1000 ? 7 :
                      (level < 1100 ? 8 : (level < 1200 ? 9 :
                      (level < 1300 ? 10 : (level < 1800 ? 11 :
-                     (level < 2200 ? 14 : 17))))));
+                     (level < 2000 ? 13 : (level < 2200 ? 15 :
+                     (level < 2400 ? 17 : 19))))))));
       var movetime = level < 900 ? 150 : (level < 1200 ? 250 :
-                     (level < 1800 ? 350 : (level < 2200 ? 600 : 900)));
+                     (level < 1800 ? 350 : (level < 2000 ? 500 :
+                     (level < 2200 ? 700 : (level < 2400 ? 900 : 1200)))));
       weak = await analyzeRaw(fen, {
         movetime: movetime, multipv: 20, depth: depthCap
       });
@@ -1482,7 +1621,7 @@
       /* fallback: valuta TUTTE le mosse legali a profondita' ridotta */
       var legalCount = 20;
       try { legalCount = legalMoves(parseFen(fen)).length; } catch (e) { /* preCheck ha gia' validato */ }
-      var fbDepth = level < 1100 ? 2 : 3;
+      var fbDepth = level < 1100 ? 2 : (level >= 2000 ? 4 : 3);
       try {
         weak = fallbackAnalyzeSync(fen, { multipv: legalCount, depth: fbDepth });
       } catch (e) {

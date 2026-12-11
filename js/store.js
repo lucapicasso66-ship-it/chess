@@ -41,9 +41,12 @@
   var backend = detectStorage();
   var lastError = null;
   /* Esito dell'ultimo salvataggio, leggibile dalla UI via lastSaveInfo():
-   * {ok, trimmed, droppedGames, droppedMistakes, reason, at}. trimmed=true
-   * significa che su disco è finita una copia tagliata per quota piena e
-   * che lo stato in memoria è stato alleggerito allo stesso modo. */
+   * {ok, trimmed, droppedGames, droppedMistakes, droppedStudies,
+   * droppedPuzzles, droppedFriend, droppedCache, droppedSeenReview,
+   * reason, at}. trimmed=true significa che su disco è finita una copia
+   * tagliata per quota piena e che lo stato in memoria è stato
+   * alleggerito allo stesso modo; i contatori dropped* dicono quanti
+   * record di ciascun tipo sono caduti in quel taglio (0 se nessuno). */
   var lastSaveInfo = null;
   var recoveredFlag = false; // true se l'ultimo load() ha trovato dati corrotti
   var pendingTimer = null;
@@ -420,6 +423,7 @@
       pgn: cleanStr(cg.pgn, MAX_PGN_CHARS, ''),
       movesUci: cleanUciList(cg.movesUci),
       clocks: clocks,
+      clockSavedAt: clampNum(cg.clockSavedAt, 0, 4102444800000, 0) || null,
       hintsUsed: clampInt(cg.hintsUsed, 0, 10000, 0),
       startedAt: clampNum(cg.startedAt, 0, 4102444800000, Date.now()),
       orientation: cleanColor(cg.orientation || cg.playerColor),
@@ -773,6 +777,20 @@
     }
   }
 
+  /* Copia grezza dei dati corrotti salvata da load() in CORRUPT_KEY,
+   * o null se non ce n'è. Serve alla UI per offrire un export di
+   * recupero: il contenuto NON va mai loggato né mostrato in chiaro
+   * senza un'azione esplicita dell'utente (sono i suoi dati). */
+  function getCorruptRaw() {
+    try {
+      var raw = storageGet(CORRUPT_KEY);
+      return (typeof raw === 'string' && raw) ? raw : null;
+    } catch (e) {
+      lastError = e;
+      return null;
+    }
+  }
+
   function serialize(state) {
     /* Si persiste solo la copia sanitizzata: cap, tipi validati e
      * moveAnalyses rimosse valgono anche per i save normali, non solo
@@ -787,18 +805,27 @@
       e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014);
   }
 
+  /* Contatori dropped* tutti a zero: forma stabile di lastSaveInfo in
+   * ogni esito (ok, errore, quota), così la UI non deve indovinare
+   * quali campi esistono. */
+  function noDropped() {
+    return { droppedGames: 0, droppedMistakes: 0, droppedStudies: 0,
+      droppedPuzzles: 0, droppedFriend: 0, droppedCache: 0,
+      droppedSeenReview: 0 };
+  }
+
   function writeNow(state) {
     try {
       storageSet(serialize(state));
       lastError = null;
-      lastSaveInfo = { ok: true, trimmed: false, droppedGames: 0,
-        droppedMistakes: 0, reason: null, at: Date.now() };
+      lastSaveInfo = Object.assign({ ok: true, trimmed: false },
+        noDropped(), { reason: null, at: Date.now() });
       return true;
     } catch (e) {
       lastError = e;
       if (!isQuotaError(e)) {
-        lastSaveInfo = { ok: false, trimmed: false, droppedGames: 0,
-          droppedMistakes: 0, reason: 'error', at: Date.now() };
+        lastSaveInfo = Object.assign({ ok: false, trimmed: false },
+          noDropped(), { reason: 'error', at: Date.now() });
         return false;
       }
       /* Quota piena: riprova con copie via via più alleggerite. Se una
@@ -816,14 +843,40 @@
         var a = attempts[i];
         try {
           var trimmed = clone(state);
-          var droppedGames = 0, droppedMistakes = 0;
+          /* Contatori calcolati PRIMA del taglio, sulle lunghezze
+           * originali: è ciò che l'utente perde davvero. */
+          var dropped = noDropped();
+          function countDropped(arr, cap) {
+            return Array.isArray(arr) ? Math.max(0, arr.length - cap) : 0;
+          }
+          dropped.droppedGames = countDropped(trimmed.games, a.games);
+          dropped.droppedMistakes = countDropped(trimmed.mistakes, a.mistakes);
+          dropped.droppedStudies = countDropped(trimmed.studies, a.studies);
+          dropped.droppedPuzzles =
+            countDropped(trimmed.personalPuzzles, a.personalPuzzles);
+          dropped.droppedFriend =
+            countDropped(trimmed.friendGames, a.friendGames);
+          if (a.stripCache !== false && Array.isArray(trimmed.games)) {
+            /* Anche le cache delle partite che cadono intere sono
+             * perse: contale tutte, non solo quelle stripate. */
+            dropped.droppedCache = trimmed.games.filter(function (g) {
+              return g && g.analysisCache;
+            }).length;
+          }
+          if (trimmed.puzzles && isPlainObject(trimmed.puzzles)) {
+            if (!a.seen && isPlainObject(trimmed.puzzles.seen)) {
+              dropped.droppedSeenReview +=
+                Object.keys(trimmed.puzzles.seen).length;
+            }
+            if (!a.review && Array.isArray(trimmed.puzzles.review)) {
+              dropped.droppedSeenReview += trimmed.puzzles.review.length;
+            }
+          }
           if (Array.isArray(trimmed.games)) {
-            droppedGames = Math.max(0, trimmed.games.length - a.games);
             trimmed.games = trimmed.games.slice(-a.games || undefined);
             if (a.games === 0) trimmed.games = [];
           }
           if (Array.isArray(trimmed.mistakes)) {
-            droppedMistakes = Math.max(0, trimmed.mistakes.length - a.mistakes);
             trimmed.mistakes = a.mistakes === 0 ? [] : trimmed.mistakes.slice(-a.mistakes);
           }
           if (trimmed.puzzles && isPlainObject(trimmed.puzzles)) {
@@ -837,10 +890,9 @@
             trimmed.personalPuzzles = a.personalPuzzles === 0 ? []
               : trimmed.personalPuzzles.slice(-a.personalPuzzles);
           }
-          var droppedCaches = 0;
           if (a.stripCache !== false && Array.isArray(trimmed.games)) {
             trimmed.games = trimmed.games.map(function (g) {
-              if (g && g.analysisCache) { droppedCaches++; var c2 = clone(g); delete c2.analysisCache; return c2; }
+              if (g && g.analysisCache) { var c2 = clone(g); delete c2.analysisCache; return c2; }
               return g;
             });
           }
@@ -864,18 +916,22 @@
             if (!a.review) state.puzzles.review = [];
           }
           lastError = e;
-          lastSaveInfo = { ok: true, trimmed: true,
-            droppedGames: droppedGames, droppedMistakes: droppedMistakes,
-            droppedAnalysisCaches: droppedCaches,
-            reason: 'quota', at: Date.now() };
+          lastSaveInfo = Object.assign({ ok: true, trimmed: true },
+            dropped, {
+              /* Alias storico: la UI esistente legge questo nome. */
+              droppedAnalysisCaches: dropped.droppedCache,
+              reason: 'quota', at: Date.now()
+            });
           return true;
         } catch (e2) {
           lastError = e2;
           if (!isQuotaError(e2)) break;
         }
       }
-      lastSaveInfo = { ok: false, trimmed: true, droppedGames: 0,
-        droppedMistakes: 0, reason: 'quota', at: Date.now() };
+      /* Nessun taglio è riuscito a persistere: contatori a zero,
+       * niente è stato salvato (e la memoria non è stata toccata). */
+      lastSaveInfo = Object.assign({ ok: false, trimmed: true },
+        noDropped(), { reason: 'quota', at: Date.now() });
       return false;
     }
   }
@@ -1245,12 +1301,17 @@
     dueMistakes: dueMistakes,
     recordPuzzle: recordPuzzle,
     lastError: function () { return lastError; },
-    /* {ok, trimmed, droppedGames, droppedMistakes, reason, at} o null se
-     * non è ancora stato salvato nulla: la UI avvisa se trimmed/!ok. */
+    /* {ok, trimmed, droppedGames, droppedMistakes, droppedStudies,
+     * droppedPuzzles, droppedFriend, droppedCache, droppedSeenReview,
+     * reason, at} o null se non è ancora stato salvato nulla: la UI
+     * avvisa se trimmed/!ok, con i numeri veri di ciò che è caduto. */
     lastSaveInfo: function () { return lastSaveInfo ? clone(lastSaveInfo) : null; },
     /* true se l'ultimo load() ha trovato dati corrotti (copia grezza in
      * CORRUPT_KEY): la UI può avvisare prima del primo save. */
     recovered: function () { return recoveredFlag; },
+    /* Dati corrotti grezzi per export di recupero su richiesta
+     * esplicita dell'utente; null se assenti. Mai loggarli. */
+    getCorruptRaw: getCorruptRaw,
     CORRUPT_KEY: CORRUPT_KEY,
     sanitize: sanitize,
     isPersistent: function () { return !!backend; },

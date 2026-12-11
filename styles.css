@@ -41,7 +41,7 @@ p{margin:.45rem 0}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
 .btn.danger{background:transparent;border-color:var(--danger);color:var(--danger)}
 .btn.ghost{background:transparent}
-.btn.small{min-height:42px;padding:.45rem .8rem;border-radius:11px;font-size:.94rem}
+.btn.small{min-height:44px;padding:.45rem .8rem;border-radius:11px;font-size:.94rem}
 .btn.block{width:100%}
 .btn[disabled]{opacity:.45;pointer-events:none}
 .btn.selected{outline:2px solid var(--accent2);outline-offset:1px}
@@ -58,13 +58,13 @@ label.field{display:block;margin:.8rem 0}
 label.field>span{display:block;font-weight:650;margin-bottom:.35rem}
 select,input[type="text"],input[type="number"],textarea{width:100%;background:var(--card);border:1px solid var(--border);
   border-radius:12px;padding:.75rem .85rem;min-height:52px}
-textarea{min-height:110px;resize:vertical;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9rem}
+textarea{min-height:110px;resize:vertical;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:16px}
 input[type="range"]{width:100%;accent-color:var(--accent);height:44px}
 .switch-row{display:flex;justify-content:space-between;align-items:center;gap:14px;padding:.65rem 0;border-bottom:1px solid var(--border)}
 .switch-row:last-child{border-bottom:0}
-.switch{position:relative;width:56px;height:32px;flex:0 0 auto}
+.switch{position:relative;width:60px;height:44px;flex:0 0 auto}
 .switch input{opacity:0;width:100%;height:100%;position:absolute;margin:0;cursor:pointer;z-index:2}
-.switch i{position:absolute;inset:0;background:var(--card2);border:1px solid var(--border);border-radius:999px;transition:.2s}
+.switch i{position:absolute;left:0;right:0;top:6px;height:32px;background:var(--card2);border:1px solid var(--border);border-radius:999px;transition:.2s}
 .switch i::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:var(--muted);transition:.2s}
 .switch input:checked + i{background:var(--accent)}
 .switch input:checked + i::after{left:27px;background:#fff}
@@ -160,12 +160,12 @@ input[type="range"]{width:100%;accent-color:var(--accent);height:44px}
 .spin{display:inline-block;width:1em;height:1em;border:2px solid var(--border);border-top-color:var(--accent2);border-radius:50%;animation:sp .7s linear infinite;vertical-align:-.15em}
 @keyframes sp{to{transform:rotate(360deg)}}
 .kbd-hint{font-size:.85rem;color:var(--muted)}
-details.card summary{cursor:pointer;font-weight:750;min-height:32px}
+details.card summary{cursor:pointer;font-weight:750;min-height:44px;display:flex;align-items:center}
 /* biblioteca di studio */
 .list-item .li-main{flex:1;text-align:left;background:transparent;border:0;padding:0;color:inherit;min-height:44px}
 .study-controls{grid-template-columns:repeat(5,1fr)}
 @media(max-width:430px){.study-controls{grid-template-columns:repeat(5,1fr)}}
-.move-list .mv-btn{background:transparent;border:0;color:inherit;font:inherit;cursor:pointer;min-height:34px}
+.move-list .mv-btn{background:transparent;border:0;color:inherit;font:inherit;cursor:pointer;min-height:44px;min-width:44px}
 .move-list .mv-btn.cur{background:var(--accent);color:var(--on-accent);font-weight:800}
 .quiz-opt{margin:6px 0}
 .quiz-opt.quiz-correct{border-color:var(--accent);outline:2px solid var(--accent)}
@@ -223,3 +223,12 @@ details.card summary{cursor:pointer;font-weight:750;min-height:32px}
 .chat-log{max-height:150px;overflow:auto;background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:10px;margin:8px 0}
 .chat-log p{margin:.25rem 0;word-break:break-word}
 .import-summary .bar-row{grid-template-columns:150px 1fr 64px}
+
+/* a11y audit */
+:focus-visible{outline:3px solid var(--accent2);outline-offset:2px}
+.sq:focus-visible{outline:3px solid var(--accent2);outline-offset:-3px;z-index:6}
+input[type="text"],input[type="number"],select,textarea{font-size:16px}
+.theme-swatch{min-height:44px}
+.list-item .li-main{min-height:44px}
+.board.theme-notte .piece.b{color:#05070a;text-shadow:0 1px 2px rgba(255,255,255,.95),0 0 5px rgba(255,255,255,.85),-1px 0 2px rgba(255,255,255,.8),1px 0 2px rgba(255,255,255,.8)}
+.board.theme-notte.pieces-contorno .piece.b,.board.theme-notte.pieces-pieno .piece.b{color:#05070a;text-shadow:0 1px 2px rgba(255,255,255,.95),0 0 6px rgba(255,255,255,.9),-1px 0 2px rgba(255,255,255,.85),1px 0 2px rgba(255,255,255,.85)}
