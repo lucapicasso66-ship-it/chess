@@ -1122,6 +1122,37 @@ function analyze(fen, opts) {
   }
   return Promise.reject(new Error('Motore non disponibile'));
 }
+/* Analisi di UNA posizione per pagella/batch: deadline esplicita
+   proporzionata al movetime (mai la vecchia trappola dei 12 s fissi
+   con ricerche da 10 s), watchdog UI indipendente e UN retry rapido
+   se la risposta è incompleta/in timeout. Se anche il retry fallisce
+   lancia: chi chiama chiude con messaggio chiaro, mai appeso. */
+function analyzePosition(fen, depthMs) {
+  function attempt(ms) {
+    var watchdogMs = ms + 30000;
+    return Promise.race([
+      analyze(fen, { movetime: ms, multipv: 3, deadlineMs: ms + 20000 }),
+      new Promise(function (resolve, reject) {
+        setTimeout(function () {
+          reject(new Error('watchdog analisi: nessuna risposta entro ' +
+            Math.round(watchdogMs / 1000) + ' s'));
+        }, watchdogMs);
+      })
+    ]).then(function (r) {
+      var lines = (r && r.lines) || [], line = lines[0] || {};
+      if (!r || r.timeout || !lines.length || (line.cp == null && line.mate == null))
+        throw new Error((r && r.error) || 'risposta del motore incompleta');
+      return r;
+    });
+  }
+  return attempt(depthMs).catch(function (err) {
+    if (depthMs <= 1000) throw err;
+    /* Retry a profondità ridotta: meglio una valutazione Stockfish
+       rapida che un'analisi morta o un voto fabbricato. */
+    if (CC.engine && CC.engine.stop) { try { CC.engine.stop(); } catch (e) {} }
+    return attempt(1000).then(function (r) { r.degradedRetry = true; return r; });
+  });
+}
 function bestMove(fen, level, style) {
   if (CC.engine && CC.engine.bestMoveForLevel) {
     return Promise.resolve(CC.engine.bestMoveForLevel(fen, level, style)).then(function (uci) {
@@ -3949,7 +3980,7 @@ function analyzeOneGame(game, ms, isCancelled, onPos) {
       evals.push({ cp: probe.isCheckmate() ? (probe.turn() === 'w' ? -1500 : 1500) : 0, bestmove: null, pv: [] });
       i++; return step();
     }
-    return analyze(positions[i], { movetime: ms, multipv: 3 }).then(function (r) {
+    return analyzePosition(positions[i], ms).then(function (r) {
       var lines = (r && r.lines) || [], line = lines[0] || {};
       if (!lines.length || (line.cp == null && line.mate == null)) throw new Error('risposta motore incompleta');
       evals.push({ cp: cpOfLine(line), mate: line.mate,
@@ -4152,7 +4183,13 @@ function screenImporta(view) {
       var bar = $('#imp-bar', view), txt = $('#imp-prog-txt', view);
       if (bar) bar.style.width = Math.round(idx / todo.length * 100) + '%';
       if (txt) txt.textContent = 'Partita ' + (idx + 1) + ' di ' + todo.length + '…';
-      analyzeOneGame(game, validAnalysisMs(settings().analysisMs), function () { return cancelled; }, null)
+      analyzeOneGame(game, validAnalysisMs(settings().analysisMs), function () { return cancelled; },
+        function (pos, total) {
+          var b2 = $('#imp-bar', view), t2 = $('#imp-prog-txt', view);
+          if (b2) b2.style.width = Math.round(((idx + pos / Math.max(1, total)) / todo.length) * 100) + '%';
+          if (t2) t2.textContent = 'Partita ' + (idx + 1) + ' di ' + todo.length +
+            ' · posizione ' + (pos + 1) + ' di ' + total + '…';
+        })
         .then(function () { done++; idx++; nextGame(); })
         .catch(function (e) {
           if (cancelled || (e && e.message === 'annullata')) { nextGame(); return; }
@@ -4215,6 +4252,7 @@ function screenLive(view, arg) {
   var peer = null, conn = null, chess = newChess(), board = null;
   var myColor = 'w', isHost = false, code = '', myName = 'Io', oppName = 'Amico';
   var over = false, resultText = '', offerBy = null, clocks = { w: 600000, b: 600000 };
+  var resultCode = '*', historyId = 'live-' + uid();
   var turnStartedAt = now(), clockTimer = null, chat = [], statusMsg = '';
   var destroyed = false;
   var connPeerId = null, awaitingSync = false, lobbyBusy = false;
@@ -4286,7 +4324,7 @@ function screenLive(view, arg) {
       hostColor: isHost ? myColor : (myColor === 'w' ? 'b' : 'w'),
       names: isHost ? { host: myName, guest: oppName } : { host: oppName, guest: myName },
       clocks: clocks, turnStartedAt: turnStartedAt, over: over,
-      resultText: resultText, offerBy: offerBy };
+      resultText: resultText, resultCode: resultCode, offerBy: offerBy };
   }
   function applyState(m) {
     /* Solo host -> guest, solo in sync iniziale/riconnessione. */
@@ -4306,6 +4344,9 @@ function screenLive(view, arg) {
     var cc = clampClocks(m.clocks); if (cc) clocks = cc;
     turnStartedAt = clampTurnStarted(m.turnStartedAt);
     over = !!m.over; resultText = String(m.resultText || '').slice(0, 120);
+    if (m.resultCode === '1-0' || m.resultCode === '0-1' || m.resultCode === '1/2-1/2')
+      resultCode = m.resultCode;
+    if (over) saveLiveHistory();
     offerBy = (!over && (m.offerBy === 'w' || m.offerBy === 'b')) ? m.offerBy : null;
     draw();
   }
@@ -4403,12 +4444,12 @@ function screenLive(view, arg) {
       offerBy = myColor; send({ t: 'draw-offer' }); toast('Proposta di patta inviata.'); draw();
     };
     var dy = $('#live-draw-yes', root), dn = $('#live-draw-no', root);
-    if (dy) dy.onclick = function () { endGame('Patta concordata 🤝'); send({ t: 'draw-accept' }); };
+    if (dy) dy.onclick = function () { endGame('Patta concordata 🤝', '1/2-1/2'); send({ t: 'draw-accept' }); };
     if (dn) dn.onclick = function () { offerBy = null; send({ t: 'draw-decline' }); draw(); };
     $('#live-resign', root).onclick = function () {
       if (over) return;
       confirmModal('Abbandonare?', 'La partita live verrà chiusa come sconfitta.', 'Abbandona').then(function (ok) {
-        if (ok) { endGame('Hai abbandonato. Ha vinto ' + oppName + '.'); send({ t: 'resign' }); }
+        if (ok) { endGame('Hai abbandonato. Ha vinto ' + oppName + '.', myColor === 'w' ? '0-1' : '1-0'); send({ t: 'resign' }); }
       });
     };
     $('#live-rematch', root).onclick = function () {
@@ -4436,17 +4477,45 @@ function screenLive(view, arg) {
       cm.textContent = fmtClock(remaining(myColor));
       if (!over && chess.history().length && remaining(chess.turn()) <= 0) {
         var loser = chess.turn();
-        endGame(loser === myColor ? 'Tempo scaduto: hai perso.' : 'Tempo scaduto per ' + oppName + ': hai vinto! 🏆');
+        endGame(loser === myColor ? 'Tempo scaduto: hai perso.' : 'Tempo scaduto per ' + oppName + ': hai vinto! 🏆',
+          loser === 'w' ? '0-1' : '1-0');
         send({ t: 'flag' });
       }
     }, 250);
   }
-  function endGame(text) {
-    over = true; resultText = text; liveGameActive = false; draw();
+  function saveLiveHistory() {
+    var movesUci = chess.history({ verbose: true }).map(moveUci);
+    if (!movesUci.length) return;
+    var entry = { id: historyId, date: now(), playerColor: myColor,
+      level: 'amico', mode: 'live', result: resultCode, startFen: null,
+      fromFenStart: null, pgn: '', movesUci: movesUci, grade: null,
+      opening: null, hintsUsed: 0,
+      white: myColor === 'w' ? myName : oppName,
+      black: myColor === 'b' ? myName : oppName };
+    try { var ecoL = ecoMatch(movesUci);
+      if (ecoL) entry.opening = { eco: ecoL.code, name: ecoL.name }; } catch (e) {}
+    entry.pgn = pgnOfGame(entry);
+    var existing = (state.games || []).filter(function (g) { return g.id === historyId; })[0];
+    if (existing) {
+      /* Aggiorna senza perdere voto/cache analisi già fatti. */
+      var keepGrade = existing.grade, keepCache = existing.analysisCache;
+      Object.keys(entry).forEach(function (k) { existing[k] = entry[k]; });
+      existing.grade = keepGrade; existing.analysisCache = keepCache;
+    } else if (CC.store && CC.store.addGame) {
+      try { CC.store.addGame(state, entry); } catch (e) { state.games.push(entry); }
+    } else state.games.push(entry);
+    save(true);
+  }
+  function endGame(text, code2) {
+    over = true; resultText = text; liveGameActive = false;
+    if (code2) resultCode = code2;
+    saveLiveHistory();
+    draw();
     if (swUpdateManager) swUpdateManager.scheduleAfterGame();
   }
   function resetGame(newMyColor) {
     chess = newChess(); myColor = newMyColor; over = false; resultText = '';
+    resultCode = '*'; historyId = 'live-' + uid();
     offerBy = null; clocks = { w: 600000, b: 600000 }; turnStartedAt = now();
     liveGameActive = !!code;
     draw();
@@ -4454,10 +4523,12 @@ function screenLive(view, arg) {
   function checkEnd() {
     if (chess.isCheckmate()) {
       var winner = chess.turn() === 'w' ? 'b' : 'w';
-      over = true;
+      over = true; resultCode = winner === 'w' ? '1-0' : '0-1';
       resultText = winner === myColor ? 'Scacco matto: hai vinto! 🏆' : 'Scacco matto: ha vinto ' + oppName + '.';
+      saveLiveHistory();
     } else if (chess.isStalemate() || chess.isDraw() || chess.isThreefoldRepetition() || chess.isInsufficientMaterial()) {
-      over = true; resultText = 'Patta.';
+      over = true; resultText = 'Patta.'; resultCode = '1/2-1/2';
+      saveLiveHistory();
     }
   }
   function onData(m) {
@@ -4506,19 +4577,19 @@ function screenLive(view, arg) {
       offerBy = oppColor; draw();
     } else if (m.t === 'draw-accept') {
       if (over || offerBy !== myColor) return; /* solo se ho proposto io */
-      endGame('Patta concordata 🤝');
+      endGame('Patta concordata 🤝', '1/2-1/2');
     } else if (m.t === 'draw-decline') {
       if (over || offerBy !== myColor) return;
       offerBy = null; toast(oppName + ' ha rifiutato la patta.'); draw();
     } else if (m.t === 'resign') {
       if (over) return;
-      endGame(oppName + ' ha abbandonato: hai vinto! 🏆');
+      endGame(oppName + ' ha abbandonato: hai vinto! 🏆', oppColor === 'w' ? '0-1' : '1-0');
     } else if (m.t === 'flag') {
       if (over) return;
       /* Coerente solo se il tempo dell'avversario è davvero scaduto
          (2 s di tolleranza per latenza/orologi). */
       if (remaining(oppColor) > 2000) return;
-      endGame('Tempo scaduto per ' + oppName + ': hai vinto! 🏆');
+      endGame('Tempo scaduto per ' + oppName + ': hai vinto! 🏆', oppColor === 'w' ? '0-1' : '1-0');
     } else if (m.t === 'rematch') {
       if (!over) return;
       resetGame(myColor === 'w' ? 'b' : 'w');
@@ -4713,6 +4784,8 @@ function screenGioca(view, arg) {
     '<p class="muted">Partita a turni senza server: fai una mossa e manda il link aggiornato su WhatsApp. Funziona Android e iOS.</p>' +
     '<button class="btn primary block" id="g-friend">Gioca con un amico</button>' +
     '<button class="btn block" id="g-live" style="margin-top:8px">⚡ Partita live con amico</button></div>' +
+    '<button class="list-item" id="g-history"><span><span class="li-title">🕘 Cronologia partite</span><br>' +
+    '<span class="li-sub">Rivedi le mosse e analizza qualsiasi partita passata</span></span><span>›</span></button>' +
     '<div class="card max-card"><h3 style="margin-top:0">🔥 Stockfish al massimo</h3>' +
     '<p class="muted">Piena forza, nessuno sconto: Stockfish 19 lite single-thread sul telefono, ' +
     'livello sovrumano. Più secondi gli dai a mossa, più a fondo calcola — e più consuma batteria.</p>' +
@@ -4752,6 +4825,8 @@ function screenGioca(view, arg) {
   }
   $('#g-friend', view).onclick = function () { go('amico'); };
   $('#g-live', view).onclick = function () { go('live'); };
+  var gh = $('#g-history', view);
+  if (gh) gh.onclick = function () { go('progressi'); };
   bindBotLadder(view);
   bindMaiaCard(view, sel);
   seg('g-color', 'color'); seg('g-tc', 'tc');
@@ -5208,7 +5283,11 @@ function renderGame(view, game) {
       movesUci: chess.history({ verbose: true }).map(moveUci),
       grade: null, opening: null, hintsUsed: game.hintsUsed || 0, botId: game.botId || null, botName: game.botName || null, botStyle: game.botStyle || null,
       engineMax: !!game.engineMax, engineMaxMs: game.engineMax ? game.engineMaxMs : null,
-      maia: !!game.maia, maiaElo: game.maia ? game.maiaElo : null };
+      maia: !!game.maia, maiaElo: game.maia ? game.maiaElo : null,
+      white: game.playerColor === 'w' ? 'Tu' : (game.botName || 'Motore'),
+      black: game.playerColor === 'b' ? 'Tu' : (game.botName || 'Motore') };
+    try { var ecoF = ecoMatch(saved.movesUci);
+      if (ecoF) saved.opening = { eco: ecoF.code, name: ecoF.name }; } catch (e) {}
     saved.pgn = pgnOfGame(saved);
     if (CC.store && CC.store.addGame) { try { CC.store.addGame(state, saved); } catch (e) { state.games.push(saved); } }
     else state.games.push(saved);
@@ -5603,8 +5682,13 @@ function screenAnalisi(view, arg) {
   onCleanup(function () { cancelled = true; });
   var evals = [];
   var i = 0;
-  var needsSetup = !!(arg && arg.setup) || game.mode === 'importata' ||
-    game.level === 'importata' || game.mode === 'amico';
+  var needsSetup = !!(arg && (arg.setup || arg.fromHistory)) || game.mode === 'importata' ||
+    game.level === 'importata' || game.mode === 'amico' || game.mode === 'live';
+  var analysisTimer = null, analysisStartedAt = 0, posStartedAt = 0, degradedCount = 0;
+  function stopAnalysisTimer() {
+    if (analysisTimer) { clearInterval(analysisTimer); analysisTimer = null; }
+  }
+  onCleanup(stopAnalysisTimer);
   function startAnalysis() {
     var est = analysisEstimateSec(positions.length, depthMs);
     confirmLongAnalysis(est, 'L’analisi ' + analysisOption(depthMs).label.toLowerCase() +
@@ -5628,7 +5712,30 @@ function screenAnalisi(view, arg) {
       '<div class="card"><div class="progress"><i id="an-bar" style="width:0%"></i></div>' +
       '<p class="muted" id="an-status">Posizione 0 di ' + positions.length + '</p>' +
       '<button class="btn danger block" id="an-cancel">Annulla analisi</button></div>';
-    $('#an-cancel', view).onclick = function () { cancelled = true; if (CC.engine.stop) CC.engine.stop(); go('progressi'); };
+    $('#an-cancel', view).onclick = function () {
+      cancelled = true; stopAnalysisTimer();
+      if (CC.engine.stop) CC.engine.stop(); go('progressi');
+    };
+    /* Progresso vivo: a 5-10 s/posizione una barra ferma sembra un
+       blocco. Aggiorna ogni 500 ms tempo trascorso, stima rimasta e
+       avanzamento frazionario dentro la posizione corrente. */
+    analysisStartedAt = now(); posStartedAt = analysisStartedAt;
+    stopAnalysisTimer();
+    analysisTimer = setInterval(function () {
+      if (cancelled) { stopAnalysisTimer(); return; }
+      var bar = $('#an-bar', view), st = $('#an-status', view);
+      if (!bar || !st) { stopAnalysisTimer(); return; }
+      var elapsed = (now() - analysisStartedAt) / 1000;
+      var inPos = Math.min(1, (now() - posStartedAt) / Math.max(1, depthMs));
+      var frac = Math.min(1, (i + inPos) / positions.length);
+      bar.style.width = Math.round(frac * 100) + '%';
+      var remain = Math.max(0, (positions.length - i) * depthMs / 1000 -
+        (now() - posStartedAt) / 1000);
+      st.textContent = 'Posizione ' + Math.min(i + 1, positions.length) + ' di ' +
+        positions.length + ' · trascorso ' + fmtDuration(elapsed) +
+        ' · circa ' + fmtDuration(remain) + ' rimasti' +
+        (degradedCount ? ' · ' + degradedCount + ' posizioni riprovate rapide' : '');
+    }, 500);
     next();
   }
   if (needsSetup) {
@@ -5671,17 +5778,18 @@ function screenAnalisi(view, arg) {
     var bar = $('#an-bar', view), st = $('#an-status', view);
     if (bar) bar.style.width = Math.round(i / positions.length * 100) + '%';
     if (st) st.textContent = 'Posizione ' + (i + 1) + ' di ' + positions.length;
+    posStartedAt = now();
     var fen = positions[i];
     var probe = tryChess(fen);
     if (probe && (probe.isCheckmate() || probe.isStalemate() || probe.isDraw())) {
       var cp = probe.isCheckmate() ? (probe.turn() === 'w' ? -1500 : 1500) : 0;
       evals.push({ cp: cp, bestmove: null, pv: [] }); i++; next(); return;
     }
-    analyze(fen, { movetime: depthMs, multipv: 3 }).then(function (r) {
+    analyzePosition(fen, depthMs).then(function (r) {
       if (cancelled) return;
+      if (r && r.degradedRetry) degradedCount++;
       var lines = (r && r.lines) || [];
       var line = lines[0] || {};
-      if (!r || !lines.length || (line.cp == null && line.mate == null)) { failAnalysis(new Error('risposta del motore incompleta')); return; }
       evals.push({ cp: cpOfLine(line), mate: line.mate, bestmove: r.bestmove || (line.pv && line.pv[0]) || null,
         pv: line.pv || [], secondBestCp: lines[1] ? cpOfLine(lines[1]) : null,
         lines: lines.map(function (l) { return { cp: cpOfLine(l), mate: l.mate, pv: l.pv || [] }; }) });
@@ -5690,7 +5798,7 @@ function screenAnalisi(view, arg) {
   }
   function failAnalysis(err) {
     if (cancelled) return;
-    cancelled = true;
+    cancelled = true; stopAnalysisTimer();
     /* Mai fabbricare cp=0/voti/errori: analisi interrotta con messaggio chiaro. */
     view.innerHTML = header('Analisi interrotta', '') +
       '<div class="feedback bad"><div class="fb-title">Il motore si è fermato a metà analisi</div>' +
@@ -5734,6 +5842,7 @@ function screenAnalisi(view, arg) {
     return !!bookPrefixes[prefix];
   }
   function buildReport() {
+    stopAnalysisTimer();
     var analyses = moves.map(function (m, ply) {
       var before = evals[ply], after = evals[ply + 1];
       var wpBefore = m.color === 'w' ? winPct(before.cp) : 100 - winPct(before.cp);
@@ -6172,6 +6281,76 @@ function download(name, text, type) {
     setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
   } catch (e) { toast('Download non riuscito: copia il testo dalla casella.'); }
 }
+
+/* ---------- Cronologia partite unificata ----------
+   Una sola lista: partite giocate in app (bot/Maia/Stockfish Max/
+   livello libero), importate (Chess.com/Lichess/PGN) e con amici
+   (link a turni + live finite, salvate in state.games). Le partite
+   amico-link vivono in state.friendGames: qui vengono convertite
+   al volo senza duplicarle in state.games (dedup per id). */
+function historyKind(g) {
+  if (!g) return 'app';
+  if (g.mode === 'live') return 'amico';
+  if (g.mode === 'amico' || g.level === 'amico') return 'amico';
+  if (g.mode === 'importata' || g.level === 'importata' ||
+      g.source === 'chesscom' || g.source === 'lichess') return 'importata';
+  return 'app';
+}
+function historyBadge(g) {
+  if (g.maia) return '🧠 Maia ' + (g.maiaElo || g.level || '');
+  if (g.engineMax) return '♞ Stockfish Max' +
+    (g.engineMaxMs ? ' ' + (g.engineMaxMs / 1000) + 's' : '');
+  if (g.botName) return '🤖 ' + g.botName +
+    (typeof g.level === 'number' ? ' · ' + g.level : '');
+  if (g.mode === 'live') return '⚡ Live con amico';
+  if (g.mode === 'amico' || g.level === 'amico') return '👥 Amico (link)';
+  if (g.source === 'chesscom') return '⬇ Chess.com';
+  if (g.source === 'lichess') return '⬇ Lichess';
+  if (g.mode === 'importata' || g.level === 'importata') return '⬇ Importata (PGN)';
+  if (typeof g.level === 'number') return '♟ Motore livello ' + g.level;
+  return '♟ In app';
+}
+function friendGameAsHistory(fg) {
+  var chess = null, result = '*';
+  try { chess = friendChess(fg).chess; result = friendResult(fg, chess); }
+  catch (e) {}
+  return { id: 'friend-' + fg.id, date: fg.updatedAt || fg.createdAt || now(),
+    playerColor: fg.myColor || 'w', level: 'amico', mode: 'amico',
+    result: result, pgn: friendPgn(fg), movesUci: (fg.moves || []).slice(),
+    grade: null, opening: null, hintsUsed: 0,
+    white: fg.names && fg.names.w, black: fg.names && fg.names.b,
+    _friend: true, _inProgress: result === '*' };
+}
+function historyEntries() {
+  var seen = {}, out = [];
+  (Array.isArray(state.games) ? state.games : []).filter(isObj).forEach(function (g) {
+    if (g.id && seen[g.id]) return;
+    if (g.id) seen[g.id] = true;
+    out.push(g);
+  });
+  friendGames().filter(isObj).forEach(function (fg) {
+    if (!fg.moves || !fg.moves.length) return;
+    var h = friendGameAsHistory(fg);
+    if (seen[h.id]) {
+      /* Analisi già salvata in state.games: usa quella (ha voto/cache). */
+      return;
+    }
+    seen[h.id] = true;
+    out.push(h);
+  });
+  out.sort(function (a, b) { return (b.date || 0) - (a.date || 0); });
+  return out;
+}
+function historyOpeningText(g) {
+  if (g.opening && (g.opening.name || g.opening.eco))
+    return ((g.opening.eco || '') + ' ' + (g.opening.name || '')).trim();
+  try {
+    var eco = ecoMatch(gameMovesUci(g));
+    if (eco) return eco.code + ' ' + eco.name;
+  } catch (e) {}
+  return '';
+}
+
 function screenProgressi(view) {
   var by = (state.puzzles && state.puzzles.byTheme) || {};
   var themes = Object.keys(by).filter(function (k) { return isObj(by[k]) && numOr(by[k].attempts, 0) >= 2; })
@@ -6190,7 +6369,16 @@ function screenProgressi(view) {
     '<div class="card"><h3 style="margin-top:0">⬇ Importa partite online</h3>' +
     '<p class="muted">Chess.com e Lichess: scarica, analizza in batch e scopri i tuoi pattern.</p>' +
     '<button class="btn primary block" id="pg-import">Importa partite</button></div>' +
-    '<h2>Partite salvate</h2><div id="pg-games"></div>' +
+    '<h2>🕘 Cronologia partite</h2>' +
+    '<p class="muted small">Tutte le partite: giocate in app, importate e con amici. ' +
+    'Tocca una partita per rivedere le mosse e analizzarla (scegli tu profondità e lato; ' +
+    'se l’analisi è già salvata si apre subito).</p>' +
+    '<div class="seg seg-wrap" id="pg-hist-filter">' +
+    '<button type="button" data-f="tutte" class="on">Tutte</button>' +
+    '<button type="button" data-f="app">Giocate in app</button>' +
+    '<button type="button" data-f="importata">Importate</button>' +
+    '<button type="button" data-f="amico">Amici / live</button></div>' +
+    '<div id="pg-games" style="margin-top:10px"></div>' +
     '<h2>Impostazioni</h2><div class="card" id="pg-settings"></div>' +
     '<div class="card" id="pg-version"></div>' +
     '<h2>Dati: import / export</h2><div class="card">' +
@@ -6202,26 +6390,56 @@ function screenProgressi(view) {
     '<button class="list-item" id="pg-licenses"><span><span class="li-title">Licenze open source</span><br><span class="li-sub">Stockfish, chess.js, puzzle Lichess</span></span><span>›</span></button>';
   var gamesEl = $('#pg-games', view);
   bindRecoveredBanner(view);
-  if (!games.length) gamesEl.innerHTML = '<div class="feedback">Nessuna partita ancora: gioca la prima e ricevi la pagella.</div>';
+  var allHistory = historyEntries();
+  var histFilter = 'tutte';
   var shownGames = 30;
   function renderGamesList() {
-  gamesEl.innerHTML = games.length ? '' : gamesEl.innerHTML;
-  games.slice(0, shownGames).forEach(function (g) {
-    var b = document.createElement('button'); b.className = 'list-item'; b.type = 'button';
-    b.innerHTML = '<span><span class="li-title">' + esc(g.result || '—') + ' · ' + (typeof g.level === 'number' ? 'livello ' + g.level : 'importata') + '</span><br>' +
-      '<span class="li-sub">' + fmtDate(g.date) + ' · ' + (g.playerColor === 'b' ? 'Nero' : 'Bianco') + ' · ' + esc(g.mode || '') + ' · ' + gameMovesUci(g).length + ' semimosse</span></span>' +
-      '<span>' + (isObj(g.grade) && typeof g.grade.grade === 'number' ? '<strong>' + Number(g.grade.grade).toFixed(1).replace('.', ',') + '</strong>' : '<span class="muted">analizza ›</span>') + '</span>';
-    b.onclick = function () { go('analisi', { game: g }); };
-    gamesEl.appendChild(b);
+    var list = allHistory.filter(function (g) {
+      return histFilter === 'tutte' || historyKind(g) === histFilter;
+    });
+    gamesEl.innerHTML = '';
+    if (!list.length) {
+      gamesEl.innerHTML = '<div class="feedback">' +
+        (allHistory.length ? 'Nessuna partita in questa categoria.'
+          : 'Nessuna partita ancora: gioca la prima e la ritrovi qui, pronta da analizzare.') +
+        '</div>';
+      return;
+    }
+    list.slice(0, shownGames).forEach(function (g) {
+      var names = analysisNames(g);
+      var opening = historyOpeningText(g);
+      var nMoves = gameMovesUci(g).length;
+      var b = document.createElement('button'); b.className = 'list-item'; b.type = 'button';
+      b.innerHTML = '<span><span class="li-title">' +
+        esc(names.w) + ' ♔ vs ♚ ' + esc(names.b) + ' · ' + esc(g.result || '*') +
+        (g._inProgress ? ' <span class="chip">in corso</span>' : '') + '</span><br>' +
+        '<span class="li-sub">' + fmtDate(g.date) + ' · ' + esc(historyBadge(g)) +
+        ' · eri ' + (g.playerColor === 'b' ? 'Nero' : 'Bianco') +
+        ' · ' + Math.ceil(nMoves / 2) + ' mosse' +
+        (opening ? ' · ' + esc(opening) : '') + '</span></span>' +
+        '<span>' + (isObj(g.grade) && typeof g.grade.grade === 'number'
+          ? '<strong>' + Number(g.grade.grade).toFixed(1).replace('.', ',') + '</strong><br><span class="muted small">apri ›</span>'
+          : '<span class="muted">analizza ›</span>') + '</span>';
+      b.onclick = function () { go('analisi', { game: g, fromHistory: true }); };
+      gamesEl.appendChild(b);
+    });
+    if (list.length > shownGames) {
+      var more = document.createElement('button');
+      more.className = 'btn block'; more.type = 'button';
+      more.textContent = 'Mostra altre partite (' + (list.length - shownGames) + ' rimanenti)';
+      more.onclick = function () { shownGames += 30; renderGamesList(); };
+      gamesEl.appendChild(more);
+    }
+  }
+  $$('#pg-hist-filter button', view).forEach(function (b) {
+    b.onclick = function () {
+      histFilter = b.dataset.f; shownGames = 30;
+      $$('#pg-hist-filter button', view).forEach(function (x) {
+        x.classList.toggle('on', x === b);
+      });
+      renderGamesList();
+    };
   });
-  if (games.length > shownGames) {
-    var more = document.createElement('button');
-    more.className = 'btn block'; more.type = 'button';
-    more.textContent = 'Mostra altre partite (' + (games.length - shownGames) + ' rimanenti)';
-    more.onclick = function () { shownGames += 30; renderGamesList(); };
-    gamesEl.appendChild(more);
-  }
-  }
   renderGamesList();
   renderSettings($('#pg-settings', view));
   renderSwDiagnostics();

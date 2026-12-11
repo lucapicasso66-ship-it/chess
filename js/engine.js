@@ -1656,9 +1656,14 @@
 
   function analyze(fen, opts) {
     var o = normalizeOpts(opts);
-    /* Deadline dura totale: default 12 s (init+ricerca), oppure
-       opts.deadlineMs (anti-blunder UI: 6 s per la coppia). */
-    var deadline = o.deadlineMs || 12000;
+    /* Deadline dura totale: deve SEMPRE coprire movetime + avvio
+       worker (compilazione WASM su telefono) + attesa in coda.
+       Prima era fissa a 12 s: con analisi da 10 s/posizione e init
+       lento scadeva a ogni posizione, abortiva e uccideva il
+       worker, e la posizione dopo ricominciava da capo (loop:
+       12 s a posizione in fallback, analisi apparentemente ferma).
+       opts.deadlineMs esplicita (anti-blunder UI: 6 s) resta sovrana. */
+    var deadline = o.deadlineMs || Math.max(12000, o.movetime + 10000);
     return enqueue(function (ctx) { return analyzeRaw(fen, opts, ctx); },
       { bestmove: null, lines: [], engine: engineMode || 'fallback', cancelled: true },
       deadline,
