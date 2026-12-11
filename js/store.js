@@ -1,7 +1,15 @@
 /*
  * Scacchi Coach — persistenza locale (CC.store)
- * localStorage chiave 'scacchi-coach-v1'; in Node (o se localStorage non è
- * disponibile) usa una memoria volatile, così i test girano ovunque.
+ * Dati leggeri (impostazioni, profilo, progressi, partita in corso) in
+ * localStorage chiave 'scacchi-coach-v1', sincroni e recuperabili anche
+ * a crash. Dati pesanti (cronologia partite + cache analisi, studi,
+ * puzzle personali, partite amico, errori) in IndexedDB: localStorage
+ * ha ~5 MB e ~110 partite analizzate lo saturavano. hydrate(state)
+ * migra i vecchi dati localStorage in IndexedDB in modo idempotente
+ * (backup pre-migrazione in IndexedDB, localStorage alleggerito solo
+ * dopo verifica); se IndexedDB manca o è bloccato si resta su
+ * localStorage con sfratto LRU delle cache analisi più vecchie.
+ * In Node (o senza storage) memoria volatile, così i test girano ovunque.
  * Nessun crash su dati corrotti/vecchi: load() ritorna default + recovered.
  */
 (function (root) {
@@ -19,6 +27,19 @@
   var MAX_PGN_CHARS = 200 * 1024; // per partita
   var MAX_MOVES = 2000;           // semimosse per partita
   var MAX_IMPORT_CHARS = 32 * 1024 * 1024;
+  /* Collezioni pesanti migrate in IndexedDB (vedi hydrate). */
+  var HEAVY_FIELDS = ['games', 'studies', 'personalPuzzles', 'friendGames', 'mistakes'];
+  var IDB_NAME = 'scacchi-coach-db';
+  var IDB_STORE = 'kv';
+  var IDB_HEAVY_KEY = 'heavy-v1';
+  var IDB_BACKUP_KEY = 'pre-migration-backup-v1';
+  /* Sfratto LRU cache analisi: le partite non si cancellano mai da sole,
+   * la cache (rigenerabile rianalizzando) sì, oltre questi tetti. */
+  var MAX_ANALYSIS_CACHES = 300;
+  var ANALYSIS_CACHE_BYTE_BUDGET = 24 * 1024 * 1024; // stima JSON
+  /* Fallback localStorage: sotto questa soglia si sfrattano le cache
+   * più vecchie PRIMA di sbattere contro la quota (~5 MB). */
+  var LS_SOFT_LIMIT_CHARS = 4200000;
   var UCI_RE = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
   var FEN_RE = /^[1-8pnbrqkPNBRQK]+(?:\/[1-8pnbrqkPNBRQK]+){7} [wb] (?:-|[KQkq]{1,4}) (?:-|[a-h][36]) \d{1,3} \d{1,4}$/;
 
@@ -68,6 +89,172 @@
     var k = key || KEY;
     if (backend) backend.removeItem(k);
     else delete memoryStore[k];
+  }
+
+  /* ---------------- IndexedDB (dati pesanti) ----------------
+   * Adapter minimo {get,put,del} -> Promise, iniettabile nei test.
+   * idbMode: 'unknown' finché hydrate() non ha provato, poi 'idb'
+   * oppure 'unavailable' (fallback localStorage pieno). Finché è
+   * 'unknown' i save scrivono tutto in localStorage: mai alleggerire
+   * prima di sapere che IndexedDB ha davvero i dati. */
+  var idbMode = 'unknown';
+  var idbAdapter = null;      // adapter iniettato (test) o creato lazy
+  var idbAdapterInjected = false;
+  var heavyExpectedInIdb = false; // load() ha visto il marcatore _heavy
+  var expectedHeavyCounts = null;
+  var legacyHeavyInLs = false;    // load() ha visto collezioni pesanti in LS
+  var lastHeavySig = null;
+  var heavyQueueTimer = null;
+  var heavyPendingState = null;
+  var heavyWriteChain = Promise.resolve();
+  var heavyErrorHandler = null;
+  var migrationInfo = null;
+
+  function realIdbAdapter() {
+    if (typeof indexedDB === 'undefined' || !indexedDB) return null;
+    var dbPromise = null;
+    function openDb() {
+      if (!dbPromise) {
+        dbPromise = new Promise(function (resolve, reject) {
+          var req;
+          try { req = indexedDB.open(IDB_NAME, 1); }
+          catch (e) { reject(e); return; }
+          req.onupgradeneeded = function () {
+            var db = req.result;
+            if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+          };
+          req.onsuccess = function () {
+            var db = req.result;
+            db.onversionchange = function () { try { db.close(); } catch (e) {} dbPromise = null; };
+            resolve(db);
+          };
+          req.onerror = function () { reject(req.error || new Error('IndexedDB non apribile')); };
+          req.onblocked = function () { reject(new Error('IndexedDB bloccato da un’altra scheda')); };
+        });
+        /* Un open fallito non deve avvelenare i tentativi successivi. */
+        dbPromise.catch(function () { dbPromise = null; });
+      }
+      return dbPromise;
+    }
+    function tx(mode, run) {
+      return openDb().then(function (db) {
+        return new Promise(function (resolve, reject) {
+          var t;
+          try { t = db.transaction(IDB_STORE, mode); }
+          catch (e) { reject(e); return; }
+          var req;
+          try { req = run(t.objectStore(IDB_STORE)); }
+          catch (e) { reject(e); return; }
+          var result;
+          if (req) {
+            req.onsuccess = function () { result = req.result; };
+            req.onerror = function () { reject(req.error || t.error); };
+          }
+          t.oncomplete = function () { resolve(result); };
+          t.onerror = function () { reject(t.error || new Error('Transazione IndexedDB fallita')); };
+          t.onabort = function () { reject(t.error || new Error('Transazione IndexedDB annullata')); };
+        });
+      });
+    }
+    return {
+      get: function (key) { return tx('readonly', function (s) { return s.get(key); }); },
+      put: function (key, value) { return tx('readwrite', function (s) { return s.put(value, key); }); },
+      del: function (key) { return tx('readwrite', function (s) { return s.delete(key); }); }
+    };
+  }
+
+  function getIdbAdapter() {
+    if (idbAdapterInjected) return idbAdapter;
+    if (!idbAdapter) idbAdapter = realIdbAdapter();
+    return idbAdapter;
+  }
+
+  function extractHeavy(state) {
+    var heavy = {};
+    HEAVY_FIELDS.forEach(function (f) {
+      heavy[f] = (state && Array.isArray(state[f])) ? state[f] : [];
+    });
+    return heavy;
+  }
+
+  function heavyCounts(heavy) {
+    var counts = {};
+    HEAVY_FIELDS.forEach(function (f) {
+      counts[f] = (heavy && Array.isArray(heavy[f])) ? heavy[f].length : 0;
+    });
+    return counts;
+  }
+
+  function heavyIsEmpty(heavy) {
+    return HEAVY_FIELDS.every(function (f) {
+      return !heavy || !Array.isArray(heavy[f]) || heavy[f].length === 0;
+    });
+  }
+
+  /* Impronta economica delle collezioni pesanti: evita di riscrivere
+   * decine di MB in IndexedDB a ogni mossa (la partita in corso è
+   * leggera). Copre id, dimensioni e i campi che cambiano davvero
+   * (cache analisi, voto, mosse amico, ripasso errori). */
+  function heavySignature(state) {
+    var parts = [];
+    (Array.isArray(state.games) ? state.games : []).forEach(function (g) {
+      if (!g) return;
+      parts.push('g' + g.id + ':' + (g.movesUci ? g.movesUci.length : 0) +
+        ':' + (g.pgn ? g.pgn.length : 0) + ':' + g.result +
+        ':' + (g.analysisCache ? g.analysisCache.at : 0) +
+        ':' + (g.grade ? g.grade.grade : '') +
+        ':' + (g.gradeW ? g.gradeW.grade : '') +
+        ':' + (g.gradeB ? g.gradeB.grade : ''));
+    });
+    (Array.isArray(state.studies) ? state.studies : []).forEach(function (s) {
+      if (s) parts.push('s' + s.id + ':' + (s.pgn ? s.pgn.length : 0) +
+        ':' + (s.movesUci ? s.movesUci.length : 0));
+    });
+    (Array.isArray(state.personalPuzzles) ? state.personalPuzzles : []).forEach(function (p) {
+      if (p) parts.push('p' + p.id + ':' + (p.moves ? p.moves.length : 0));
+    });
+    (Array.isArray(state.friendGames) ? state.friendGames : []).forEach(function (g) {
+      if (g) parts.push('f' + g.id + ':' + (g.moves ? g.moves.length : 0) +
+        ':' + (g.updatedAt || 0) + ':' + (g.resigned || '') +
+        ':' + (g.drawAgreed ? 1 : 0));
+    });
+    (Array.isArray(state.mistakes) ? state.mistakes : []).forEach(function (m) {
+      if (m) parts.push('m' + m.id + ':' + (m.due || 0) + ':' + (m.reps || 0) +
+        ':' + (m.occurrences || 0));
+    });
+    return parts.join('|');
+  }
+
+  /* Sfratto LRU delle cache analisi oltre tetto conteggio/byte stimati:
+   * cadono le più vecchie (analysisCache.at), le partite restano.
+   * Allinea la memoria e ritorna quante cache sono cadute. */
+  function pruneAnalysisCaches(state) {
+    if (!state || !Array.isArray(state.games)) return 0;
+    var cached = [];
+    state.games.forEach(function (g, i) {
+      if (g && g.analysisCache) {
+        /* Stima economica (~180 byte/semimossa nel JSON reale): niente
+         * stringify di MB a ogni salvataggio. */
+        var bytes = 200 + ((g.analysisCache.moves || []).length * 180);
+        cached.push({ i: i, at: num(g.analysisCache.at, 0), bytes: bytes });
+      }
+    });
+    if (cached.length <= MAX_ANALYSIS_CACHES) {
+      var total = cached.reduce(function (a, c) { return a + c.bytes; }, 0);
+      if (total <= ANALYSIS_CACHE_BYTE_BUDGET) return 0;
+    }
+    cached.sort(function (a, b) { return a.at - b.at; }); // più vecchie prima
+    var totalBytes = cached.reduce(function (a, c) { return a + c.bytes; }, 0);
+    var dropped = 0;
+    while (cached.length - dropped > MAX_ANALYSIS_CACHES ||
+           totalBytes > ANALYSIS_CACHE_BYTE_BUDGET) {
+      var victim = cached[dropped];
+      if (!victim) break;
+      delete state.games[victim.i].analysisCache;
+      totalBytes -= victim.bytes;
+      dropped++;
+    }
+    return dropped;
   }
 
   /* ---------------- utilità ---------------- */
@@ -813,6 +1000,8 @@
 
   function load() {
     recoveredFlag = false;
+    heavyExpectedInIdb = false;
+    legacyHeavyInLs = false;
     var raw;
     try {
       raw = storageGet();
@@ -832,6 +1021,13 @@
       }
       var state = sanitize(parsed);
       state.recovered = false;
+      /* Marcatore _heavy: le collezioni pesanti stanno in IndexedDB e
+       * hydrate() deve ricaricarle. Senza marcatore ma con collezioni
+       * piene: salvataggio vecchio da migrare (hydrate lo sposta). */
+      heavyExpectedInIdb = isPlainObject(parsed._heavy);
+      expectedHeavyCounts = (heavyExpectedInIdb &&
+        isPlainObject(parsed._heavy.counts)) ? parsed._heavy.counts : null;
+      legacyHeavyInLs = !heavyExpectedInIdb && !heavyIsEmpty(extractHeavy(state));
       return state;
     } catch (e) {
       /* JSON corrotto o versione non supportata: default senza crash.
@@ -874,6 +1070,244 @@
     return JSON.stringify(copy);
   }
 
+  /* Versione leggera per localStorage quando i pesanti sono in
+   * IndexedDB: collezioni svuotate + marcatore con conteggi, così un
+   * load() sa che deve idratare e un backup grezzo resta leggibile. */
+  function serializeLight(state) {
+    var copy = sanitize(state);
+    delete copy.recovered;
+    var counts = heavyCounts(copy);
+    HEAVY_FIELDS.forEach(function (f) { copy[f] = []; });
+    copy._heavy = { v: 1, where: 'indexeddb', counts: counts, savedAt: Date.now() };
+    return JSON.stringify(copy);
+  }
+
+  function sanitizeHeavy(heavy) {
+    var src = isPlainObject(heavy) ? heavy : {};
+    var merged = defaultState();
+    HEAVY_FIELDS.forEach(function (f) {
+      if (Array.isArray(src[f])) merged[f] = src[f];
+    });
+    return extractHeavy(sanitize(merged));
+  }
+
+  /* Unione idempotente di due copie delle collezioni (migrazione
+   * interrotta a metà, doppia esecuzione): per id vince il record più
+   * recente; nessun record presente in una delle due copie si perde. */
+  function mergeHeavy(a, b) {
+    var out = {};
+    HEAVY_FIELDS.forEach(function (f) {
+      var byId = {}, order = [];
+      [a, b].forEach(function (src) {
+        (src && Array.isArray(src[f]) ? src[f] : []).forEach(function (rec) {
+          if (!isPlainObject(rec) || !rec.id) return;
+          var prev = byId[rec.id];
+          if (!prev) { byId[rec.id] = rec; order.push(rec.id); return; }
+          var tPrev = Math.max(num(prev.date, 0), num(prev.updatedAt, 0),
+            num(prev.createdAt, 0),
+            prev.analysisCache ? num(prev.analysisCache.at, 0) : 0);
+          var tRec = Math.max(num(rec.date, 0), num(rec.updatedAt, 0),
+            num(rec.createdAt, 0),
+            rec.analysisCache ? num(rec.analysisCache.at, 0) : 0);
+          /* A parità vince chi ha la cache analisi. */
+          if (tRec > tPrev ||
+              (tRec === tPrev && rec.analysisCache && !prev.analysisCache)) {
+            byId[rec.id] = rec;
+          }
+        });
+      });
+      out[f] = order.map(function (id) { return byId[id]; });
+    });
+    return sanitizeHeavy(out);
+  }
+
+  /* Scrittura pesanti in IndexedDB, serializzata e coalescente.
+   * Su quota piena: sfratta TUTTE le cache analisi (rigenerabili) e
+   * riprova una volta; se fallisce ancora avvisa via handler e
+   * lastSaveInfo, senza mai cancellare partite in silenzio. */
+  function writeHeavyNow(state) {
+    var adapter = getIdbAdapter();
+    if (!adapter) return Promise.reject(new Error('IndexedDB non disponibile'));
+    var heavy = sanitizeHeavy(extractHeavy(state));
+    var payload = { v: 1, savedAt: Date.now(), counts: heavyCounts(heavy), data: heavy };
+    return adapter.put(IDB_HEAVY_KEY, payload).then(function () {
+      lastHeavySig = heavySignature(state);
+      return { ok: true, droppedCache: 0 };
+    }).catch(function (e) {
+      if (!isQuotaError(e)) throw e;
+      var dropped = 0;
+      (state.games || []).forEach(function (g) {
+        if (g && g.analysisCache) { delete g.analysisCache; dropped++; }
+      });
+      if (!dropped) throw e;
+      var retry = sanitizeHeavy(extractHeavy(state));
+      return adapter.put(IDB_HEAVY_KEY, {
+        v: 1, savedAt: Date.now(), counts: heavyCounts(retry), data: retry
+      }).then(function () {
+        lastHeavySig = heavySignature(state);
+        var info = Object.assign({ ok: true, trimmed: true }, noDropped(), {
+          droppedCache: dropped, droppedAnalysisCaches: dropped,
+          reason: 'quota-indexeddb', storage: 'indexeddb', at: Date.now()
+        });
+        lastSaveInfo = info;
+        if (heavyErrorHandler) {
+          try { heavyErrorHandler(info); } catch (e2) {}
+        }
+        return { ok: true, droppedCache: dropped };
+      });
+    });
+  }
+
+  function queueHeavyWrite(state, immediate) {
+    heavyPendingState = state;
+    if (heavyQueueTimer) { clearTimeout(heavyQueueTimer); heavyQueueTimer = null; }
+    var run = function () {
+      heavyQueueTimer = null;
+      var s = heavyPendingState;
+      heavyPendingState = null;
+      if (!s) return heavyWriteChain;
+      heavyWriteChain = heavyWriteChain.then(function () {
+        return writeHeavyNow(s);
+      }).catch(function (e) {
+        lastError = e;
+        var info = Object.assign({ ok: false, trimmed: false }, noDropped(), {
+          reason: isQuotaError(e) ? 'quota-indexeddb' : 'indexeddb-error',
+          storage: 'indexeddb', at: Date.now()
+        });
+        lastSaveInfo = info;
+        if (heavyErrorHandler) {
+          try { heavyErrorHandler(info); } catch (e2) {}
+        }
+        return { ok: false, droppedCache: 0 };
+      });
+      return heavyWriteChain;
+    };
+    if (immediate) return run();
+    if (typeof setTimeout === 'function') {
+      heavyQueueTimer = setTimeout(run, 800);
+      if (heavyQueueTimer && typeof heavyQueueTimer.unref === 'function') {
+        heavyQueueTimer.unref();
+      }
+    } else {
+      run();
+    }
+    return heavyWriteChain;
+  }
+
+  /* Forza la scrittura pesanti pendente (pagehide, riparazione, reset).
+   * Ritorna una Promise che si risolve sempre (mai reject). */
+  function flushHeavy() {
+    if (heavyPendingState) return queueHeavyWrite(heavyPendingState, true);
+    return heavyWriteChain;
+  }
+
+  /* Idratazione + migrazione. Da chiamare una volta all'avvio con lo
+   * stato di load(): ricarica i pesanti da IndexedDB oppure migra
+   * quelli vecchi da localStorage. Si risolve sempre con un esito
+   * {mode:'indexeddb'|'localstorage', migrated, counts, error} e non
+   * lancia mai: in caso di guasto lo stato resta com'era (dati in
+   * memoria/localStorage) e i save restano sul fallback pieno. */
+  function hydrate(state) {
+    var adapter = getIdbAdapter();
+    var legacy = extractHeavy(state);
+    var hasLegacy = legacyHeavyInLs && !heavyIsEmpty(legacy);
+    if (!adapter) {
+      idbMode = 'unavailable';
+      migrationInfo = { mode: 'localstorage', migrated: false,
+        counts: heavyCounts(legacy), error: 'indexeddb-assente' };
+      return Promise.resolve(migrationInfo);
+    }
+    return adapter.get(IDB_HEAVY_KEY).then(function (stored) {
+      var storedHeavy = (stored && isPlainObject(stored.data))
+        ? sanitizeHeavy(stored.data) : null;
+      var finalHeavy;
+      var migrated = false;
+      if (storedHeavy && hasLegacy) {
+        /* Entrambe le copie: migrazione interrotta o salvataggio
+         * vecchio sopra uno nuovo. Unione, niente si perde. */
+        finalHeavy = mergeHeavy(storedHeavy, legacy);
+        migrated = true;
+      } else if (storedHeavy) {
+        finalHeavy = storedHeavy;
+      } else if (hasLegacy) {
+        finalHeavy = sanitizeHeavy(legacy);
+        migrated = true;
+      } else {
+        finalHeavy = sanitizeHeavy({});
+      }
+      var needsWrite = migrated || !storedHeavy;
+      var chain = Promise.resolve();
+      if (migrated) {
+        /* Backup pre-migrazione: copia grezza di localStorage dentro
+         * IndexedDB prima di alleggerirlo. Best effort ma tentato
+         * sempre; localStorage resta intatto finché la scrittura
+         * pesanti non è verificata rileggendola. */
+        chain = chain.then(function () {
+          var raw = null;
+          try { raw = storageGet(); } catch (e) {}
+          return adapter.put(IDB_BACKUP_KEY, {
+            at: Date.now(), counts: heavyCounts(finalHeavy), raw: raw
+          }).catch(function () { /* backup best effort */ });
+        });
+      }
+      if (needsWrite) {
+        chain = chain.then(function () {
+          return adapter.put(IDB_HEAVY_KEY, {
+            v: 1, savedAt: Date.now(),
+            counts: heavyCounts(finalHeavy), data: finalHeavy
+          });
+        }).then(function () {
+          return adapter.get(IDB_HEAVY_KEY);
+        }).then(function (verify) {
+          var ok = verify && isPlainObject(verify.data) &&
+            HEAVY_FIELDS.every(function (f) {
+              return Array.isArray(verify.data[f]) &&
+                verify.data[f].length === finalHeavy[f].length;
+            });
+          if (!ok) throw new Error('Verifica migrazione IndexedDB fallita');
+        });
+      }
+      return chain.then(function () {
+        /* Se hydrate è arrivato tardi (timeout UI) e nel frattempo
+         * l'utente ha già salvato partite nuove sul fallback, unisci
+         * invece di sovrascrivere: niente si perde in nessuna corsa. */
+        var current = extractHeavy(state);
+        var mergedLate = false;
+        if (!heavyIsEmpty(current)) {
+          var union = mergeHeavy(finalHeavy, current);
+          mergedLate = HEAVY_FIELDS.some(function (f) {
+            return union[f].length !== finalHeavy[f].length;
+          });
+          finalHeavy = union;
+        }
+        HEAVY_FIELDS.forEach(function (f) { state[f] = finalHeavy[f]; });
+        idbMode = 'idb';
+        legacyHeavyInLs = false;
+        heavyExpectedInIdb = true;
+        lastHeavySig = heavySignature(state);
+        /* Solo ora localStorage può alleggerirsi: i pesanti sono
+         * verificati in IndexedDB. Se questa scrittura fallisce, il
+         * vecchio blob pieno resta e la prossima hydrate riunisce. */
+        try { storageSet(serializeLight(state)); } catch (e) { lastError = e; }
+        if (mergedLate) queueHeavyWrite(state, true);
+        migrationInfo = { mode: 'indexeddb', migrated: migrated,
+          counts: heavyCounts(finalHeavy),
+          expectedCounts: expectedHeavyCounts, error: null };
+        return migrationInfo;
+      });
+    }).catch(function (e) {
+      /* IndexedDB bloccato/guasto/quota: fallback onesto. Lo stato in
+       * memoria conserva i dati di load(); i save tornano al blob
+       * pieno localStorage con sfratto LRU cache. */
+      idbMode = 'unavailable';
+      lastError = e;
+      migrationInfo = { mode: 'localstorage', migrated: false,
+        counts: heavyCounts(legacy),
+        error: String((e && e.message) || e || 'indexeddb-error') };
+      return migrationInfo;
+    });
+  }
+
   function isQuotaError(e) {
     return !!e && (e.name === 'QuotaExceededError' ||
       e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014);
@@ -889,11 +1323,67 @@
   }
 
   function writeNow(state) {
+    /* Sfratto LRU cache oltre tetto, in entrambi i modi: allinea la
+     * memoria e viene riportato in lastSaveInfo (mai silenzioso). */
+    var prunedCache = pruneAnalysisCaches(state);
+    if (idbMode === 'idb') {
+      /* Leggeri sincroni in localStorage, pesanti async in IndexedDB
+       * solo se cambiati (impronta). Un errore pesanti arriva via
+       * onHeavyError/lastSaveInfo, non come crash del save. */
+      try {
+        storageSet(serializeLight(state));
+        lastError = null;
+        var sig = heavySignature(state);
+        var heavyPending = sig !== lastHeavySig;
+        if (heavyPending) queueHeavyWrite(state, false);
+        lastSaveInfo = Object.assign(
+          { ok: true, trimmed: prunedCache > 0 }, noDropped(), {
+            droppedCache: prunedCache,
+            droppedAnalysisCaches: prunedCache,
+            reason: prunedCache > 0 ? 'cache-lru' : null,
+            storage: 'indexeddb', heavyPending: heavyPending,
+            at: Date.now()
+          });
+        return true;
+      } catch (e) {
+        lastError = e;
+        lastSaveInfo = Object.assign({ ok: false, trimmed: false },
+          noDropped(), { reason: isQuotaError(e) ? 'quota' : 'error',
+            storage: 'indexeddb', at: Date.now() });
+        return false;
+      }
+    }
     try {
-      storageSet(serialize(state));
+      var payload = serialize(state);
+      if (payload.length > LS_SOFT_LIMIT_CHARS) {
+        /* Fallback senza IndexedDB: sfratta le cache più vecchie
+         * finché il blob rientra, invece di perdere partite in quota. */
+        var stripped = 0;
+        var cachedGames = (state.games || []).filter(function (g) {
+          return g && g.analysisCache;
+        }).sort(function (a, b) {
+          return num(a.analysisCache.at, 0) - num(b.analysisCache.at, 0);
+        });
+        for (var ci = 0; ci < cachedGames.length &&
+             payload.length > LS_SOFT_LIMIT_CHARS; ci++) {
+          delete cachedGames[ci].analysisCache;
+          stripped++;
+          if (ci % 10 === 9 || ci === cachedGames.length - 1) {
+            payload = serialize(state);
+          }
+        }
+        if (stripped) payload = serialize(state);
+        prunedCache += stripped;
+      }
+      storageSet(payload);
       lastError = null;
-      lastSaveInfo = Object.assign({ ok: true, trimmed: false },
-        noDropped(), { reason: null, at: Date.now() });
+      lastSaveInfo = Object.assign(
+        { ok: true, trimmed: prunedCache > 0 }, noDropped(), {
+          droppedCache: prunedCache,
+          droppedAnalysisCaches: prunedCache,
+          reason: prunedCache > 0 ? 'cache-lru' : null,
+          storage: 'localstorage', at: Date.now()
+        });
       return true;
     } catch (e) {
       lastError = e;
@@ -1047,11 +1537,24 @@
   function clear() {
     if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
     pendingState = null;
+    heavyPendingState = null;
+    if (heavyQueueTimer) { clearTimeout(heavyQueueTimer); heavyQueueTimer = null; }
     try {
       storageRemove();
       storageRemove(CORRUPT_KEY); // azzeramento esplicito: via anche il backup corrotto
       recoveredFlag = false;
       lastSaveInfo = null;
+      lastHeavySig = null;
+      /* Azzeramento esplicito dell'utente: via anche pesanti e backup
+       * pre-migrazione da IndexedDB (async, best effort con catena). */
+      var adapter = getIdbAdapter();
+      if (adapter) {
+        heavyWriteChain = heavyWriteChain.then(function () {
+          return adapter.del(IDB_HEAVY_KEY);
+        }).then(function () {
+          return adapter.del(IDB_BACKUP_KEY);
+        }).catch(function (e) { lastError = e; });
+      }
       return true;
     } catch (e) { lastError = e; return false; }
   }
@@ -1363,6 +1866,19 @@
     VERSION: VERSION,
     INTERVALS: INTERVALS.slice(),
     load: load,
+    /* Idratazione/migrazione IndexedDB all'avvio (Promise, mai reject). */
+    hydrate: hydrate,
+    flushHeavy: flushHeavy,
+    storageMode: function () {
+      return idbMode === 'idb' ? 'indexeddb'
+        : idbMode === 'unavailable' ? 'localstorage' : 'unknown';
+    },
+    migrationInfo: function () {
+      return migrationInfo ? clone(migrationInfo) : null;
+    },
+    onHeavyError: function (fn) {
+      heavyErrorHandler = (typeof fn === 'function') ? fn : null;
+    },
     save: save,
     flush: flush,
     clear: clear,
@@ -1390,7 +1906,24 @@
     sanitize: sanitize,
     isPersistent: function () { return !!backend; },
     // Solo per i test: inietta un backend compatibile con localStorage.
-    _setStorageForTests: function (fake) { backend = fake || null; }
+    _setStorageForTests: function (fake) { backend = fake || null; },
+    /* Solo per i test: adapter IndexedDB finto {get,put,del} (o null
+     * per simulare IndexedDB assente) e reset dello stato idbMode. */
+    _setIdbAdapterForTests: function (adapter) {
+      idbAdapter = adapter || null;
+      idbAdapterInjected = true;
+      idbMode = 'unknown';
+      lastHeavySig = null;
+      heavyPendingState = null;
+      migrationInfo = null;
+    },
+    _heavyForTests: {
+      extractHeavy: extractHeavy, mergeHeavy: mergeHeavy,
+      pruneAnalysisCaches: pruneAnalysisCaches,
+      heavySignature: heavySignature,
+      MAX_ANALYSIS_CACHES: MAX_ANALYSIS_CACHES,
+      LS_SOFT_LIMIT_CHARS: LS_SOFT_LIMIT_CHARS
+    }
   };
 
   if (typeof module !== 'undefined' && module.exports) {

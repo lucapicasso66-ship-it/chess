@@ -469,10 +469,20 @@ function save(immediate) {
 /* Hook della partita in corso: allinea l'orologio (tempo trascorso
    dall'ultima mossa) allo stato prima del salvataggio su chiusura. */
 var activeClockFlush = null;
-function flushSave() {
+function flushSave(force) {
   var clockChanged = false;
   if (activeClockFlush) { try { clockChanged = !!activeClockFlush(); } catch (e) {} }
-  if (saveTimer || clockChanged) { clearTimeout(saveTimer); saveTimer = null; persistNow(); }
+  /* Sempre, non solo con timer pendente: i leggeri vanno in
+   * localStorage subito e la coda pesanti IndexedDB viene forzata,
+   * così chiusura/riparazione/aggiornamento non perdono l'ultima
+   * partita o analisi. */
+  if (force === true || saveTimer || clockChanged) {
+    clearTimeout(saveTimer); saveTimer = null;
+    persistNow();
+  }
+  try {
+    if (CC.store && CC.store.flushHeavy) CC.store.flushHeavy();
+  } catch (e) {}
 }
 function settings() { return state.settings || (state.settings = fallbackDefault().settings); }
 function boardThemeName() {
@@ -1083,7 +1093,7 @@ function renderSwDiagnostics() {
     '<p class="muted small">Gli aggiornamenti non cancellano partite, progressi o backup: ' +
     'i dati restano sul telefono. Se una partita è in corso, l’aggiornamento aspetta la fine.</p>' +
     '<p class="muted small">🔧 Ripara Stockfish cancella solo le cache dell’app ' +
-    '(non il modello Maia, non partite/progressi in localStorage), forza il controllo ' +
+    '(non il modello Maia, non partite/progressi nell’archivio del telefono), forza il controllo ' +
     'aggiornamenti e ricarica: serve se resta “motore di riserva”. Richiede connessione.</p>';
   var btn = $('#pg-sw-check', el);
   if (btn) btn.onclick = function () {
@@ -1110,8 +1120,8 @@ function renderSwDiagnostics() {
     repairBtn.disabled = true;
     repairBtn.textContent = '🔧 Riparazione in corso…';
     /* Dati prima di tutto: salva e svuota la coda di scrittura;
-       localStorage NON viene cancellato dalla riparazione. */
-    try { flushSave(); } catch (e) {}
+       localStorage e archivio partite (IndexedDB) NON vengono cancellati dalla riparazione. */
+    try { flushSave(true); } catch (e) {}
     try { save(true); } catch (e) {}
     var repair = (CC.engine && CC.engine.repairStockfish)
       ? CC.engine.repairStockfish()
@@ -1129,7 +1139,7 @@ function renderSwDiagnostics() {
         ]);
       })
       .then(function () {
-        try { flushSave(); } catch (e) {}
+        try { flushSave(true); } catch (e) {}
         location.reload();
       });
   };
@@ -7034,6 +7044,18 @@ function requestPersistentStorage() {
 }
 function storageInfoText() {
   var bits = [];
+  try {
+    var mode = CC.store && CC.store.storageMode ? CC.store.storageMode() : null;
+    if (mode === 'indexeddb') {
+      bits.push('partite e analisi nell’archivio grande (IndexedDB): ' +
+        (Array.isArray(state.games) ? state.games.length : 0) +
+        ' partite in cronologia, tetto 500');
+    } else if (mode === 'localstorage') {
+      bits.push('archivio grande non disponibile: dati nel piccolo archivio ' +
+        'del browser, le analisi salvate più vecchie vengono sfrattate ' +
+        'automaticamente quando lo spazio finisce');
+    }
+  } catch (e) {}
   if (storagePersisted === true) bits.push('archiviazione persistente attiva ✓');
   else if (storagePersisted === false) bits.push('archiviazione non persistente: il browser potrebbe cancellare i dati, esporta backup regolari');
   if (storageEstimate && isFinite(storageEstimate.usage)) {
@@ -7078,9 +7100,9 @@ function init() {
     };
     tryEngineInit(0);
   } else if (status) status.textContent = 'motore di riserva';
-  window.addEventListener('pagehide', flushSave);
+  window.addEventListener('pagehide', function () { flushSave(true); });
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'hidden') flushSave();
+    if (document.visibilityState === 'hidden') flushSave(true);
     else if (document.visibilityState === 'visible' && swUpdateManager)
       swUpdateManager.onVisible();
   });
@@ -7103,12 +7125,59 @@ function init() {
   });
   var friendPayload = friendHashPayload();
   var liveCode0 = liveHashCode();
-  if (friendPayload) {
-    lastFriendHash = location.hash;
-    go('amico', { payload: friendPayload });
-  } else if (liveCode0) go('live', { code: liveCode0 });
-  else go('oggi');
-  setTimeout(warnNotPersistent, 600);
+  function firstScreen() {
+    if (friendPayload) {
+      lastFriendHash = location.hash;
+      go('amico', { payload: friendPayload });
+    } else if (liveCode0) go('live', { code: liveCode0 });
+    else go('oggi');
+    setTimeout(warnNotPersistent, 600);
+  }
+  /* Idratazione IndexedDB (cronologia/cache analisi) PRIMA della prima
+   * schermata: altrimenti Progressi mostrerebbe zero partite e un
+   * save precoce potrebbe sovrascrivere i pesanti con liste vuote.
+   * Timeout di sicurezza: se IndexedDB è appeso, si parte comunque
+   * con lo stato localStorage e i save restano sul fallback pieno
+   * finché hydrate non si risolve. */
+  if (CC.store && CC.store.onHeavyError) {
+    CC.store.onHeavyError(function (info) {
+      if (info && info.ok && info.droppedCache) {
+        toast('Spazio pieno: ho cancellato ' + info.droppedCache +
+          ' analisi salvate (cache, rigenerabili). Le partite sono salve. ' +
+          'Esporta un backup da Progressi.', 8000);
+      } else if (info && !info.ok) {
+        toast('Salvataggio partite non riuscito (spazio pieno?): ' +
+          'esporta subito un backup da Progressi.', 8000);
+      }
+    });
+  }
+  if (CC.store && CC.store.hydrate) {
+    var view0 = $('#view');
+    if (view0) view0.innerHTML = '<div class="card"><p><span class="spin"></span> Carico partite e progressi…</p></div>';
+    var started = false;
+    var startOnce = function () { if (!started) { started = true; firstScreen(); } };
+    setTimeout(startOnce, 4000);
+    Promise.resolve(CC.store.hydrate(state)).then(function (info) {
+      state = repairState(state);
+      if (info && info.migrated) {
+        toast('Dati spostati nell’archivio grande del telefono: ' +
+          ((info.counts && info.counts.games) || 0) +
+          ' partite in cronologia, niente perso ✓', 6000);
+      } else if (info && info.mode === 'localstorage' &&
+                 info.expectedCounts && info.expectedCounts.games > 0) {
+        toast('Archivio grande non accessibile: partite temporaneamente ' +
+          'non visibili, non cancellare i dati del sito ed esporta un backup.', 9000);
+      } else if (info && info.expectedCounts &&
+                 info.expectedCounts.games > 0 &&
+                 (!info.counts || info.counts.games === 0)) {
+        toast('Attenzione: la cronologia risulta vuota ma era attese ' +
+          info.expectedCounts.games + ' partite. Esporta un backup e non azzerare i dati.', 9000);
+      }
+      startOnce();
+    }).catch(function () { startOnce(); });
+  } else {
+    firstScreen();
+  }
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
 else init();

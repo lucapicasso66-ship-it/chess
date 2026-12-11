@@ -1,6 +1,6 @@
 /* Scacchi Coach — service worker
  * Offline completo dopo la prima installazione: tutte le risorse essenziali
- * sono precaricate in cache. I dati dell'utente stanno in localStorage,
+ * sono precaricate in cache. I dati dell'utente stanno in localStorage/IndexedDB,
  * separati dalla cache: aggiornare o svuotare la cache non li cancella.
  *
  * APP_VERSION qui sotto è riscritta automaticamente da
@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+1f2722146d6e';
+var APP_VERSION = '1.0.0+fee19d34d033';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 

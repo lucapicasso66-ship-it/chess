@@ -2385,7 +2385,8 @@
   }
 
   /* Riparazione manuale (pulsante Progressi): ferma il motore,
-     cancella TUTTE le cache app (mai Maia, mai localStorage),
+     cancella TUTTE le cache app (mai Maia, mai localStorage,
+     mai l'archivio partite IndexedDB),
      azzera guasti/backoff. La UI poi forza update SW e ricarica:
      al riavvio asset e WASM arrivano freschi dalla rete. */
   async function repairStockfish() {
