@@ -574,22 +574,496 @@ function engineErrorText(err) {
   };
   return kinds[err.kind] || err.message || 'Stockfish non disponibile';
 }
+var swAppVersion = null;
 function updateEngineLabel(kind) {
   var status = $('#engine-status');
   if (!status) return;
   if (!kind && CC.engine && CC.engine.lastEngine) kind = CC.engine.lastEngine();
-  if (!kind) return;
+  var versionNote = swAppVersion ? ' Versione app ' + swAppVersion + '.' : '';
+  if (!kind) {
+    if (versionNote) status.title = 'Motore in verifica.' + versionNote;
+    return;
+  }
   status.textContent = kind === 'stockfish' ? 'Stockfish attivo ✓' : 'motore di riserva';
   if (kind === 'stockfish') {
-    status.title = 'Stockfish è attivo e ha calcolato l’ultima ricerca.';
+    status.title = 'Stockfish è attivo e ha calcolato l’ultima ricerca.' + versionNote;
   } else {
     var err = CC.engine && CC.engine.lastEngineError ? CC.engine.lastEngineError() : null;
     status.title = 'Motore di riserva attivo' + (err ? ': ' + engineErrorText(err) : '') +
-      '. Stockfish verrà riprovato automaticamente.';
+      '. Stockfish verrà riprovato automaticamente.' + versionNote;
   }
 }
 function syncEngineLabel() {
   if (CC.engine && CC.engine.lastEngine) updateEngineLabel(CC.engine.lastEngine());
+}
+
+/* ---------- aggiornamenti service worker ----------
+   Il SW serve tutto cache-first per evitare skew index/asset: senza un
+   flusso esplicito, però, una nuova versione può restare "waiting" a
+   lungo (profilo vecchio bloccato su motore di riserva, profilo nuovo
+   ok). Qui forziamo controlli freschi di sw.js, applichiamo subito se
+   non c'è una partita attiva e rimandiamo in modo esplicito se c'è.
+   localStorage (partite/progressi) non viene toccato dal reload. */
+var liveGameActive = false;
+function createServiceWorkerUpdateManager(deps) {
+  deps = deps || {};
+  var nav = deps.navigatorObj || (typeof navigator !== 'undefined' ? navigator : null);
+  var loc = deps.locationObj || (typeof location !== 'undefined' ? location : null);
+  var sessionStore = deps.sessionStorageObj ||
+    (typeof sessionStorage !== 'undefined' ? sessionStorage : null);
+  var localStore = deps.localStorageObj ||
+    (typeof localStorage !== 'undefined' ? localStorage : null);
+  var toastFn = deps.toast || function () {};
+  var hasActiveGame = deps.hasActiveGame || function () { return false; };
+  var flushFn = deps.flushSave || function () {};
+  var saveFn = deps.save || function () {};
+  var onStatus = deps.onStatus || function () {};
+  var reloadFn = deps.reload || function () {
+    if (loc && loc.reload) loc.reload();
+  };
+  var fetchFn = deps.fetchFn ||
+    (typeof fetch !== 'undefined' ? fetch : null);
+  var MessageChannelCtor = deps.MessageChannelCtor ||
+    (typeof MessageChannel !== 'undefined' ? MessageChannel : null);
+  var nowFn = deps.now || function () { return Date.now(); };
+  var setTimeoutFn = deps.setTimeoutFn || setTimeout;
+  var clearTimeoutFn = deps.clearTimeoutFn || clearTimeout;
+  var throttleMs = deps.throttleMs == null ? 30000 : deps.throttleMs;
+
+  var RELOAD_GUARD_KEY = 'scacchi-coach-sw-reload-once';
+  var PENDING_KEY = 'scacchi-coach-sw-update-pending';
+
+  var registration = null;
+  var waitingWorker = null;
+  var installingWorker = null;
+  var currentVersion = null;
+  var waitingVersion = null;
+  var statusCode = 'idle';
+  var statusText = 'Verifica aggiornamenti…';
+  var started = false;
+  var applying = false;
+  var reloading = false;
+  var pendingReload = false;
+  var lastCheckAt = 0;
+  var checkPromise = null;
+  var deferredToastShown = false;
+  var blockedToastShown = false;
+  var afterGameToastShown = false;
+  var afterGameTimer = null;
+  var applyFallbackTimer = null;
+  var settledCheckDone = false;
+
+  function storageGet(store, key) {
+    try { return store ? store.getItem(key) : null; } catch (e) { return null; }
+  }
+  function storageSet(store, key, value) {
+    try { if (store) store.setItem(key, String(value)); } catch (e) {}
+  }
+  function storageRemove(store, key) {
+    try { if (store) store.removeItem(key); } catch (e) {}
+  }
+  function snapshot() {
+    return {
+      status: statusCode,
+      statusText: statusText,
+      currentVersion: currentVersion,
+      waitingVersion: waitingVersion,
+      hasWaiting: !!waitingWorker,
+      pendingReload: pendingReload,
+      applying: applying,
+      registration: registration
+    };
+  }
+  function setStatus(code, text) {
+    statusCode = code;
+    statusText = text;
+    try { onStatus(snapshot()); } catch (e) {}
+  }
+  function supported() {
+    return !!(nav && nav.serviceWorker && loc &&
+      (loc.protocol === 'http:' || loc.protocol === 'https:'));
+  }
+  function controller() {
+    return nav && nav.serviceWorker ? nav.serviceWorker.controller : null;
+  }
+  function queryVersion(worker) {
+    if (!worker || !worker.postMessage || !MessageChannelCtor)
+      return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var done = false;
+      var channel;
+      try { channel = new MessageChannelCtor(); }
+      catch (e) { resolve(null); return; }
+      var timer = setTimeoutFn(function () {
+        if (!done) { done = true; resolve(null); }
+      }, 900);
+      channel.port1.onmessage = function (event) {
+        if (done) return;
+        done = true;
+        clearTimeoutFn(timer);
+        var data = event && event.data;
+        resolve(data && data.type === 'APP_VERSION' && data.version
+          ? String(data.version) : null);
+      };
+      try {
+        worker.postMessage({ type: 'GET_VERSION' }, [channel.port2]);
+      } catch (e) {
+        if (!done) { done = true; clearTimeoutFn(timer); resolve(null); }
+      }
+    });
+  }
+  function versionFromPrecacheStatus() {
+    /* Le versioni vecchie del SW non rispondono a GET_VERSION, ma
+       servono precache-status.json dalla propria cache: è la versione
+       realmente attiva in quel profilo. */
+    if (!fetchFn || !controller()) return Promise.resolve(null);
+    return Promise.resolve()
+      .then(function () { return fetchFn('precache-status.json', { cache: 'no-store' }); })
+      .then(function (r) { return r && r.ok ? r.json() : null; })
+      .then(function (j) { return j && j.version ? String(j.version) : null; })
+      .catch(function () { return null; });
+  }
+  function refreshVersions() {
+    var jobs = [];
+    var active = controller() || (registration && registration.active);
+    if (active) {
+      jobs.push(queryVersion(active).then(function (v) {
+        if (v) { currentVersion = v; setStatus(statusCode, statusText); return v; }
+        return versionFromPrecacheStatus().then(function (fallback) {
+          if (fallback) { currentVersion = fallback; setStatus(statusCode, statusText); }
+          return fallback;
+        });
+      }));
+    }
+    if (waitingWorker) {
+      jobs.push(queryVersion(waitingWorker).then(function (v) {
+        if (v) { waitingVersion = v; setStatus(statusCode, statusText); }
+        return v;
+      }));
+    }
+    return Promise.all(jobs);
+  }
+  function clearPendingAndGuardIfSettled() {
+    /* Solo dopo un controllo completato: prima, un waiting non ancora
+       esposto dalla registration non deve far perdere il guard anti-loop. */
+    if (!settledCheckDone) return;
+    if (waitingWorker || installingWorker || pendingReload || applying) return;
+    storageRemove(localStore, PENDING_KEY);
+    storageRemove(sessionStore, RELOAD_GUARD_KEY);
+    deferredToastShown = false;
+    blockedToastShown = false;
+  }
+  function inspectRegistration() {
+    if (!registration) return;
+    if (registration.waiting && controller()) {
+      handleWaiting(registration.waiting, false);
+      return;
+    }
+    if (registration.installing) {
+      watchInstalling(registration.installing);
+      setStatus('installing', 'Aggiornamento in download…');
+      return;
+    }
+    if (!pendingReload && !applying)
+      setStatus('current', 'Nessun aggiornamento in attesa.');
+    clearPendingAndGuardIfSettled();
+    refreshVersions();
+  }
+  function watchInstalling(worker) {
+    if (!worker || installingWorker === worker) return;
+    installingWorker = worker;
+    if (worker.addEventListener) {
+      worker.addEventListener('statechange', function () {
+        if (worker.state === 'installed') {
+          installingWorker = null;
+          if (controller()) handleWaiting(registration && registration.waiting || worker, false);
+          else {
+            setStatus('installed', 'App pronta anche offline.');
+            clearPendingAndGuardIfSettled();
+            refreshVersions();
+          }
+        } else if (worker.state === 'redundant') {
+          installingWorker = null;
+          if (!waitingWorker && !pendingReload)
+            setStatus('current', 'Nessun aggiornamento in attesa.');
+        }
+      });
+    }
+  }
+  function deferForGame() {
+    afterGameToastShown = false;
+    storageSet(localStore, PENDING_KEY, nowFn());
+    setStatus('deferred-game',
+      'Aggiornamento pronto: verrà applicato a fine partita/analisi o alla prossima apertura.');
+    if (!deferredToastShown) {
+      deferredToastShown = true;
+      toastFn('Aggiornamento pronto: non interrompo la partita. ' +
+        'Verrà applicato a fine partita/analisi o alla prossima apertura; ' +
+        'puoi controllarlo da Progressi.', 8000);
+    }
+    return false;
+  }
+  function reloadOnce() {
+    if (reloading) return false;
+    reloading = true;
+    storageRemove(localStore, PENDING_KEY);
+    try { flushFn(); } catch (e) {}
+    try { saveFn(true); } catch (e) {}
+    setStatus('reloading', 'Aggiornamento applicato: ricarico l’app…');
+    reloadFn();
+    return true;
+  }
+  function applyWaiting(manual) {
+    if (pendingReload && !waitingWorker) {
+      if (hasActiveGame()) return deferForGame();
+      storageSet(sessionStore, RELOAD_GUARD_KEY, nowFn());
+      return reloadOnce();
+    }
+    if (!waitingWorker) return false;
+    if (applying || reloading) return true;
+    if (hasActiveGame()) return deferForGame();
+    if (!manual && storageGet(sessionStore, RELOAD_GUARD_KEY)) {
+      setStatus('blocked-loop',
+        'Aggiornamento pronto ma non ricarico di nuovo in automatico: ' +
+        'applicalo da Progressi.');
+      if (!blockedToastShown) {
+        blockedToastShown = true;
+        toastFn('Aggiornamento pronto: per evitare ricariche ripetute, ' +
+          'applicalo da Progressi → Versione e aggiornamenti.', 8000);
+      }
+      return false;
+    }
+    applying = true;
+    storageSet(sessionStore, RELOAD_GUARD_KEY, nowFn());
+    storageRemove(localStore, PENDING_KEY);
+    setStatus('applying', 'Applico l’aggiornamento…');
+    try { flushFn(); } catch (e) {}
+    try { saveFn(true); } catch (e) {}
+    try { waitingWorker.postMessage({ type: 'SKIP_WAITING' }); }
+    catch (e) {
+      applying = false;
+      setStatus('error', 'Aggiornamento non applicato: riprova da Progressi.');
+      return false;
+    }
+    /* controllerchange è il segnale normale. Se non arriva (worker già
+       attivo, browser lento), una sola ricarica di ripiego: il guard in
+       sessionStorage impedisce il loop se la versione resta waiting. */
+    if (applyFallbackTimer) clearTimeoutFn(applyFallbackTimer);
+    applyFallbackTimer = setTimeoutFn(function () {
+      if (applying && !reloading) reloadOnce();
+    }, 8000);
+    return true;
+  }
+  function handleWaiting(worker, manual) {
+    if (!worker) return false;
+    waitingWorker = worker;
+    pendingReload = false;
+    refreshVersions();
+    if (!controller()) {
+      setStatus('installed', 'App pronta anche offline.');
+      return false;
+    }
+    setStatus('waiting', 'Aggiornamento pronto.');
+    return applyWaiting(!!manual);
+  }
+  function maybeApply(reason) {
+    if (waitingWorker) return handleWaiting(waitingWorker, false);
+    if (pendingReload) return applyWaiting(false);
+    return false;
+  }
+  function cancelScheduledAfterGame() {
+    if (afterGameTimer) clearTimeoutFn(afterGameTimer);
+    afterGameTimer = null;
+  }
+  function scheduleAfterGame() {
+    if (!waitingWorker && !pendingReload) return false;
+    if (afterGameTimer) clearTimeoutFn(afterGameTimer);
+    if (!afterGameToastShown) {
+      afterGameToastShown = true;
+      toastFn('Partita finita: applico l’aggiornamento tra pochi secondi. ' +
+        'Inizia subito una rivincita o l’analisi per rimandarlo.', 8000);
+    }
+    afterGameTimer = setTimeoutFn(function () {
+      afterGameTimer = null;
+      /* Se nel frattempo è partita una rivincita, hasActiveGame()
+         rimanda di nuovo senza interromperla. */
+      maybeApply('after-game');
+    }, deps.afterGameDelayMs == null ? 8000 : deps.afterGameDelayMs);
+    return true;
+  }
+  function check(force) {
+    if (!supported()) {
+      setStatus('unsupported', 'Aggiornamenti offline non disponibili in questo browser.');
+      return Promise.resolve(snapshot());
+    }
+    if (!registration) return Promise.resolve(snapshot());
+    var t = nowFn();
+    if (!force && t - lastCheckAt < throttleMs)
+      return checkPromise || Promise.resolve(snapshot());
+    if (checkPromise && !force) return checkPromise;
+    lastCheckAt = t;
+    setStatus(waitingWorker ? 'waiting' : 'checking',
+      waitingWorker ? 'Aggiornamento pronto.' : 'Controllo aggiornamenti…');
+    var p;
+    try { p = registration.update(); }
+    catch (e) { p = Promise.reject(e); }
+    checkPromise = Promise.resolve(p).then(function () {
+      checkPromise = null;
+      settledCheckDone = true;
+      inspectRegistration();
+      return refreshVersions().then(function () { return snapshot(); });
+    }).catch(function () {
+      checkPromise = null;
+      if (!waitingWorker && !pendingReload)
+        setStatus('check-failed',
+          'Controllo aggiornamenti non riuscito (rete assente?): riprovo alla prossima apertura.');
+      return snapshot();
+    });
+    return checkPromise;
+  }
+  function onControllerChange() {
+    if (reloading) return;
+    var wasApplying = applying;
+    applying = false;
+    if (applyFallbackTimer) { clearTimeoutFn(applyFallbackTimer); applyFallbackTimer = null; }
+    waitingWorker = null;
+    waitingVersion = null;
+    refreshVersions();
+    if (hasActiveGame() && !wasApplying) {
+      /* Un altro tab ha attivato la nuova versione: questa pagina ha
+         ancora il codice vecchio, ma non ricarichiamo a metà partita. */
+      pendingReload = true;
+      deferForGame();
+      return;
+    }
+    if (!storageGet(sessionStore, RELOAD_GUARD_KEY))
+      storageSet(sessionStore, RELOAD_GUARD_KEY, nowFn());
+    reloadOnce();
+  }
+  function start() {
+    if (started) return Promise.resolve(snapshot());
+    started = true;
+    if (!supported()) {
+      setStatus('unsupported', 'Aggiornamenti offline non disponibili in questo browser.');
+      return Promise.resolve(snapshot());
+    }
+    if (nav.serviceWorker.addEventListener)
+      nav.serviceWorker.addEventListener('controllerchange', onControllerChange);
+    setStatus('checking', 'Controllo aggiornamenti…');
+    var registerPromise;
+    try {
+      /* updateViaCache:'none': sw.js non deve arrivare dalla HTTP cache,
+         altrimenti il profilo vecchio continua a vedere il vecchio SW. */
+      registerPromise = nav.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+    } catch (e) {
+      registerPromise = Promise.reject(e);
+    }
+    return Promise.resolve(registerPromise).then(function (reg) {
+      registration = reg;
+      if (reg && reg.addEventListener) {
+        reg.addEventListener('updatefound', function () {
+          if (reg.installing) {
+            setStatus('installing', 'Aggiornamento in download…');
+            watchInstalling(reg.installing);
+          }
+        });
+      }
+      inspectRegistration();
+      refreshVersions();
+      /* Controllo esplicito a ogni apertura, non solo quello implicito
+         e lento del browser. */
+      return check(true);
+    }).catch(function () {
+      setStatus('error',
+        'Modalità offline non attiva in questo browser: l’app funziona, ma serve connessione per ricaricarla.');
+      toastFn('Modalità offline installata non attiva in questo browser: ' +
+        'l’app funziona, ma serve connessione per ricaricarla.', 5000);
+      return snapshot();
+    });
+  }
+  function onVisible() {
+    /* Riapertura/ritorno in primo piano: ricontrolla (throttle) e, se
+       un aggiornamento era rimandato per la partita, applicalo ora
+       che non c'è più una partita attiva. */
+    if (waitingWorker || pendingReload) maybeApply('visible');
+    return check(false);
+  }
+  return {
+    start: start,
+    check: check,
+    applyWaiting: applyWaiting,
+    handleWaiting: handleWaiting,
+    maybeApply: maybeApply,
+    scheduleAfterGame: scheduleAfterGame,
+    cancelScheduledAfterGame: cancelScheduledAfterGame,
+    onVisible: onVisible,
+    status: snapshot,
+    _setRegistration: function (reg) { registration = reg; }
+  };
+}
+function hasActiveGameForSwUpdate() {
+  /* Una partita salvata ma non aperta a schermo sopravvive al reload
+     (sta in localStorage): blocca solo la partita davvero in corso.
+     Anche un'analisi a schermo non va interrotta da una ricarica. */
+  return !!liveGameActive || currentScreen === 'analisi' ||
+    !!(state && state.currentGame && currentScreen === 'gioca');
+}
+var swUpdateManager = createServiceWorkerUpdateManager({
+  toast: toast,
+  hasActiveGame: hasActiveGameForSwUpdate,
+  flushSave: flushSave,
+  save: save,
+  onStatus: function (info) {
+    if (info && info.currentVersion) swAppVersion = info.currentVersion;
+    syncEngineLabel();
+    renderSwDiagnostics();
+  }
+});
+CC.swUpdate = swUpdateManager;
+CC.createServiceWorkerUpdateManager = createServiceWorkerUpdateManager;
+function engineDiagnosticText() {
+  var kind = CC.engine && CC.engine.lastEngine ? CC.engine.lastEngine() : null;
+  if (kind === 'stockfish') return 'Stockfish attivo ✓';
+  if (kind === 'fallback') return 'motore di riserva (Stockfish non attivo)';
+  return 'verifica in corso…';
+}
+function renderSwDiagnostics() {
+  var el = typeof document !== 'undefined' ? $('#pg-version') : null;
+  if (!el || !swUpdateManager) return;
+  var info = swUpdateManager.status();
+  var version = info.currentVersion || swAppVersion;
+  var waiting = info.waitingVersion
+    ? ' · nuova versione ' + esc(info.waitingVersion) : '';
+  el.innerHTML =
+    '<h3 style="margin-top:0">Versione e aggiornamenti</h3>' +
+    '<p>Versione app: <strong>' + esc(version || 'verifica in corso…') + '</strong><br>' +
+    'Motore: <strong>' + esc(engineDiagnosticText()) + '</strong><br>' +
+    'Aggiornamento: ' + esc(info.statusText || '—') + waiting + '</p>' +
+    '<button class="btn primary block" id="pg-sw-check">' +
+    (info.hasWaiting || info.pendingReload ? 'Applica aggiornamento' : 'Controlla aggiornamenti') +
+    '</button>' +
+    '<p class="muted small">Gli aggiornamenti non cancellano partite, progressi o backup: ' +
+    'i dati restano sul telefono. Se una partita è in corso, l’aggiornamento aspetta la fine.</p>';
+  var btn = $('#pg-sw-check', el);
+  if (btn) btn.onclick = function () {
+    var nowInfo = swUpdateManager.status();
+    if (nowInfo.hasWaiting || nowInfo.pendingReload) {
+      if (!swUpdateManager.applyWaiting(true))
+        toast('Aggiornamento rimandato: finisci prima la partita in corso.', 6000);
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = 'Controllo in corso…';
+    swUpdateManager.check(true).then(function (after) {
+      renderSwDiagnostics();
+      if (!after.hasWaiting && !after.pendingReload)
+        toast(after.status === 'check-failed'
+          ? 'Controllo non riuscito: controlla la connessione e riprova.'
+          : 'Nessun aggiornamento in attesa' +
+            (after.currentVersion ? ' (versione ' + after.currentVersion + ')' : '') + '.',
+          5000);
+    });
+  };
 }
 function analyze(fen, opts) {
   if (engineReady()) {
@@ -946,7 +1420,16 @@ function go(screen, arg) {
   }
   var view = $('#view'); view.innerHTML = ''; window.scrollTo(0, 0);
   var fn = SCREENS[screen] || SCREENS.oggi;
-  try { fn(view, arg); syncAriaPressed(view); } catch (e) {
+  try {
+    fn(view, arg); syncAriaPressed(view);
+    /* Usciti dalla partita: se un aggiornamento era rimandato, ora si
+       può applicare senza interrompere il gioco. Analisi e nuova
+       partita invece lo rimandano ancora, senza ricariche a sorpresa. */
+    if (swUpdateManager && (screen === 'gioca' || screen === 'live' || screen === 'analisi'))
+      swUpdateManager.cancelScheduledAfterGame();
+    else if (swUpdateManager)
+      setTimeout(function () { swUpdateManager.maybeApply('navigation'); }, 0);
+  } catch (e) {
     view.innerHTML = '<div class="card"><h1>Qualcosa è andato storto</h1><p class="muted">' + esc(e.message || e) + '</p>' +
       '<button class="btn primary block" onclick="location.reload()">Ricarica</button></div>';
   }
@@ -3561,6 +4044,7 @@ function screenLive(view, arg) {
   }
   function cleanup() {
     destroyed = true;
+    liveGameActive = false;
     if (clockTimer) clearInterval(clockTimer);
     try { if (conn) conn.close(); } catch (e) {}
     try { if (peer) peer.destroy(); } catch (e) {}
@@ -3655,6 +4139,8 @@ function screenLive(view, arg) {
   }
   function draw() {
     if (destroyed || !ct.alive()) return;
+    liveGameActive = !over && !!code;
+    if (over && swUpdateManager) swUpdateManager.scheduleAfterGame();
     var last = chess.history({ verbose: true }).slice(-1)[0] || null;
     var prevChatInput = $('#live-chat-in', root);
     var prevChatText = prevChatInput ? prevChatInput.value : '';
@@ -3763,10 +4249,14 @@ function screenLive(view, arg) {
       }
     }, 250);
   }
-  function endGame(text) { over = true; resultText = text; draw(); }
+  function endGame(text) {
+    over = true; resultText = text; liveGameActive = false; draw();
+    if (swUpdateManager) swUpdateManager.scheduleAfterGame();
+  }
   function resetGame(newMyColor) {
     chess = newChess(); myColor = newMyColor; over = false; resultText = '';
     offerBy = null; clocks = { w: 600000, b: 600000 }; turnStartedAt = now();
+    liveGameActive = !!code;
     draw();
   }
   function checkEnd() {
@@ -4380,6 +4870,10 @@ function renderGame(view, game) {
       var b = $('#' + id, view); if (b) b.disabled = true;
     });
     board.render(); drawClocks();
+    /* Fine partita: un aggiornamento rimandato può partire ora
+       (breve attesa: se l'utente chiede subito la rivincita, il
+       manager vede la nuova partita attiva e rimanda ancora). */
+    if (swUpdateManager) swUpdateManager.scheduleAfterGame();
   }
   var evalMaxBtn = $('#btn-eval-max', view);
   if (evalMaxBtn) evalMaxBtn.onclick = function () {
@@ -5310,6 +5804,7 @@ function screenProgressi(view) {
     '<button class="btn primary block" id="pg-import">Importa partite</button></div>' +
     '<h2>Partite salvate</h2><div id="pg-games"></div>' +
     '<h2>Impostazioni</h2><div class="card" id="pg-settings"></div>' +
+    '<div class="card" id="pg-version"></div>' +
     '<h2>Dati: import / export</h2><div class="card">' +
     '<label class="field"><span>PGN o FEN (incolla qui)</span><textarea id="io-text" placeholder="Incolla un PGN per analizzarlo, o una FEN per studiare la posizione"></textarea></label>' +
     '<div class="grid2"><button class="btn" id="io-import-pgn">Importa PGN</button><button class="btn" id="io-import-fen">Studia FEN</button>' +
@@ -5341,6 +5836,7 @@ function screenProgressi(view) {
   }
   renderGamesList();
   renderSettings($('#pg-settings', view));
+  renderSwDiagnostics();
   $('#pg-import', view).onclick = function () { go('importa'); };
   $('#io-export-pgn', view).onclick = function () {
     var pgn = (Array.isArray(state.games) ? state.games : []).filter(isObj).map(function (g) { return pgnOfGame(g); }).filter(Boolean).join('\n\n');
@@ -5620,22 +6116,18 @@ function init() {
     tryEngineInit(0);
   } else if (status) status.textContent = 'motore di riserva';
   window.addEventListener('pagehide', flushSave);
-  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden') flushSave(); });
-  if ('serviceWorker' in navigator && (location.protocol === 'http:' || location.protocol === 'https:')) {
-    navigator.serviceWorker.register('sw.js').then(function (reg) {
-      if (!reg || !reg.addEventListener) return;
-      reg.addEventListener('updatefound', function () {
-        var nw = reg.installing;
-        if (!nw) return;
-        nw.addEventListener('statechange', function () {
-          if (nw.state === 'installed' && navigator.serviceWorker.controller)
-            toast('Aggiornamento pronto: riapri l’app per usarlo. La partita in corso non viene interrotta.', 6000);
-        });
-      });
-    }).catch(function () {
-      toast('Modalità offline installata non attiva in questo browser: l’app funziona, ma serve connessione per ricaricarla.', 5000);
-    });
-  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden') flushSave();
+    else if (document.visibilityState === 'visible' && swUpdateManager)
+      swUpdateManager.onVisible();
+  });
+  window.addEventListener('pageshow', function () {
+    if (swUpdateManager) swUpdateManager.onVisible();
+  });
+  window.addEventListener('online', function () {
+    if (swUpdateManager) swUpdateManager.check(false);
+  });
+  if (swUpdateManager) swUpdateManager.start();
   window.addEventListener('hashchange', function () {
     var payload = friendHashPayload();
     if (payload && location.hash !== lastFriendHash) {

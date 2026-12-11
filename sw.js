@@ -14,20 +14,21 @@
  * versione, navigazioni incluse. Index e asset arrivano sempre
  * dalla stessa generazione: mai index nuovo con JS vecchio (o
  * viceversa) come poteva succedere con navigazioni network-first
- * e asset cache-first. Il prezzo è che un aggiornamento si vede
- * solo quando il nuovo SW si attiva: alla riapertura dell'app
- * (niente skipWaiting automatico a metà partita) oppure subito
- * se l'app invia il messaggio SKIP_WAITING. Il controllo di
- * aggiornamento del browser a ogni navigazione resta attivo
- * anche servendo l'index dalla cache, quindi la nuova versione
- * viene comunque scoperta e precaricata in background. La rete
- * serve solo per ciò che in cache manca (primo avvio senza SW
- * attivo, cache svuotata dal browser), con guardia anti
- * captive-portal sulle navigazioni.
+ * e asset cache-first. Per non restare bloccati su una vecchia
+ * generazione, l'app registra questo SW con updateViaCache:'none',
+ * chiama registration.update() a apertura e ritorno in primo piano
+ * e invia SKIP_WAITING appena la nuova versione è pronta, salvo
+ * partita in corso: in quel caso rimanda a fine partita/prossima
+ * apertura e ricarica una sola volta (guard anti-loop). Se invece
+ * l'aggiornamento viene scoperto senza finestre aperte, qui sotto
+ * facciamo skipWaiting subito: alla prossima apertura parte già la
+ * nuova versione. La rete serve solo per ciò che in cache manca
+ * (primo avvio senza SW attivo, cache svuotata dal browser), con
+ * guardia anti captive-portal sulle navigazioni.
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+aaa96e825ebb';
+var APP_VERSION = '1.0.0+8783df781e04';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -151,18 +152,35 @@ self.addEventListener('install', function (event) {
         });
         return Promise.all(jobs).then(function () {
           return verifyWasm(cache);
+        }).then(function () {
+          /* Aggiornamento scoperto senza finestre aperte (controllo
+             in background): attiva subito, così la prossima apertura
+             usa la nuova versione invece di restare su quella vecchia.
+             Con finestre aperte decide l'app (SKIP_WAITING sotto),
+             perché solo lei sa se c'è una partita in corso. */
+          return self.clients.matchAll({
+            type: 'window', includeUncontrolled: true
+          }).then(function (clients) {
+            if (!clients.length) return self.skipWaiting();
+            return null;
+          }).catch(function () { return null; });
         });
       });
     })
-    /* Niente skipWaiting automatico: una nuova versione si attiva alla
-     * riapertura dell'app, mai a metà partita. L'app può forzarla
-     * inviando il messaggio SKIP_WAITING qui sotto. */
   );
 });
 
 self.addEventListener('message', function (event) {
-  if (event.data && event.data.type === 'SKIP_WAITING') {
+  if (!event.data) return;
+  if (event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
+  } else if (event.data.type === 'GET_VERSION') {
+    /* Diagnostica in Progressi/tooltip motore: quale generazione è
+       attiva (o in attesa) in questo profilo. */
+    var reply = { type: 'APP_VERSION', version: APP_VERSION };
+    if (event.ports && event.ports[0]) event.ports[0].postMessage(reply);
+    else if (event.source && event.source.postMessage)
+      event.source.postMessage(reply);
   }
 });
 
