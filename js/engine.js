@@ -631,15 +631,21 @@
       return { bestmove: null, lines: [], engine: 'fallback', terminal: 'draw' };
     }
     var depth = (info.nonPawn <= 2000 || info.pieces <= 14) ? 4 : 3;
+    /* Piena forza sul fallback: un ply in piu' (5 in mediogioco, 6
+       con pochi pezzi). bestMoveFull lo chiama in approfondimento
+       iterativo e scarta l'iterazione che esaurisce il budget. */
+    if (opts.full) depth = (info.nonPawn <= 2000 || info.pieces <= 14) ? 6 : 5;
     if (isNum(opts.depth)) depth = clamp(Math.round(opts.depth), 1, 6);
     /* Budget duro: mai freeze oltre ~1,5 s, anche con FEN assurde.
        Se opts.movetime e' presente (analyze normalizza a 800 ms di
-       default) lo si rispetta entro [200, 1500] ms. */
+       default) lo si rispetta entro [200, 1500] ms. Solo la piena
+       forza (opts.full, richiesta esplicita dell'utente) puo'
+       usare fino a 10 s di budget sincrono. */
     var budgetMs = isNum(opts.movetime)
-      ? clamp(Math.round(opts.movetime), 200, 1500) : 1200;
+      ? clamp(Math.round(opts.movetime), 200, opts.full ? 10000 : 1500) : 1200;
     var prevBudget = searchBudget;
     searchBudget = { deadline: Date.now() + budgetMs, nodes: 0,
-                     maxNodes: 400000, exhausted: false };
+                     maxNodes: opts.full ? 4000000 : 400000, exhausted: false };
     try {
     orderMoves(st, moves);
     var turn = st.turn, results = [], i, m, undo, child;
@@ -677,7 +683,8 @@
       return scoreToLine(r.score, r.pv, depth, turn, idx + 1);
     });
     return { bestmove: lines.length ? lines[0].pv[0] : null,
-             lines: lines, engine: 'fallback' };
+             lines: lines, engine: 'fallback',
+             exhausted: !!searchBudget.exhausted };
     } finally {
       searchBudget = prevBudget;
     }
@@ -714,6 +721,13 @@
   var waiters = [];            /* attese handshake:
                                   {match, resolve, reject, timer} */
   var currentSearch = null;    /* ricerca in corso sul worker */
+  /* Opzioni UCI gia' applicate al worker corrente: setoption solo
+     quando il valore cambia. Cosi' la piena forza (Hash 128) non
+     contamina i bot: la ricerca normale successiva richiede Hash
+     32 e il ripristino avviene da solo. null = sconosciuto. */
+  var appliedOpts = { hash: null, multipv: null, skill: null,
+                      limit: null, elo: null };
+  var hashMaxMb = null;        /* max Hash dichiarato dal motore */
 
   function b64ToBlob(b64, type) {
     var bin = atob(b64);
@@ -791,6 +805,9 @@
       });
     }
     workerBlobs = [];
+    appliedOpts = { hash: null, multipv: null, skill: null,
+                    limit: null, elo: null };
+    hashMaxMb = null;
     var pending = waiters;
     waiters = [];
     pending.forEach(function (w) {
@@ -813,6 +830,10 @@
 
   function onWorkerMessage(e) {
     var line = typeof e.data === 'string' ? e.data : String(e.data || '');
+    if (line.indexOf('option name Hash ') === 0) {
+      var hm = line.match(/\bmax\s+(\d+)/);
+      if (hm) hashMaxMb = parseInt(hm[1], 10) || null;
+    }
     for (var i = waiters.length - 1; i >= 0; i--) {
       if (waiters[i].match(line)) {
         var w = waiters.splice(i, 1)[0];
@@ -888,6 +909,8 @@
         await uciOk;
         w.postMessage('setoption name Hash value 32');
         w.postMessage('setoption name MultiPV value 1');
+        appliedOpts.hash = 32;
+        appliedOpts.multipv = 1;
         var ready = waitForLine(function (l) { return l.trim() === 'readyok'; }, 6000);
         ready.catch(function () {});
         w.postMessage('isready');
@@ -1054,15 +1077,26 @@
       };
       currentSearch = search;
 
+      function setOpt(key, name, value) {
+        if (appliedOpts[key] === value) return;
+        worker.postMessage('setoption name ' + name + ' value ' + value);
+        appliedOpts[key] = value;
+      }
       try {
-        worker.postMessage('setoption name MultiPV value ' + opts.multipv);
-        worker.postMessage('setoption name Skill Level value ' +
-          (opts.skill != null ? opts.skill : 20));
+        /* Hash: 128 MB in piena forza, 32 normale; mai oltre il max
+           dichiarato dal motore (fallback sicuro su build piccole).
+           Il confronto e' sul valore effettivo: tornando ai bot la
+           ricerca normale richiede 32 e l'hash viene ripristinato. */
+        var hashWanted = opts.hash != null ? opts.hash : 32;
+        if (hashMaxMb) hashWanted = Math.min(hashWanted, hashMaxMb);
+        setOpt('hash', 'Hash', Math.max(1, hashWanted));
+        setOpt('multipv', 'MultiPV', opts.multipv);
+        setOpt('skill', 'Skill Level', opts.skill != null ? opts.skill : 20);
         if (opts.elo != null) {
-          worker.postMessage('setoption name UCI_LimitStrength value true');
-          worker.postMessage('setoption name UCI_Elo value ' + opts.elo);
+          setOpt('limit', 'UCI_LimitStrength', 'true');
+          setOpt('elo', 'UCI_Elo', opts.elo);
         } else {
-          worker.postMessage('setoption name UCI_LimitStrength value false');
+          setOpt('limit', 'UCI_LimitStrength', 'false');
         }
         worker.postMessage('position fen ' + fen);
         var go = 'go movetime ' + opts.movetime;
@@ -1114,7 +1148,12 @@
       multipv: clamp(Math.round(isNum(opts.multipv) ? opts.multipv : 3), 1, 20),
       skill: isNum(opts.skill) ? clamp(Math.round(opts.skill), 0, 20) : null,
       elo: isNum(opts.elo) ? clamp(Math.round(opts.elo), 1320, 3190) : null,
-      depth: isNum(opts.depth) ? clamp(Math.round(opts.depth), 1, 40) : null
+      depth: isNum(opts.depth) ? clamp(Math.round(opts.depth), 1, 40) : null,
+      /* hash normale 32 MB; la piena forza passa 128. Il timer duro
+         in stockfishAnalyze scala con movetime (fino a 30 s qui),
+         quindi analyze a 10 s non va in falso timeout. */
+      hash: isNum(opts.hash) ? clamp(Math.round(opts.hash), 1, 1024) : 32,
+      full: !!opts.full
     };
   }
 
@@ -1637,6 +1676,86 @@
   }
 
   /* ================================================================
+   * Piena forza: Skill 20, nessun limite Elo, Hash 128 MB, MultiPV 1.
+   * Ritorna {uci, bestmove, cp, mate, depth, pv, engine, movetime}
+   * con cp/mate dal punto di vista del Bianco (come analyze).
+   * uci/bestmove null se terminale o posizione non valida
+   * (terminal/error presenti in quel caso). Sul fallback JS:
+   * approfondimento iterativo entro il budget (max 10 s sincroni),
+   * engine:'fallback' dichiarato, mai spacciato per Stockfish.
+   * ================================================================ */
+  function fullShape(res, movetime) {
+    var line = res && res.lines && res.lines.length ? res.lines[0] : null;
+    var uci = (res && res.bestmove) || (line && line.pv && line.pv[0]) || null;
+    var out = {
+      uci: uci,
+      bestmove: uci,
+      cp: line && line.cp != null ? line.cp : null,
+      mate: line && line.mate != null ? line.mate : null,
+      depth: line && line.depth ? line.depth : 0,
+      pv: line && line.pv && line.pv.length ? line.pv.slice()
+        : (uci ? [uci] : []),
+      engine: (res && res.engine) || engineMode || 'fallback',
+      movetime: movetime
+    };
+    if (res && res.terminal) out.terminal = res.terminal;
+    if (res && res.error) out.error = res.error;
+    if (res && res.cancelled) out.cancelled = true;
+    return out;
+  }
+
+  async function bestMoveFullRaw(fen, movetimeMs) {
+    var mt = clamp(Math.round(isNum(movetimeMs) ? movetimeMs : 3000),
+                   100, 30000);
+    var pre = preCheck(fen);
+    if (pre) return fullShape(pre, mt);
+    var mode = await init();
+    if (mode === 'stockfish' && worker) {
+      var res = await analyzeRaw(fen, {
+        movetime: mt, multipv: 1, skill: 20, hash: 128, full: true
+      });
+      return fullShape(res, mt);
+    }
+    /* Fallback onesto: iterazioni a profondita' crescente, si tiene
+       l'ultima completata entro il budget; quella che lo esaurisce
+       viene scartata (risultati parziali alla radice). */
+    var budget = Math.min(mt, 10000);
+    var deadline = Date.now() + budget;
+    var best = null;
+    for (var d = 3; d <= 6; d++) {
+      var remaining = deadline - Date.now();
+      if (best && remaining <= 50) break;
+      var r;
+      try {
+        r = fallbackAnalyzeSync(fen, {
+          multipv: 1, depth: d, full: true,
+          movetime: Math.max(200, remaining)
+        });
+      } catch (e) {
+        if (best) break;
+        return fullShape({ bestmove: null, lines: [], engine: 'fallback',
+                           error: String(e && e.message || e) }, mt);
+      }
+      if (r.exhausted && best) break;
+      best = r;
+      if (r.exhausted) break;
+      /* matto forzato a favore di chi muove: inutile approfondire */
+      var bl = r.lines && r.lines[0];
+      if (bl && bl.mate != null &&
+          ((fen.split(/\s+/)[1] === 'b') === (bl.mate < 0))) break;
+    }
+    return fullShape(best, mt);
+  }
+
+  function bestMoveFull(fen, movetimeMs) {
+    var mt = clamp(Math.round(isNum(movetimeMs) ? movetimeMs : 3000),
+                   100, 30000);
+    return enqueue(function () { return bestMoveFullRaw(fen, mt); },
+      fullShape({ bestmove: null, lines: [], cancelled: true,
+                  engine: engineMode || 'fallback' }, mt));
+  }
+
+  /* ================================================================
    * stop / terminate
    * ================================================================ */
   function stop() {
@@ -1667,6 +1786,7 @@
     init: init,
     analyze: analyze,
     bestMoveForLevel: bestMoveForLevel,
+    bestMoveFull: bestMoveFull,
     stop: stop,
     terminate: terminate,
     /* per i test */

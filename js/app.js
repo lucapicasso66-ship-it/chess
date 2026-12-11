@@ -118,7 +118,7 @@ function pgnOfGame(game) {
     chess.header('Site', 'Offline');
     try { chess.header('Date', new Date(game.date || now()).toISOString().slice(0, 10).replace(/-/g, '.')); } catch (e) {}
     var imported = game.mode === 'importata' || game.level === 'importata';
-    var engineName = 'Motore' + (typeof game.level === 'number' ? ' ' + game.level : '');
+    var engineName = game.botName || ('Motore' + (typeof game.level === 'number' ? ' ' + game.level : ''));
     var white, black;
     if (imported) {
       white = game.white || pgnHeaderOf(game, 'White') || 'Bianco';
@@ -240,7 +240,7 @@ function slimGrade(graded) {
 
 /* ---------- stato ---------- */
 function fallbackDefault() {
-  return { version: 1, settings: { theme: { board: 'verde', pieces: 'classico' }, uiTheme: 'auto', boardTheme: 'verde', sound: true, vibrate: true, coords: true, level: 1300, sessionMin: 15, autoQueen: false, antiBlunder: true, analysisMs: 300 },
+  return { version: 1, settings: { theme: { board: 'verde', pieces: 'classico' }, uiTheme: 'auto', boardTheme: 'verde', sound: true, vibrate: true, coords: true, level: 1300, sessionMin: 15, autoQueen: false, antiBlunder: true, analysisMs: 300, engineMaxMs: 3000 },
     profile: { puzzleRating: 1300, themeRatings: {}, sessions: 0, lastDay: null, streak: 0 },
     games: [], puzzles: { attempts: 0, solved: 0, byTheme: {}, review: [], seen: {} },
     openings: { progress: {} }, endgames: { done: {} }, mistakes: [],
@@ -284,7 +284,8 @@ function repairState(st) {
   if (!isObj(st.importUsernames)) st.importUsernames = { chesscom:'', lichess:'' };
   st.importUsernames.chesscom = String(st.importUsernames.chesscom || '').slice(0,40);
   st.importUsernames.lichess = String(st.importUsernames.lichess || '').slice(0,40);
-  s.analysisMs = [300, 1000].indexOf(s.analysisMs) >= 0 ? s.analysisMs : 300;
+  s.analysisMs = [300, 1000, 2000, 5000, 10000].indexOf(s.analysisMs) >= 0 ? s.analysisMs : 300;
+  s.engineMaxMs = [1000, 3000, 5000, 10000].indexOf(s.engineMaxMs) >= 0 ? s.engineMaxMs : 3000;
   ['sound', 'vibrate', 'coords', 'autoQueen', 'antiBlunder'].forEach(function (k) { s[k] = !!s[k]; });
   var pr = st.profile;
   pr.puzzleRating = clamp(Math.round(numOr(pr.puzzleRating, 1300)), 400, 3200);
@@ -586,6 +587,93 @@ function bestMove(fen, level, style) {
     var top = moves.filter(function (m) { return (val[m.captured] || 0) === (val[moves[0].captured] || 0); });
     resolve(moveUci(top[Math.floor(Math.random() * top.length)]));
   });
+}
+
+/* ---------- Stockfish al massimo: opzioni, stime, piena forza ---------- */
+var ANALYSIS_OPTIONS = [
+  { ms: 300, label: 'Rapida', per: '0,3 s' },
+  { ms: 1000, label: 'Profonda', per: '1 s' },
+  { ms: 2000, label: 'Massima', per: '2 s' },
+  { ms: 5000, label: 'Estrema', per: '5 s' },
+  { ms: 10000, label: 'Mostruosa', per: '10 s' }
+];
+var ENGINE_MAX_OPTIONS = [1000, 3000, 5000, 10000];
+function validAnalysisMs(ms) {
+  ms = Number(ms);
+  return ANALYSIS_OPTIONS.some(function (o) { return o.ms === ms; }) ? ms : 300;
+}
+function validEngineMaxMs(ms) {
+  ms = Number(ms);
+  return ENGINE_MAX_OPTIONS.indexOf(ms) >= 0 ? ms : 3000;
+}
+function analysisOption(ms) {
+  ms = validAnalysisMs(ms);
+  return ANALYSIS_OPTIONS.filter(function (o) { return o.ms === ms; })[0];
+}
+function fmtDuration(sec) {
+  sec = Math.max(1, Math.round(Number(sec) || 0));
+  if (sec < 60) return sec + ' s';
+  var min = Math.floor(sec / 60), rest = sec % 60;
+  if (min < 60) return min + ' min' + (rest ? ' ' + rest + ' s' : '');
+  var h = Math.floor(min / 60);
+  return h + ' h ' + String(min % 60).padStart(2, '0') + ' min';
+}
+function analysisEstimateSec(positions, ms) {
+  return Math.max(1, Math.round((Number(positions) || 0) * validAnalysisMs(ms) / 1000));
+}
+/* Conferma esplicita solo oltre 5 minuti stimati: sotto, niente attrito. */
+function confirmLongAnalysis(estSec, what) {
+  if (estSec <= 300) return Promise.resolve(true);
+  return confirmModal('Analisi molto lunga ⏳',
+    (what || 'Questa analisi') + ' durerà circa <strong>' + fmtDuration(estSec) + '</strong> ' +
+    'con la profondità scelta. Tieni l’app aperta e il telefono in carica: ' +
+    'se chiudi o cambi schermata, l’analisi si interrompe senza voto.<br><br>Parto comunque?',
+    'Parto comunque');
+}
+function normalizeFullResult(r) {
+  if (!r) return null;
+  if (typeof r === 'string') return { uci: r };
+  var line = (r.lines && r.lines[0]) || r.line || {};
+  return {
+    uci: r.uci || r.bestmove || r.move || (line.pv && line.pv[0]) || null,
+    depth: r.depth != null ? r.depth : (line.depth != null ? line.depth : null),
+    cp: r.cp != null ? r.cp : (line.cp != null ? line.cp : null),
+    mate: r.mate != null ? r.mate : (line.mate != null ? line.mate : null),
+    pv: r.pv || line.pv || [],
+    engine: r.engine || null,
+    degraded: !!r.degraded
+  };
+}
+/* Piena forza: usa bestMoveFull del motore se presente; altrimenti degrada
+   onestamente ad analyze() lungo (mai indebolimento a livello) e lo segnala. */
+function bestMoveFull(fen, ms) {
+  ms = validEngineMaxMs(ms);
+  if (CC.engine && CC.engine.bestMoveFull) {
+    return Promise.resolve(CC.engine.bestMoveFull(fen, ms)).then(normalizeFullResult);
+  }
+  if (engineReady()) {
+    return analyze(fen, { movetime: ms, multipv: 1 }).then(function (r) {
+      var out = normalizeFullResult(r);
+      if (out) out.degraded = true;
+      return out;
+    });
+  }
+  return bestMove(fen, 2800).then(function (uci) {
+    return uci ? { uci: uci, degraded: true, engine: 'fallback' } : null;
+  });
+}
+function pvSanList(fen, pv, max) {
+  var c = tryChess(fen); if (!c || !Array.isArray(pv)) return [];
+  var out = [];
+  for (var i = 0; i < pv.length && out.length < (max || 8); i++) {
+    try { out.push(sanIt(applyUci(c, pv[i]).san)); } catch (e) { break; }
+  }
+  return out;
+}
+function evalText(cp, mate) {
+  if (mate != null) return (mate > 0 ? 'Matto in ' : 'Matto subito in ') + Math.abs(mate) + (mate > 0 ? ' per il Bianco' : ' per il Nero');
+  if (cp == null) return '';
+  return (cp >= 0 ? '+' : '') + (cp / 100).toFixed(2) + ' (Bianco)';
 }
 
 /* ---------- scacchiera ---------- */
@@ -3281,18 +3369,36 @@ function screenImporta(view) {
     var el = $('#imp-actions', view); if (!el) return;
     var list = (state.games || []).filter(function (g) { return isObj(g) && isOnlineImported(g); });
     var todo = list.filter(function (g) { return !g.analysisCache; });
+    var positions = todo.reduce(function (sum, g) { return sum + gameMovesUci(g).length + 1; }, 0);
+    var depthMs = validAnalysisMs(settings().analysisMs);
     el.innerHTML = list.length
       ? '<div class="card"><h3 style="margin-top:0">Partite importate: ' + list.length + '</h3>' +
         '<p class="muted">' + (list.length - todo.length) + ' già analizzate, ' + todo.length + ' da analizzare.</p>' +
-        (todo.length ? '<p class="muted small">Stima analisi: circa ' +
-          Math.max(1, Math.round(todo.reduce(function (sum, g) { return sum + gameMovesUci(g).length + 1; }, 0) *
-            (settings().analysisMs || 300) / 1000)) +
-          ' secondi a profondità attuale. Tieni l’app aperta.</p>' +
+        (todo.length ? '<h3>Profondità analisi</h3><div class="seg seg-wrap" id="imp-depth">' +
+          ANALYSIS_OPTIONS.map(function (o) {
+            return '<button type="button" data-v="' + o.ms + '" aria-pressed="' + (depthMs === o.ms) + '" class="' +
+              (depthMs === o.ms ? 'on' : '') + '">' + o.label + ' · ' + o.per + '/pos<br>' +
+              '<span class="small">≈ ' + fmtDuration(analysisEstimateSec(positions, o.ms)) + ' totali</span></button>';
+          }).join('') + '</div>' +
+          '<p class="muted small">Stima a profondità ' + analysisOption(depthMs).label + ': circa <strong>' +
+          fmtDuration(analysisEstimateSec(positions, depthMs)) + '</strong> per ' + positions +
+          ' posizioni. Tieni l’app aperta e il telefono in carica.</p>' +
           '<button class="btn primary block" id="imp-analyze">📊 Analizza importate (' + todo.length + ')</button>' : '') +
         '<div id="imp-progress" style="margin-top:10px"></div></div>'
       : '';
+    $$('#imp-depth button', view).forEach(function (b) {
+      b.onclick = function () {
+        settings().analysisMs = validAnalysisMs(Number(b.dataset.v)); save();
+        renderActions();
+      };
+    });
     var btn = $('#imp-analyze', view);
-    if (btn) btn.onclick = function () { batchAnalyze(todo); };
+    if (btn) btn.onclick = function () {
+      var est = analysisEstimateSec(positions, settings().analysisMs);
+      confirmLongAnalysis(est, 'L’analisi batch di ' + todo.length + ' partite').then(function (ok) {
+        if (ok) batchAnalyze(todo);
+      });
+    };
     renderSummary(list);
   }
   function renderSummary(list) {
@@ -3338,7 +3444,7 @@ function screenImporta(view) {
       var bar = $('#imp-bar', view), txt = $('#imp-prog-txt', view);
       if (bar) bar.style.width = Math.round(idx / todo.length * 100) + '%';
       if (txt) txt.textContent = 'Partita ' + (idx + 1) + ' di ' + todo.length + '…';
-      analyzeOneGame(game, settings().analysisMs || 300, function () { return cancelled; }, null)
+      analyzeOneGame(game, validAnalysisMs(settings().analysisMs), function () { return cancelled; }, null)
         .then(function () { done++; idx++; nextGame(); })
         .catch(function (e) {
           if (cancelled || (e && e.message === 'annullata')) { nextGame(); return; }
@@ -3775,12 +3881,32 @@ function screenGioca(view, arg) {
   if (arg && arg.resume && state.currentGame) { renderGame(view, state.currentGame); return; }
   if (arg && arg.fromFen) { renderGame(view, arg.fromFen); return; }
   var s = settings();
-  var sel = { color: 'w', level: clamp(Math.round(numOr(s.level, 1300)), 600, 2800), tc: 'nessuno', mode: 'allenamento' };
+  var sel = { color: 'w', level: clamp(Math.round(numOr(s.level, 1300)), 600, 2800), tc: 'nessuno', mode: 'allenamento',
+    maxMs: validEngineMaxMs(s.engineMaxMs), maxColor: 'w', maxMode: 'seria' };
   view.innerHTML = header('Gioca', 'Contro il motore, offline. In allenamento hai consigli e avvisi; in partita seria, nessun aiuto fino alla fine.') +
     '<div class="card"><h3 style="margin-top:0">👥 Con un amico (link)</h3>' +
     '<p class="muted">Partita a turni senza server: fai una mossa e manda il link aggiornato su WhatsApp. Funziona Android e iOS.</p>' +
     '<button class="btn primary block" id="g-friend">Gioca con un amico</button>' +
     '<button class="btn block" id="g-live" style="margin-top:8px">⚡ Partita live con amico</button></div>' +
+    '<div class="card max-card"><h3 style="margin-top:0">🔥 Stockfish al massimo</h3>' +
+    '<p class="muted">Piena forza, nessuno sconto: Stockfish 19 lite single-thread sul telefono, ' +
+    'livello sovrumano. Più secondi gli dai a mossa, più a fondo calcola — e più consuma batteria.</p>' +
+    ((CC.engine && CC.engine.bestMoveFull) ? '' :
+      '<p class="muted small">Nota: in questa build la piena forza dedicata non è ancora disponibile: ' +
+      'userò un’analisi lunga senza indebolimento a livello.</p>') +
+    '<label class="field"><span>Tempo di calcolo a mossa</span></label><div class="seg" id="g-max-ms">' +
+    ENGINE_MAX_OPTIONS.map(function (ms) {
+      return '<button type="button" data-v="' + ms + '" aria-pressed="' + (sel.maxMs === ms) + '" class="' +
+        (sel.maxMs === ms ? 'on' : '') + '">' + (ms / 1000) + ' s</button>';
+    }).join('') + '</div>' +
+    '<label class="field"><span>Colore</span></label><div class="seg" id="g-max-color">' +
+    '<button type="button" data-v="w" class="on">♔ Bianco</button><button type="button" data-v="random">Casuale</button><button type="button" data-v="b">♚ Nero</button></div>' +
+    '<label class="field"><span>Modalità</span></label><div class="seg" id="g-max-mode">' +
+    '<button type="button" data-v="seria" class="on">Seria, senza aiuti</button>' +
+    '<button type="button" data-v="allenamento">Allenamento con aiuti</button></div>' +
+    '<p class="muted small" id="g-max-desc">Seria: nessun consiglio, nessuna valutazione fino alla fine. ' +
+    'In allenamento hai eval profonda (2 s), linea migliore e anti-blunder.</p>' +
+    '<button class="btn primary block" id="g-max-start" style="margin-top:12px">🔥 Sfida Stockfish 19 Max</button></div>' +
     botLadderHtml() +
     (state.currentGame ? '<div class="card"><h3 style="margin-top:0">Hai una partita in corso</h3><div class="grid2"><button class="btn primary" id="g-resume">Riprendi</button><button class="btn danger" id="g-discard">Scarta e ricomincia</button></div></div>' : '') +
     '<div class="card"><label class="field"><span>Colore</span></label><div class="seg" id="g-color">' +
@@ -3812,6 +3938,33 @@ function screenGioca(view, arg) {
     $('#g-resume').onclick = function () { renderGame(view, state.currentGame); };
     $('#g-discard').onclick = function () { state.currentGame = null; save(true); go('gioca'); };
   }
+  seg('g-max-ms', 'maxMs', function () {
+    sel.maxMs = validEngineMaxMs(Number(sel.maxMs));
+    settings().engineMaxMs = sel.maxMs; save();
+    $$('#g-max-ms button', view).forEach(function (x) {
+      x.setAttribute('aria-pressed', String(Number(x.dataset.v) === sel.maxMs));
+    });
+  });
+  seg('g-max-color', 'maxColor');
+  seg('g-max-mode', 'maxMode', function () {
+    var d = $('#g-max-desc', view);
+    if (d) d.textContent = sel.maxMode === 'seria'
+      ? 'Seria: nessun consiglio, nessuna valutazione fino alla fine. Pagella completa a partita finita.'
+      : 'Allenamento: eval profonda (2 s), linea migliore visibile, consigli e anti-blunder attivi.';
+  });
+  $('#g-max-start').onclick = function () {
+    sel.maxMs = validEngineMaxMs(Number(sel.maxMs));
+    settings().engineMaxMs = sel.maxMs; save(true);
+    var color = sel.maxColor === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : sel.maxColor;
+    /* Id codificato max<ms>-…: engineMax/botName non sopravvivono al
+       sanitize dello store, l'id sì (stesso trucco dei bot della scala). */
+    var game = { id: 'max' + sel.maxMs + '-' + uid(), playerColor: color, level: 2800,
+      mode: sel.maxMode, tc: 'nessuno', fen: null, startFen: null, pgn: '', movesUci: [],
+      clocks: null, hintsUsed: 0, startedAt: now(), orientation: color,
+      engineMax: true, engineMaxMs: sel.maxMs, botName: 'Stockfish 19 Max' };
+    state.currentGame = game; save(true);
+    renderGame(view, game);
+  };
   $('#g-start').onclick = function () {
     settings().level = sel.level; save(true);
     var color = sel.color === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : sel.color;
@@ -3842,6 +3995,19 @@ function renderGame(view, game) {
     var derivedBot = BOTS.filter(function (b) { return game.id.indexOf('bot-' + b.id + '-') === 0; })[0];
     if (derivedBot) { game.botId = derivedBot.id; game.botName = derivedBot.name; game.botStyle = derivedBot.style; }
   }
+  if (!game.engineMax && typeof game.id === 'string') {
+    var maxMatch = game.id.match(/^max(1000|3000|5000|10000)-/);
+    if (maxMatch) {
+      game.engineMax = true;
+      game.engineMaxMs = Number(maxMatch[1]);
+      game.botName = 'Stockfish 19 Max';
+      game.level = 2800;
+    }
+  }
+  if (game.engineMax) {
+    game.engineMaxMs = validEngineMaxMs(game.engineMaxMs || settings().engineMaxMs);
+    game.botName = game.botName || 'Stockfish 19 Max';
+  }
   if (!Array.isArray(game.movesUci)) game.movesUci = [];
   /* Partita da FEN: la posizione iniziale va salvata e rigiocata da li'. */
   if (!game.startFen && game.fromFenStart) game.startFen = game.fromFenStart;
@@ -3857,6 +4023,8 @@ function renderGame(view, game) {
   var training = game.mode !== 'seria';
   var orientation = game.orientation || game.playerColor;
   var over = false, busy = false, hintLevel = 0, evalToken = 0, hintBusy = false;
+  var evalMax = training && !!game.engineMax;
+  var lastEngineInfo = '';
   var clocks = game.clocks ? { w: clamp(game.clocks.w, 0, 3600000), b: clamp(game.clocks.b, 0, 3600000) } : null;
   var lastTick = now();
   var resumeFlagLoser = null;
@@ -3880,8 +4048,10 @@ function renderGame(view, game) {
     '<div id="game-board" style="flex:1"></div></div></div>' +
     '<div class="player-row"><span class="player-name" id="my-name"></span><span class="clock" id="clock-me">∞</span></div>' +
     '<div id="game-msg" class="feedback"></div>' +
+    (training ? '<div id="eval-line" class="feedback eval-line" style="display:none"></div>' : '') +
     '<div class="controls">' +
-    (training ? '<button class="btn" id="btn-hint">💡 Consiglio</button><button class="btn" id="btn-undo">↩ Annulla</button>' : '') +
+    (training ? '<button class="btn" id="btn-hint">💡 Consiglio</button><button class="btn" id="btn-undo">↩ Annulla</button>' +
+      '<button class="btn' + (evalMax ? ' primary' : '') + '" id="btn-eval-max" aria-pressed="' + evalMax + '">🔥 Eval max</button>' : '') +
     '<button class="btn" id="btn-flip">⇅ Capovolgi</button><button class="btn" id="btn-draw">½ Patta</button>' +
     '<button class="btn danger" id="btn-resign">🏳 Abbandona</button><button class="btn" id="btn-new">Nuova</button></div>' +
     '<div class="move-list" id="game-moves"></div>';
@@ -3976,22 +4146,41 @@ function renderGame(view, game) {
   }, 200);
   function updateEval() {
     var bar = $('#evalbar', view); if (!bar || !engineReady()) return;
+    /* Eval profonda solo al tuo turno: non deve ritardare la mossa del motore
+       nella coda seriale; si aggiorna appena tocca a te. */
+    if (evalMax && chess.turn() !== game.playerColor) return;
     var token = ++evalToken, fen = chess.fen();
-    analyze(fen, { movetime: 350, multipv: 1 }).then(function (r) {
-      if (token !== evalToken || over || !ct.alive()) return;
+    analyze(fen, { movetime: evalMax ? 2000 : 350, multipv: 1 }).then(function (r) {
+      if (token !== evalToken || over || !ct.alive() || chess.fen() !== fen) return;
       var line = r.lines && r.lines[0]; if (!line) return;
       var wp = winPct(cpOfLine(line));
       var part = bar.querySelector('.white-part'), lab = $('#eval-label', view);
       if (part) part.style.height = wp + '%';
       if (lab) lab.textContent = line.mate != null ? ('M' + Math.abs(line.mate)) : ((line.cp >= 0 ? '+' : '') + (line.cp / 100).toFixed(1));
+      var box = $('#eval-line', view);
+      if (box) {
+        if (evalMax) {
+          var pv = pvSanList(fen, line.pv || (r.bestmove ? [r.bestmove] : []), 8);
+          box.style.display = '';
+          box.innerHTML = '<div class="fb-title">🔥 Valutazione profonda (2 s)' +
+            (line.depth ? ' · profondità ' + esc(line.depth) : '') + '</div>' +
+            esc(evalText(line.cp, line.mate)) +
+            (pv.length ? '<br>Linea migliore: <strong>' + esc(pv.join(' ')) + '</strong>' : '') +
+            (lastEngineInfo ? '<br><span class="muted small">' + esc(lastEngineInfo) + '</span>' : '');
+        } else box.style.display = 'none';
+      }
     }).catch(function () {});
   }
   function say(html, cls) { if (!ct.alive() || !msg) return; msg.className = 'feedback ' + (cls || ''); msg.innerHTML = html; }
   function statusText() {
     if (over) return;
     say(chess.turn() === game.playerColor
-      ? '<div class="fb-title">Tocca a te</div>' + (training ? 'Prima di muovere: scacchi, catture, minacce, pezzi indifesi?' : 'Partita seria: fidati del tuo calcolo.')
-      : '<div class="fb-title"><span class="spin"></span> Il motore pensa…</div>');
+      ? '<div class="fb-title">Tocca a te</div>' + (training ? 'Prima di muovere: scacchi, catture, minacce, pezzi indifesi?' : 'Partita seria: fidati del tuo calcolo.') +
+        (lastEngineInfo ? '<br><span class="muted small">' + esc(lastEngineInfo) + '</span>' : '')
+      : '<div class="fb-title"><span class="spin"></span> ' +
+        (game.engineMax ? 'Stockfish Max calcola a piena forza (' + (game.engineMaxMs / 1000) + ' s)…'
+          : 'Il motore pensa…') + '</div>' +
+        (lastEngineInfo ? '<span class="muted small">' + esc(lastEngineInfo) + '</span>' : ''));
   }
   function userMove(from, to, promo) {
     if (over || busy || !ct.alive()) return Promise.resolve(false);
@@ -4050,7 +4239,21 @@ function renderGame(view, game) {
     if (over || chess.turn() === game.playerColor) return;
     busy = true; syncUndo(); statusText(); board.render();
     var started = now(), fenAtStart = chess.fen();
-    bestMove(fenAtStart, game.level, game.botStyle || null).then(function (uci) {
+    var movePromise = game.engineMax
+      ? bestMoveFull(fenAtStart, game.engineMaxMs)
+      : bestMove(fenAtStart, game.level, game.botStyle || null)
+          .then(function (uci) { return uci ? { uci: uci } : null; });
+    movePromise.then(function (res) {
+      var uci = res && res.uci;
+      if (game.engineMax && res) {
+        var bits = [];
+        if (res.depth) bits.push('profondità ' + res.depth);
+        var et = evalText(res.cp, res.mate);
+        if (et) bits.push('valutazione ' + et);
+        if (res.engine === 'fallback') bits.push('motore interno di riserva, non Stockfish');
+        else if (res.degraded) bits.push('piena forza dedicata non disponibile: analisi lunga senza indebolimento');
+        lastEngineInfo = bits.length ? 'Ultima mossa Stockfish Max: ' + bits.join(' · ') : '';
+      }
       var wait = Math.max(0, 350 - (now() - started));
       setTimeout(function () {
         busy = false; syncUndo();
@@ -4086,7 +4289,8 @@ function renderGame(view, game) {
     var saved = { id: game.id || uid(), date: now(), playerColor: game.playerColor, level: game.level,
       mode: game.mode, result: result, startFen: startFenOf(game), fromFenStart: startFenOf(game), pgn: '',
       movesUci: chess.history({ verbose: true }).map(moveUci),
-      grade: null, opening: null, hintsUsed: game.hintsUsed || 0, botId: game.botId || null, botName: game.botName || null, botStyle: game.botStyle || null };
+      grade: null, opening: null, hintsUsed: game.hintsUsed || 0, botId: game.botId || null, botName: game.botName || null, botStyle: game.botStyle || null,
+      engineMax: !!game.engineMax, engineMaxMs: game.engineMax ? game.engineMaxMs : null };
     saved.pgn = pgnOfGame(saved);
     if (CC.store && CC.store.addGame) { try { CC.store.addGame(state, saved); } catch (e) { state.games.push(saved); } }
     else state.games.push(saved);
@@ -4108,17 +4312,39 @@ function renderGame(view, game) {
     say('<div class="fb-title">' + esc(text) + '</div>Risultato: ' + esc(result) + botMsg +
       '<div class="grid2" style="margin-top:12px"><button class="btn primary" id="end-analyze">Analizza con voto</button>' +
       '<button class="btn" id="end-new">Nuova partita</button></div>' +
-      (game.botId ? '<button class="btn block" id="end-rematch" style="margin-top:8px">↻ Rivincita contro ' + esc(game.botName || 'il bot') + '</button>' : ''),
+      ((game.botId || game.engineMax) ? '<button class="btn block" id="end-rematch" style="margin-top:8px">↻ Rivincita contro ' + esc(game.botName || 'il bot') + '</button>' : ''),
       result === '1/2-1/2' ? 'warn' : 'good');
     var ea = $('#end-analyze', view), en = $('#end-new', view), er = $('#end-rematch', view);
     if (ea) ea.onclick = function () { go('analisi', { game: saved }); };
     if (en) en.onclick = function () { go('gioca'); };
-    if (er) er.onclick = function () { var b = botById(game.botId); if (b) startBotGame(b, game.playerColor === 'w' ? 'b' : 'w'); };
+    if (er) er.onclick = function () {
+      if (game.engineMax) {
+        var color = game.playerColor === 'w' ? 'b' : 'w';
+        var ng = { id: 'max' + game.engineMaxMs + '-' + uid(), playerColor: color, level: 2800,
+          mode: game.mode, tc: 'nessuno', fen: null, startFen: null, pgn: '', movesUci: [],
+          clocks: null, hintsUsed: 0, startedAt: now(), orientation: color,
+          engineMax: true, engineMaxMs: game.engineMaxMs, botName: 'Stockfish 19 Max' };
+        state.currentGame = ng; save(true); renderGame(view, ng); return;
+      }
+      var b = botById(game.botId); if (b) startBotGame(b, game.playerColor === 'w' ? 'b' : 'w');
+    };
     ['btn-hint', 'btn-undo', 'btn-draw', 'btn-resign'].forEach(function (id) {
       var b = $('#' + id, view); if (b) b.disabled = true;
     });
     board.render(); drawClocks();
   }
+  var evalMaxBtn = $('#btn-eval-max', view);
+  if (evalMaxBtn) evalMaxBtn.onclick = function () {
+    evalMax = !evalMax;
+    evalToken++; /* invalida analisi in corso con la vecchia profondità */
+    evalMaxBtn.classList.toggle('primary', evalMax);
+    evalMaxBtn.setAttribute('aria-pressed', String(evalMax));
+    var box = $('#eval-line', view);
+    if (box && !evalMax) box.style.display = 'none';
+    toast(evalMax ? '🔥 Eval max attiva: 2 s a posizione, linea migliore visibile.'
+      : 'Eval rapida attiva.');
+    if (!over) updateEval();
+  };
   var hintBtn = $('#btn-hint', view);
   if (hintBtn) hintBtn.onclick = function () {
     if (over || busy || hintBusy || chess.turn() !== game.playerColor) return;
@@ -4286,7 +4512,7 @@ function estimateEloSafe(graded) {
 }
 function analysisNames(game) {
   var imported = game.mode === 'importata' || game.level === 'importata';
-  var engineName = 'Motore' + (typeof game.level === 'number' ? ' ' + game.level : '');
+  var engineName = game.botName || ('Motore' + (typeof game.level === 'number' ? ' ' + game.level : ''));
   var w = game.white || pgnHeaderOf(game, 'White') || null;
   var b = game.black || pgnHeaderOf(game, 'Black') || null;
   if (!w) w = imported ? 'Bianco' : (game.playerColor === 'b' ? engineName : 'Tu');
@@ -4427,7 +4653,7 @@ function screenAnalisi(view, arg) {
   }
   var names = analysisNames(game);
   var side = (arg && (arg.side === 'w' || arg.side === 'b')) ? arg.side : defaultAnalysisSide(game, names);
-  var depthMs = [300, 1000].indexOf(settings().analysisMs) >= 0 ? settings().analysisMs : 300;
+  var depthMs = validAnalysisMs(settings().analysisMs);
   var eco = ecoMatch(moves.map(moveUci));
   var storedGame = (state.games || []).filter(function (g) { return g.id === game.id; })[0];
   if (storedGame && storedGame.analysisCache && !game.analysisCache) game.analysisCache = storedGame.analysisCache;
@@ -4450,6 +4676,14 @@ function screenAnalisi(view, arg) {
   var needsSetup = !!(arg && arg.setup) || game.mode === 'importata' ||
     game.level === 'importata' || game.mode === 'amico';
   function startAnalysis() {
+    var est = analysisEstimateSec(positions.length, depthMs);
+    confirmLongAnalysis(est, 'L’analisi ' + analysisOption(depthMs).label.toLowerCase() +
+      ' di ' + positions.length + ' posizioni').then(function (ok) {
+      if (ok) startAnalysisNow();
+      else if (!needsSetup) go('progressi');
+    });
+  }
+  function startAnalysisNow() {
     if (!engineReady()) {
       view.innerHTML = header('Analisi', '') + '<div class="feedback bad"><div class="fb-title">Motore non disponibile</div>Senza motore non posso dare un voto onesto. Ricarica l’app e riprova.</div>' +
         '<button class="btn primary block" id="an-exit-prog">Progressi</button>';
@@ -4458,7 +4692,9 @@ function screenAnalisi(view, arg) {
     }
     settings().analysisMs = depthMs; save();
     view.innerHTML = header('Analisi in corso', 'Il motore esamina ogni posizione (' +
-      (depthMs === 1000 ? 'profonda, 1 s' : 'rapida, 0,3 s') + ' a posizione): il voto sarà onesto.') +
+      analysisOption(depthMs).label.toLowerCase() + ', ' + analysisOption(depthMs).per +
+      ' a posizione, stima totale ≈ ' + fmtDuration(analysisEstimateSec(positions.length, depthMs)) +
+      '): il voto sarà onesto.') +
       '<div class="card"><div class="progress"><i id="an-bar" style="width:0%"></i></div>' +
       '<p class="muted" id="an-status">Posizione 0 di ' + positions.length + '</p>' +
       '<button class="btn danger block" id="an-cancel">Annulla analisi</button></div>';
@@ -4466,8 +4702,7 @@ function screenAnalisi(view, arg) {
     next();
   }
   if (needsSetup) {
-    var est300 = Math.max(1, Math.round(positions.length * 0.3));
-    var est1000 = Math.max(1, Math.round(positions.length * 1.0));
+    /* stime per opzione calcolate inline sotto */
     view.innerHTML = backBtn('progressi', 'Progressi') +
       header('Analisi Premium', esc(names.w) + ' ♔ vs ♚ ' + esc(names.b) + ' · ' + (game.result || '') +
         (eco ? ' · ' + esc(eco.code + ' ' + eco.name) : '')) +
@@ -4476,9 +4711,14 @@ function screenAnalisi(view, arg) {
       '<button type="button" data-v="w" class="' + (side === 'w' ? 'on' : '') + '">♔ ' + esc(names.w) + '</button>' +
       '<button type="button" data-v="b" class="' + (side === 'b' ? 'on' : '') + '">♚ ' + esc(names.b) + '</button></div>' +
       '<p class="muted small">La pagella confronta comunque entrambi i giocatori: questo sceglie voto principale, lezioni e momenti critici.</p>' +
-      '<h3>Profondità</h3><div class="seg" id="an-depth">' +
-      '<button type="button" data-v="300" class="' + (depthMs === 300 ? 'on' : '') + '">Rapida · 0,3 s/pos<br><span class="small">≈ ' + est300 + ' s totali</span></button>' +
-      '<button type="button" data-v="1000" class="' + (depthMs === 1000 ? 'on' : '') + '">Profonda · 1 s/pos<br><span class="small">≈ ' + est1000 + ' s totali</span></button></div>' +
+      '<h3>Profondità</h3><div class="seg seg-wrap" id="an-depth">' +
+      ANALYSIS_OPTIONS.map(function (o) {
+        return '<button type="button" data-v="' + o.ms + '" aria-pressed="' + (depthMs === o.ms) + '" class="' +
+          (depthMs === o.ms ? 'on' : '') + '">' + o.label + ' · ' + o.per + '/pos<br>' +
+          '<span class="small">≈ ' + fmtDuration(analysisEstimateSec(positions.length, o.ms)) + ' totali</span></button>';
+      }).join('') + '</div>' +
+      '<p class="muted small">Oltre 5 minuti stimati chiedo conferma prima di partire. ' +
+      'La scelta resta ricordata per le prossime analisi e per il batch import.</p>' +
       '<button class="btn primary block" id="an-start" style="margin-top:14px">Avvia analisi</button></div>';
     bindBack(view);
     $$('#an-side button', view).forEach(function (b) { b.onclick = function () {
@@ -4486,8 +4726,12 @@ function screenAnalisi(view, arg) {
       $$('#an-side button', view).forEach(function (x) { x.classList.toggle('on', x === b); });
     }; });
     $$('#an-depth button', view).forEach(function (b) { b.onclick = function () {
-      depthMs = Number(b.dataset.v);
-      $$('#an-depth button', view).forEach(function (x) { x.classList.toggle('on', x === b); });
+      depthMs = validAnalysisMs(Number(b.dataset.v));
+      settings().analysisMs = depthMs; save();
+      $$('#an-depth button', view).forEach(function (x) {
+        x.classList.toggle('on', x === b);
+        x.setAttribute('aria-pressed', String(x === b));
+      });
     }; });
     $('#an-start', view).onclick = function () { startAnalysis(); };
   }

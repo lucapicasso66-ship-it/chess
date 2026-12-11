@@ -248,7 +248,8 @@
         autoQueen: false,
         antiBlunder: true,
         showEval: false,
-        analysisMs: 300
+        analysisMs: 300,
+        engineMaxMs: 3000
       },
       profile: {
         puzzleRating: 1300,
@@ -687,7 +688,10 @@
         autoQueen: cleanBool(settings.autoQueen, d.settings.autoQueen),
         antiBlunder: cleanBool(settings.antiBlunder, d.settings.antiBlunder),
         showEval: cleanBool(settings.showEval, d.settings.showEval),
-        analysisMs: [300, 1000].indexOf(settings.analysisMs) >= 0 ? settings.analysisMs : 300
+        analysisMs: [300, 1000, 2000, 5000, 10000].indexOf(settings.analysisMs) >= 0
+          ? settings.analysisMs : 300,
+        engineMaxMs: [1000, 3000, 5000, 10000].indexOf(settings.engineMaxMs) >= 0
+          ? settings.engineMaxMs : 3000
       },
       profile: {
         puzzleRating: clampInt(profile.puzzleRating, 400, 3000, 1300),
