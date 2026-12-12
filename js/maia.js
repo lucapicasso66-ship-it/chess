@@ -76,6 +76,9 @@
   var ortRef = null;
   var downloadPromise = null;
   var loadPromise = null;
+  var predictChain = Promise.resolve(); /* serializza le inferenze */
+  var FETCH_IDLE_MS = 30000;   /* download appeso: abort dopo 30 s senza chunk */
+  var PREDICT_IDLE_MS = 45000; /* predict appeso: reject dopo 45 s senza progresso */
   var memoryAssets = {}; /* fallback senza Cache Storage */
 
   function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }
@@ -236,8 +239,25 @@
     }).catch(function () { return null; });
   }
 
-  function fetchAsset(asset, report) {
-    return fetch(asset.url, { mode: 'cors' }).then(function (response) {
+  function fetchAsset(asset, report, idleMs) {
+    var idle = isNum(idleMs) && idleMs > 0 ? idleMs : FETCH_IDLE_MS;
+    var controller = typeof AbortController !== 'undefined'
+      ? new AbortController() : null;
+    var timedOut = false;
+    var timer = null;
+    function arm() {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(function () {
+        timedOut = true;
+        if (controller) { try { controller.abort(); } catch (e) {} }
+      }, idle);
+    }
+    function disarm() { if (timer) { clearTimeout(timer); timer = null; } }
+    arm();
+    var init = { mode: 'cors' };
+    if (controller) init.signal = controller.signal;
+    return fetch(asset.url, init).then(function (response) {
+      arm();
       if (!response.ok)
         throw new Error('Maia: download fallito (' + response.status +
           ') per ' + asset.key);
@@ -261,6 +281,7 @@
             });
             return out.buffer;
           }
+          arm(); /* progresso: il timer di inattivita' riparte */
           chunks.push(step.value);
           received += step.value.byteLength;
           report(step.value.byteLength);
@@ -269,6 +290,7 @@
       }
       return pump();
     }).then(function (buffer) {
+      disarm();
       if (buffer.byteLength !== asset.bytes)
         throw new Error('Maia: dimensione inattesa per ' + asset.key +
           ' (' + buffer.byteLength + ' invece di ' + asset.bytes + ')');
@@ -277,6 +299,12 @@
           throw new Error('Maia: hash non corrispondente per ' + asset.key);
         return buffer;
       });
+    }).catch(function (err) {
+      disarm();
+      if (timedOut)
+        throw new Error('Maia: download interrotto, nessuna risposta da ' +
+          Math.round(idle / 1000) + ' s per ' + asset.key);
+      throw err;
     });
   }
 
@@ -454,8 +482,45 @@
     opts = opts || {};
     var self = clamp(isNum(selfElo) ? selfElo : 1500, 400, 3000);
     var oppo = clamp(isNum(oppoElo) ? oppoElo : self, 400, 3000);
-    var encoded = encodeFen(fen);
-    return ensureSession(opts.onProgress).then(function (sess) {
+    var encoded;
+    try { encoded = encodeFen(fen); }
+    catch (e) { return Promise.reject(e); } /* mai throw sincrono */
+    var idleMs = isNum(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs : PREDICT_IDLE_MS;
+    var timer = null, rejectIdle = null, settled = false;
+    function arm() {
+      if (settled) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(function () {
+        if (rejectIdle) rejectIdle(new Error(
+          'Maia: nessuna risposta da ' + Math.round(idleMs / 1000) +
+          ' s (download o inferenza bloccati)'));
+      }, idleMs);
+    }
+    function onProgress(p) {
+      arm(); /* il download avanza: non e' bloccato */
+      if (typeof opts.onProgress === 'function') opts.onProgress(p);
+    }
+    function run() {
+      arm();
+      return predictRun(fen, self, oppo, encoded, opts, onProgress);
+    }
+    /* Serializzato: un predict appeso non si sovrappone al successivo;
+       la catena segue il lavoro vero, non il timeout del chiamante. */
+    var work = predictChain.then(run, run);
+    predictChain = work.then(function () {}, function () {});
+    arm();
+    return Promise.race([work, new Promise(function (resolve, reject) {
+      rejectIdle = reject;
+    })]).then(function (r) {
+      settled = true; if (timer) clearTimeout(timer); return r;
+    }, function (e) {
+      settled = true; if (timer) clearTimeout(timer); throw e;
+    });
+  }
+
+  function predictRun(fen, self, oppo, encoded, opts, onProgress) {
+    return ensureSession(onProgress).then(function (sess) {
       var feeds = {
         tokens: new ortRef.Tensor('float32', encoded.tokens, [1, 64, 12]),
         elo_self: new ortRef.Tensor('float32', Float32Array.of(self), [1]),
@@ -508,6 +573,9 @@
       policyFromLogits: policyFromLogits,
       wdlFromLogits: wdlFromLogits,
       legalMoves: legalMoves,
+      fetchAsset: fetchAsset,
+      FETCH_IDLE_MS: FETCH_IDLE_MS,
+      PREDICT_IDLE_MS: PREDICT_IDLE_MS,
       ASSETS: ASSETS,
       TOTAL_BYTES: TOTAL_BYTES,
       CACHE_NAME: CACHE_NAME,
@@ -521,6 +589,7 @@
         session = null;
         loadPromise = null;
         downloadPromise = null;
+        predictChain = Promise.resolve();
         memoryAssets = {};
         state.phase = 'idle';
         state.loaded = false;

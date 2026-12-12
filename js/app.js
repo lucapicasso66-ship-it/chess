@@ -129,6 +129,12 @@ function pgnHeaderOf(game, name) {
   var v = m[1].replace(/["\[\]\\]/g, '').trim().slice(0, 60);
   return v && v !== '?' ? v : null;
 }
+/* Valore tag PGN sicuro: niente newline/parentesi/virgolette che
+   possano iniettare header falsi nel PGN esportato. */
+function cleanPgnTag(v) {
+  return String(v == null ? '' : v).replace(/[\r\n\[\]"]/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
 function pgnOfGame(game) {
   var built = chessFromGame(game);
   var chess = built.chess;
@@ -146,8 +152,8 @@ function pgnOfGame(game) {
       white = game.playerColor === 'b' ? engineName : 'Tu';
       black = game.playerColor === 'b' ? 'Tu' : engineName;
     }
-    chess.header('White', white);
-    chess.header('Black', black);
+    chess.header('White', cleanPgnTag(white) || 'Bianco');
+    chess.header('Black', cleanPgnTag(black) || 'Nero');
     chess.header('Result', game.result || '*');
     if (built.startFen) { chess.header('SetUp', '1'); chess.header('FEN', built.startFen); }
     return chess.pgn();
@@ -531,6 +537,13 @@ function beep(freq, dur) {
 function feedback(kind) {
   if (settings().vibrate && navigator.vibrate) { try { navigator.vibrate(kind === 'capture' || kind === 'check' ? [25, 40, 25] : 18); } catch (e) {} }
   beep(kind === 'check' ? 880 : kind === 'capture' ? 520 : kind === 'good' ? 740 : kind === 'bad' ? 220 : 440, 0.12);
+}
+/* Annunci screen reader (aria-live polite): mossa avversario,
+   scacco, risultato. Il toast resta assertive per gli avvisi. */
+function announce(msg) {
+  var el = $('#sr-live'); if (!el || !msg) return;
+  el.textContent = '';
+  setTimeout(function () { el.textContent = msg; }, 40);
 }
 function toast(msg, ms) {
   var root = $('#toast-root'); if (!root) return;
@@ -1148,7 +1161,8 @@ function analyze(fen, opts) {
   if (engineReady()) {
     return CC.engine.analyze(fen, opts || {}).then(function (r) {
       /* Se un retry ha riattivato Stockfish, l'etichetta non resta stantia. */
-      if (r && r.engine) updateEngineLabel(r.engine);
+      if (r && (r.engine === 'stockfish' || r.engine === 'fallback'))
+        updateEngineLabel(r.engine);
       return r;
     });
   }
@@ -1328,13 +1342,21 @@ function loadMaiaModule() {
   if (CC.maia && CC.maia.predict) return Promise.resolve(CC.maia);
   if (maiaScriptPromise) return maiaScriptPromise;
   maiaScriptPromise = new Promise(function (resolve, reject) {
+    var settled = false;
+    var timer = setTimeout(function () {
+      if (settled) return; settled = true;
+      maiaScriptPromise = null;
+      reject(new Error('Modulo Maia: caricamento bloccato (timeout)'));
+    }, 30000);
     var sc = document.createElement('script');
     sc.src = 'js/maia.js';
     sc.onload = function () {
+      if (settled) return; settled = true; clearTimeout(timer);
       if (CC.maia && CC.maia.predict) resolve(CC.maia);
       else { maiaScriptPromise = null; reject(new Error('Modulo Maia caricato ma incompleto')); }
     };
     sc.onerror = function () {
+      if (settled) return; settled = true; clearTimeout(timer);
       maiaScriptPromise = null;
       reject(new Error('Modulo Maia non disponibile in questa build'));
     };
@@ -1451,12 +1473,42 @@ function sampleMaiaMove(pred, fen) {
     top: top.slice(0, 3), wdl: normalizeMaiaWdl(pred.wdl) };
 }
 function maiaPredictMove(fen, selfElo, oppoElo, onProgress) {
-  return ensureMaiaReady(onProgress).then(function (api) {
-    return Promise.resolve(api.predict(fen, validMaiaElo(selfElo), validMaiaElo(oppoElo)));
+  /* Timeout di inattivita' su tutto il percorso (modulo, cache,
+     download, inferenza): il progresso del download lo resetta.
+     Senza, un download/inferenza appesi lasciavano busy=true e la
+     partita bloccata senza retry. Il predict vero resta serializzato
+     dentro maia.js, quindi un retry non sovrappone run appesi. */
+  var timer = null, rejectIdle = null, settled = false;
+  function arm() {
+    if (settled) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(function () {
+      if (rejectIdle) rejectIdle(new Error(
+        'Maia non risponde da 45 s (download o inferenza bloccati)'));
+    }, 45000);
+  }
+  function progress(p) {
+    arm();
+    if (!onProgress) return;
+    var pct = typeof p === 'number' ? p : maiaProgressPct(p);
+    if (pct != null) onProgress(pct);
+  }
+  arm();
+  var work = ensureMaiaReady(progress).then(function (api) {
+    arm();
+    return Promise.resolve(api.predict(fen, validMaiaElo(selfElo),
+      validMaiaElo(oppoElo), { onProgress: progress }));
   }).then(function (pred) {
     var sampled = sampleMaiaMove(pred, fen);
     if (!sampled) throw new Error('Maia non ha proposto una mossa valida');
     return sampled;
+  });
+  return Promise.race([work, new Promise(function (resolve, reject) {
+    rejectIdle = reject;
+  })]).then(function (r) {
+    settled = true; if (timer) clearTimeout(timer); return r;
+  }, function (e) {
+    settled = true; if (timer) clearTimeout(timer); throw e;
   });
 }
 function pvSanList(fen, pv, max) {
@@ -1997,6 +2049,11 @@ function renderPuzzle(container, opts) {
     return checkAlternative(fenBefore, clone.fen(), userColor).then(function (okAlt) {
       if (!ct.alive() || finished) return false;
       busy = false;
+      if (okAlt == null) {
+        say('Controllo non riuscito', 'Il motore non ha risposto: riprova la mossa, non conta come errore.', 'warn');
+        board.render();
+        return false;
+      }
       if (okAlt) {
         applyUci(chess, uci); board.setPosition(chess, mv);
         finish(true, 'Mossa diversa dalla soluzione, ma il motore conferma che vince lo stesso. Ottimo occhio.');
@@ -2047,17 +2104,32 @@ function renderPuzzle(container, opts) {
   playOpponent();
 }
 function checkAlternative(fenBefore, fenAfter, userColor) {
-  if (!engineReady()) return Promise.resolve(false);
+  /* true = alternativa valida, false = non valida,
+     null = dati assenti (cancelled/timeout/linee vuote): non giudicare. */
+  if (!engineReady()) return Promise.resolve(null);
   return Promise.all([
     analyze(fenBefore, { movetime: 500, multipv: 1 }),
     analyze(fenAfter, { movetime: 500, multipv: 1 })
   ]).then(function (res) {
-    var bestCp = cpOfLine(res[0].lines && res[0].lines[0]);
-    var afterCp = cpOfLine(res[1].lines && res[1].lines[0]);
+    var before = res[0] || {}, after = res[1] || {};
+    /* Matto dato dall'utente: dopo la sua mossa tocca all'avversario
+       ed e' scacco matto. analyze ritorna lines:[] terminale. */
+    if (after.terminal === 'checkmate') return true;
+    var bestLine = before.lines && before.lines[0];
+    if (!bestLine || before.cancelled || before.timeout) return null;
+    var afterCp;
+    var afterLine = after.lines && after.lines[0];
+    if (afterLine) {
+      if (after.cancelled || after.timeout) return null;
+      afterCp = cpOfLine(afterLine);
+    } else if (after.terminal === 'stalemate' || after.terminal === 'draw') {
+      afterCp = 0; /* patta forzata: si confronta con la migliore */
+    } else return null;
+    var bestCp = cpOfLine(bestLine);
     var wpBest = userColor === 'w' ? winPct(bestCp) : 100 - winPct(bestCp);
     var wpAfter = userColor === 'w' ? winPct(afterCp) : 100 - winPct(afterCp);
     return wpAfter >= wpBest - 8; /* anche in posizioni pari/difensive: conta il confronto con la migliore, non una soglia assoluta; 8 punti assorbe il rumore del motore di riserva */
-  }).catch(function () { return false; });
+  }).catch(function () { return null; });
 }
 
 /* ---------- RIPASSO ERRORI ---------- */
@@ -2098,6 +2170,11 @@ function renderMistake(container, mistake, opts) {
       var judge = function (ok) {
         busy = false;
         if (finished || !ct.alive()) return false;
+        if (ok == null) {
+          msg.className = 'feedback warn';
+          msg.innerHTML = '<div class="fb-title">Controllo non riuscito</div>Il motore non ha risposto: riprova la mossa.';
+          board.render(); return false;
+        }
         if (ok) {
           applyUci(chess, uci); board.setPosition(chess, mv); complete(true);
           return true;
@@ -3254,7 +3331,7 @@ var FRIEND_MAX_MOVES = 600;
 var lastFriendHash = '';
 
 function cleanFriendName(v, fallback) {
-  var n = String(v == null ? '' : v).replace(/[<>"']/g, '').trim().slice(0, 24);
+  var n = String(v == null ? '' : v).replace(/[<>'"\r\n\[\]]/g, '').trim().slice(0, 24);
   return n || fallback || 'Amico';
 }
 function b64urlEncode(str) {
@@ -4074,6 +4151,7 @@ function analyzeOneGame(game, ms, isCancelled, onPos) {
     if (onPos) onPos(i, positions.length);
     var probe = tryChess(positions[i]);
     if (probe && (probe.isCheckmate() || probe.isStalemate() || probe.isDraw())) {
+      consecutiveSkips = 0; /* posizione risolta senza motore: non e' un salto */
       evals.push({ cp: probe.isCheckmate() ? (probe.turn() === 'w' ? -1500 : 1500) : 0, bestmove: null, pv: [] });
       i++; return step();
     }
@@ -5210,7 +5288,7 @@ function renderGame(view, game) {
       var wp = winPct(cpOfLine(line));
       var part = bar.querySelector('.white-part'), lab = $('#eval-label', view);
       if (part) part.style.height = wp + '%';
-      if (lab) lab.textContent = line.mate != null ? ('M' + Math.abs(line.mate)) : ((line.cp >= 0 ? '+' : '') + (line.cp / 100).toFixed(1));
+      if (lab) lab.textContent = line.mate != null ? ((line.mate >= 0 ? '+M' : '\u2212M') + Math.abs(line.mate)) : ((line.cp >= 0 ? '+' : '') + (line.cp / 100).toFixed(1));
       var box = $('#eval-line', view);
       if (box) {
         if (evalMax) {
@@ -5380,7 +5458,11 @@ function renderGame(view, game) {
         if (clocks && TIME_CONTROLS[game.tc]) clocks[opp] += TIME_CONTROLS[game.tc].inc;
         feedback(chess.inCheck() ? 'check' : mv.captured ? 'capture' : 'move');
         persist(); refresh(mv); renderMaiaInfo();
-        if (!checkGameEnd()) statusText();
+        if (!checkGameEnd()) {
+          statusText();
+          announce('Avversario: ' + sanIt(mv.san) +
+            (chess.inCheck() ? ', scacco' : '') + '. Tocca a te.');
+        }
       }, wait);
     }).catch(function (e) {
       busy = false; syncUndo();
@@ -5442,6 +5524,7 @@ function renderGame(view, game) {
       }
     }
     save(true);
+    announce(text + ' Risultato: ' + result + '.');
     say('<div class="fb-title">' + esc(text) + '</div>Risultato: ' + esc(result) + botMsg +
       '<div class="grid2" style="margin-top:12px"><button class="btn primary" id="end-analyze">Analizza con voto</button>' +
       '<button class="btn" id="end-new">Nuova partita</button></div>' +
@@ -5496,22 +5579,27 @@ function renderGame(view, game) {
     hintBusy = true;
     if (!engineReady()) { hintBusy = false; toast('Motore non disponibile per i consigli.'); return; }
     hintLevel = Math.min(3, hintLevel + 1); game.hintsUsed = (game.hintsUsed || 0) + 1; persist();
+    var hintFen = chess.fen(), hintLvl = hintLevel;
     say('<div class="fb-title"><span class="spin"></span> Cerco un consiglio…</div>');
-    analyze(chess.fen(), { movetime: 700, multipv: 3 }).then(function (r) {
+    analyze(hintFen, { movetime: 700, multipv: 3 }).then(function (r) {
       hintBusy = false;
-      if (over || !ct.alive()) return;
-      var best = r.bestmove; if (!best) return;
+      /* Anti-stale: se la posizione e' cambiata (mossa/undo) mentre
+         il motore calcolava, freccia e testo vecchi non si applicano. */
+      if (over || !ct.alive() || chess.fen() !== hintFen ||
+          chess.turn() !== game.playerColor) return;
+      var best = r.bestmove;
+      if (!best || r.cancelled) { say('Consiglio non disponibile ora.', 'bad'); return; }
       var text = null;
-      if (CC.coach && CC.coach.hintFor) { try { text = CC.coach.hintFor(chess.fen(), best, hintLevel); } catch (e) {} }
-      if (hintLevel === 1) say('<div class="fb-title">Consiglio 1/3</div>' + esc(text || 'Cerca scacchi, catture e minacce: c’è una mossa nettamente migliore.'), 'warn');
-      else if (hintLevel === 2) {
+      if (CC.coach && CC.coach.hintFor) { try { text = CC.coach.hintFor(hintFen, best, hintLvl); } catch (e) {} }
+      if (hintLvl === 1) say('<div class="fb-title">Consiglio 1/3</div>' + esc(text || 'Cerca scacchi, catture e minacce: c’è una mossa nettamente migliore.'), 'warn');
+      else if (hintLvl === 2) {
         board.hintSquare = best.slice(0, 2); board.render();
         say('<div class="fb-title">Consiglio 2/3</div>' + esc(text || ('Il pezzo da muovere è in ' + best.slice(0, 2) + '.')), 'warn');
       } else {
         board.setArrows([{ from: best.slice(0, 2), to: best.slice(2, 4) }]);
         var hintMate = (r.lines[0] || {}).mate != null ? r.lines[0].mate : null;
-        var expl = explainSafe({ fenBefore: chess.fen(), playedUci: best, bestUci: best, cpBefore: cpOfLine(r.lines && r.lines[0]), cpAfter: cpOfLine(r.lines && r.lines[0]), mateBest: hintMate, mateAfter: hintMate, pvBest: (r.lines[0] || {}).pv });
-        say('<div class="fb-title">Consiglio 3/3: ' + esc(sanOfUci(chess.fen(), best)) + '</div>' + esc(text || (expl && (expl.body || expl.title)) || 'È la mossa preferita dal motore: segui la freccia e poi chiediti perché funziona.'), 'warn');
+        var expl = explainSafe({ fenBefore: hintFen, playedUci: best, bestUci: best, cpBefore: cpOfLine(r.lines && r.lines[0]), cpAfter: cpOfLine(r.lines && r.lines[0]), mateBest: hintMate, mateAfter: hintMate, pvBest: (r.lines[0] || {}).pv });
+        say('<div class="fb-title">Consiglio 3/3: ' + esc(sanOfUci(hintFen, best)) + '</div>' + esc(text || (expl && (expl.body || expl.title)) || 'È la mossa preferita dal motore: segui la freccia e poi chiediti perché funziona.'), 'warn');
       }
     }).catch(function () { hintBusy = false; if (!over && ct.alive()) say('Consiglio non disponibile ora.', 'bad'); });
   };
@@ -5535,14 +5623,26 @@ function renderGame(view, game) {
     if (over || busy || !ct.alive()) return;
     if (chess.history().length < 20) { say('<div class="fb-title">Troppo presto per la patta</div>Il motore non accetta proposte prima della mossa 10: gioca la posizione.', 'warn'); return; }
     if (!engineReady()) { toast('Motore non disponibile per valutare la patta.'); return; }
+    var drawFen = chess.fen();
+    busy = true; syncUndo();
     say('<div class="fb-title"><span class="spin"></span> Il motore valuta la proposta…</div>');
-    analyze(chess.fen(), { movetime: 600, multipv: 1 }).then(function (r) {
-      if (over || !ct.alive()) return;
-      var cp = cpOfLine(r.lines && r.lines[0]);
+    analyze(drawFen, { movetime: 600, multipv: 1 }).then(function (r) {
+      busy = false; syncUndo();
+      /* Anti-stale: niente finish() su una posizione gia' superata. */
+      if (over || !ct.alive() || chess.fen() !== drawFen) return;
+      var line = r && r.lines && r.lines[0];
+      if (!line || r.cancelled || r.timeout) {
+        say('<div class="fb-title">Valutazione non riuscita</div>Il motore non ha dato un giudizio: la partita continua, riprova tra qualche mossa.', 'warn');
+        return;
+      }
+      var cp = cpOfLine(line);
       var wpEngine = game.playerColor === 'w' ? 100 - winPct(cp) : winPct(cp);
       if (wpEngine <= 55) finish('1/2-1/2', 'Il motore accetta la patta. 🤝');
       else { say('<div class="fb-title">Patta rifiutata</div>Il motore si sente in vantaggio e vuole continuare.', 'warn'); }
-    }).catch(function () { if (ct.alive()) toast('Valutazione non riuscita.'); });
+    }).catch(function () {
+      busy = false; syncUndo();
+      if (ct.alive() && !over) toast('Valutazione non riuscita.');
+    });
   };
   $('#btn-resign', view).onclick = function () {
     if (over) return;
@@ -5771,10 +5871,10 @@ function pvSanLine(fen, pv, max) {
 }
 function annotatedPgn(game, moves, analyses, eco, names) {
   var head = ['[Event "Scacchi Coach — analisi"]', '[Site "Offline"]',
-    '[White "' + String(names.w).replace(/"/g, '') + '"]',
-    '[Black "' + String(names.b).replace(/"/g, '') + '"]',
+    '[White "' + (cleanPgnTag(names.w) || 'Bianco') + '"]',
+    '[Black "' + (cleanPgnTag(names.b) || 'Nero') + '"]',
     '[Result "' + (game.result || '*') + '"]'];
-  if (eco) { head.push('[ECO "' + eco.code + '"]'); head.push('[Opening "' + String(eco.name).replace(/"/g, '') + '"]'); }
+  if (eco) { head.push('[ECO "' + cleanPgnTag(eco.code) + '"]'); head.push('[Opening "' + cleanPgnTag(eco.name) + '"]'); }
   var sf = startFenOf(game);
   if (sf) { head.push('[SetUp "1"]'); head.push('[FEN "' + sf + '"]'); }
   var parts = [];
@@ -5971,6 +6071,7 @@ function screenAnalisi(view, arg) {
     var fen = positions[i];
     var probe = tryChess(fen);
     if (probe && (probe.isCheckmate() || probe.isStalemate() || probe.isDraw())) {
+      consecutiveSkips = 0; /* posizione risolta senza motore: non e' un salto */
       var cp = probe.isCheckmate() ? (probe.turn() === 'w' ? -1500 : 1500) : 0;
       evals.push({ cp: cp, bestmove: null, pv: [] }); i++; next(); return;
     }
@@ -6951,12 +7052,14 @@ function screenPosizione(view, arg) {
     '<button class="btn" id="pos-flip">⇅ Capovolgi</button><button class="btn" id="pos-play">Gioca da qui</button></div>';
   bindBack(view);
   var ct = compToken(view);
+  var posToken = 0;
   var board = new Board($('#pos-board', view), {
     chess: chess, orientation: chess.turn(), movableColor: null, interactive: true,
     onMove: function (from, to, promo) {
       var clone = tryChess(chess.fen()); var mv;
       try { mv = applyUci(clone, from + to + (promo || '')); } catch (e) { return Promise.resolve(false); }
       applyUci(chess, from + to + (promo || ''));
+      posToken++; /* invalida un'analisi in corso sulla vecchia posizione */
       board.setPosition(chess, mv); board.setArrows([]);
       $('#pos-msg', view).innerHTML = 'Ultima mossa: <strong>' + esc(sanIt(mv.san)) + '</strong> · FEN: <span class="small">' + esc(chess.fen()) + '</span>';
       return Promise.resolve(true);
@@ -6966,9 +7069,9 @@ function screenPosizione(view, arg) {
   $('#pos-analyze', view).onclick = function () {
     if (!engineReady()) { toast('Motore non disponibile.'); return; }
     var msg = $('#pos-msg', view); msg.innerHTML = '<span class="spin"></span> Analizzo…';
-    var fenNow = chess.fen();
+    var fenNow = chess.fen(), token = ++posToken;
     analyze(fenNow, { movetime: 1200, multipv: 3 }).then(function (r) {
-      if (!ct.alive()) return;
+      if (!ct.alive() || token !== posToken || chess.fen() !== fenNow) return;
       var lines = (r.lines || []).map(function (l, i) {
         var pvSan = [], c = tryChess(fenNow);
         try { (l.pv || []).slice(0, 6).forEach(function (u) { pvSan.push(sanIt(applyUci(c, u).san)); }); } catch (e) {}
@@ -6977,9 +7080,12 @@ function screenPosizione(view, arg) {
       }).join('');
       msg.innerHTML = '<div class="fb-title">Linee del motore</div>' + (lines || 'Nessuna linea disponibile.');
       if (r.bestmove) board.setArrows([{ from: r.bestmove.slice(0, 2), to: r.bestmove.slice(2, 4) }]);
-    }).catch(function () { if (ct.alive()) msg.textContent = 'Analisi non riuscita.'; });
+    }).catch(function () {
+      if (ct.alive() && token === posToken && chess.fen() === fenNow)
+        msg.textContent = 'Analisi non riuscita.';
+    });
   };
-  $('#pos-undo', view).onclick = function () { chess.undo(); board.setPosition(chess, null); board.setArrows([]); };
+  $('#pos-undo', view).onclick = function () { posToken++; chess.undo(); board.setPosition(chess, null); board.setArrows([]); };
   $('#pos-flip', view).onclick = function () { board.flip(); };
   $('#pos-play', view).onclick = function () {
     var game = { id: uid(), playerColor: chess.turn(), level: clamp(Math.round(numOr(settings().level, 1300)), 600, 2800), mode: 'allenamento', tc: 'nessuno',
@@ -7018,6 +7124,9 @@ function moduleCheck() {
   if (!CC.store) missing.push('salvataggio');
   if (!Array.isArray(CC.puzzles) || !CC.puzzles.length) missing.push('puzzle');
   if (!CC.content) missing.push('contenuti');
+  if (!Array.isArray(CC.eco) || !CC.eco.length) missing.push('aperture ECO');
+  if (!isObj(CC.study) || !Array.isArray(CC.study.games) ||
+      !Array.isArray(CC.study.lessons)) missing.push('biblioteca di studio');
   var el = $('#module-warning');
   if (missing.length && el) {
     el.hidden = false;

@@ -1608,6 +1608,7 @@
   function enqueue(fn, cancelledValue, deadlineMs, timeoutValue) {
     var gen = generation;
     var ctx = {
+      gen: gen,
       aborted: false,
       deadlineAt: Date.now() + (deadlineMs || 12000)
     };
@@ -1665,6 +1666,14 @@
     return !!(ctx && (ctx.aborted || Date.now() > ctx.deadlineAt));
   }
 
+  /* stop()/terminate() durante l'handshake: la generazione cambia
+     mentre ensureStockfish attende; senza ricontrollo la ricerca
+     partirebbe comunque e risolverebbe con una bestmove invece
+     di 'cancelled'. */
+  function opCancelled(ctx) {
+    return !!(ctx && ctx.gen != null && ctx.gen !== generation);
+  }
+
   function normalizeOpts(opts) {
     opts = opts || {};
     return {
@@ -1692,7 +1701,7 @@
     if (Chess) {
       try { new Chess(fen); }
       catch (e) {
-        return { bestmove: null, lines: [], engine: engineMode || 'fallback',
+        return { bestmove: null, lines: [], engine: null,
                  error: 'Posizione non valida' };
       }
     }
@@ -1701,15 +1710,15 @@
       var info = materialInfo(st);
       var moves = legalMoves(st);
       if (!moves.length) {
-        return { bestmove: null, lines: [], engine: engineMode || 'fallback',
+        return { bestmove: null, lines: [], engine: null,
                  terminal: inCheck(st, st.turn) ? 'checkmate' : 'stalemate' };
       }
       if (info.insufficient || (st.half >= 100 && !hasMateIn1(st, moves))) {
-        return { bestmove: null, lines: [], engine: engineMode || 'fallback',
+        return { bestmove: null, lines: [], engine: null,
                  terminal: 'draw' };
       }
     } catch (e) {
-      return { bestmove: null, lines: [], engine: engineMode || 'fallback',
+      return { bestmove: null, lines: [], engine: null,
                error: String(e && e.message || e) };
     }
     return null;
@@ -1720,6 +1729,8 @@
     var pre = preCheck(fen);
     if (pre) return pre;
     var mode = await ensureStockfish('analyze', ctx);
+    if (opCancelled(ctx))
+      return { bestmove: null, lines: [], engine: null, cancelled: true };
     if (opAborted(ctx))
       return { bestmove: null, lines: [], engine: 'fallback',
                timeout: true, error: 'timeout totale motore' };
@@ -1743,7 +1754,7 @@
        opts.deadlineMs esplicita (anti-blunder UI: 6 s) resta sovrana. */
     var deadline = o.deadlineMs || Math.max(12000, o.movetime + 10000);
     return enqueue(function (ctx) { return analyzeRaw(fen, opts, ctx); },
-      { bestmove: null, lines: [], engine: engineMode || 'fallback', cancelled: true },
+      { bestmove: null, lines: [], engine: null, cancelled: true },
       deadline,
       function () {
         noteEngine('fallback',
@@ -2181,6 +2192,7 @@
     var pre = preCheck(fen);
     if (pre) return null;
     var mode = await ensureStockfish('bestmove', ctx);
+    if (opCancelled(ctx)) return null;
     if (opAborted(ctx)) return null;
 
     /* Senza personalita' i livelli alti usano l'Elo nativo Stockfish
@@ -2275,7 +2287,8 @@
       depth: line && line.depth ? line.depth : 0,
       pv: line && line.pv && line.pv.length ? line.pv.slice()
         : (uci ? [uci] : []),
-      engine: (res && res.engine) || engineMode || 'fallback',
+      engine: res && 'engine' in res ? res.engine
+        : (engineMode || 'fallback'),
       movetime: movetime
     };
     if (res && res.terminal) out.terminal = res.terminal;
@@ -2291,6 +2304,9 @@
     var pre = preCheck(fen);
     if (pre) return fullShape(pre, mt);
     var mode = await ensureStockfish('bestmove', ctx);
+    if (opCancelled(ctx))
+      return fullShape({ bestmove: null, lines: [], engine: null,
+                         cancelled: true }, mt);
     if (opAborted(ctx))
       return fullShape({ bestmove: null, lines: [], engine: 'fallback',
                          timeout: true }, mt);
@@ -2338,7 +2354,7 @@
     /* Deadline dura: tempo di calcolo scelto + 3 s per avvio/coda. */
     return enqueue(function (ctx) { return bestMoveFullRaw(fen, mt, ctx); },
       fullShape({ bestmove: null, lines: [], cancelled: true,
-                  engine: engineMode || 'fallback' }, mt),
+                  engine: null }, mt),
       mt + 3000,
       function () {
         noteEngine('fallback',
