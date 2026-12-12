@@ -98,6 +98,7 @@
     var code = { p: 1, n: 2, b: 3, r: 4, q: 5, k: 6 };
     var kings = { w: 0, b: 0 };
     var counts = { w: [0,0,0,0,0,0,0], b: [0,0,0,0,0,0,0] };
+    var bishopSq = [0, 0]; /* alfieri per colore di casa (parita' r+f) */
     for (var r = 0; r < 8; r++) {
       var f = 0;
       for (var i = 0; i < rows[r].length; i++) {
@@ -109,6 +110,7 @@
         var white = ch === ch.toUpperCase();
         board[r * 8 + f] = white ? a : -a;
         counts[white ? 'w' : 'b'][a]++;
+        if (a === 3) bishopSq[(r + f) & 1]++;
         if (a === 6) kings[white ? 'w' : 'b']++;
         f++;
       }
@@ -176,6 +178,13 @@
       castling: castling,
       ep: ep,
       half: half,
+      /* Conteggi per tipo (entrambi i colori) + alfieri per colore di
+         casa: aggiornati da make/unmake, danno il materiale
+         insufficiente in O(1) a ogni nodo senza scandire 64 case. */
+      mat: [0, counts.w[1] + counts.b[1], counts.w[2] + counts.b[2],
+            counts.w[3] + counts.b[3], counts.w[4] + counts.b[4],
+            counts.w[5] + counts.b[5], 2],
+      bishopSq: bishopSq,
       score: 0,       /* valutazione dal punto di vista del Bianco */
       kingEg: false
     };
@@ -219,6 +228,17 @@
       (pieces === bishops + 2 && bishopColors !== 3);
     return { nonPawn: nonPawn, pieces: pieces, queens: queens,
              insufficient: insufficient };
+  }
+
+  /* Materiale insufficiente O(1) dai conteggi incrementali: stessa
+     logica di materialInfo (niente pedoni/torri/donne; R vs R, R+pezzo
+     minore vs R, soli alfieri su case dello stesso colore). */
+  function insufficientNow(st) {
+    if (!st.mat) return materialInfo(st).insufficient;
+    var mat = st.mat;
+    if (mat[1] || mat[4] || mat[5]) return false;
+    if (2 + mat[2] + mat[3] <= 3) return true;
+    return mat[2] === 0 && !(st.bishopSq[0] && st.bishopSq[1]);
   }
 
   function computeScore(st) {
@@ -386,6 +406,21 @@
     b[m.from] = 0;
     if (capturedPiece) b[capSq] = 0;
     b[m.to] = placed;
+    if (st.mat) {
+      if (capturedPiece) {
+        st.mat[Math.abs(capturedPiece)]--;
+        if (Math.abs(capturedPiece) === 3)
+          st.bishopSq[((capSq >> 3) + (capSq & 7)) & 1]--;
+      }
+      if (m.promo) {
+        st.mat[1]--; st.mat[m.promo]++;
+        if (m.promo === 3)
+          st.bishopSq[((m.to >> 3) + (m.to & 7)) & 1]++;
+      } else if (Math.abs(piece) === 3) {
+        st.bishopSq[((m.from >> 3) + (m.from & 7)) & 1]--;
+        st.bishopSq[((m.to >> 3) + (m.to & 7)) & 1]++;
+      }
+    }
     if (m.flags & 4) { /* arrocco: muovi anche la torre */
       var rookFrom, rookTo;
       if (m.to > m.from) { rookFrom = m.from + 3; rookTo = m.from + 1; }
@@ -414,6 +449,21 @@
     st.turn = -st.turn;
     var turn = st.turn;
     var placed = b[m.to];
+    if (st.mat) {
+      if (m.promo) {
+        st.mat[m.promo]--; st.mat[1]++;
+        if (m.promo === 3)
+          st.bishopSq[((m.to >> 3) + (m.to & 7)) & 1]--;
+      } else if (Math.abs(placed) === 3) {
+        st.bishopSq[((m.to >> 3) + (m.to & 7)) & 1]--;
+        st.bishopSq[((m.from >> 3) + (m.from & 7)) & 1]++;
+      }
+      if (undo.capturedPiece) {
+        st.mat[Math.abs(undo.capturedPiece)]++;
+        if (Math.abs(undo.capturedPiece) === 3)
+          st.bishopSq[((undo.capSq >> 3) + (undo.capSq & 7)) & 1]++;
+      }
+    }
     b[m.from] = m.promo ? turn * 1 : placed;
     b[m.to] = 0;
     if (undo.capturedPiece) b[undo.capSq] = undo.capturedPiece;
@@ -521,6 +571,10 @@
   }
 
   function qsearch(st, alpha, beta, ply) {
+    /* Materiale insufficiente raggiunto in ricerca (es. Bxd5 che
+       lascia A vs R): patta subito, mai il valore statico del pezzo
+       rimasto. Il matto e' impossibile con questo materiale. */
+    if (insufficientNow(st)) return { score: 0, pv: [] };
     if (budgetExhausted()) return { score: st.turn * st.score, pv: [] };
     var turn = st.turn;
     var checked = inCheck(st, turn);
@@ -565,6 +619,7 @@
   }
 
   function search(st, depth, alpha, beta, ply) {
+    if (insufficientNow(st)) return { score: 0, pv: [] };
     if (budgetExhausted()) return { score: st.turn * st.score, pv: [] };
     if (depth <= 0) return qsearch(st, alpha, beta, ply);
     var moves = legalMoves(st);
@@ -1437,7 +1492,28 @@
       if (bestmove && lines.length && lines[0].pv[0] === bestmove)
         bestmoveUnscored = false;
     }
-    lines = lines.slice(0, multipv || 1);
+    /* Riempi gli slot MultiPV mancanti: a fine ricerca puo' esserci
+       solo la linea 1 alla profondita' massima (d20) e le altre
+       all'iterazione precedente (d19) o solo bound. Troncare a una
+       linea perde secondBest/onlyMove: meglio le migliori restanti
+       (esatte prima delle bound, piu' profonde prima, poi punteggio),
+       senza duplicare pv[0] e con la bestmove che resta in testa. */
+    var want = multipv || 1;
+    if (lines.length && lines.length < want) {
+      var inLines = {};
+      lines.forEach(function (l) { inLines[l.pv[0]] = true; });
+      [exact, bound].forEach(function (pool) {
+        pool.slice().sort(function (x, y) {
+          return ((y.depth || 0) - (x.depth || 0)) ||
+            (lineKey(y) - lineKey(x));
+        }).forEach(function (l) {
+          if (lines.length >= want || inLines[l.pv[0]]) return;
+          inLines[l.pv[0]] = true;
+          lines.push(l);
+        });
+      });
+    }
+    lines = lines.slice(0, want);
     lines.forEach(function (l, i) { l.multipv = i + 1; });
     if (!bestmove && lines.length) bestmove = lines[0].pv[0];
     if (!lines.length) {

@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+62b26b770027';
+var APP_VERSION = '1.0.0+73709fac0aec';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -51,6 +51,12 @@ var PRECACHE = [
   './data/study.js',
   './data/openings-eco.js',
   './vendor/chess.global.js',
+  /* PeerJS (partita live): esiste in ENTRAMBE le distribuzioni ed è
+   * caricato sincrono da index.html, quindi precache obbligatorio:
+   * da optional un fallimento silenzioso degradava la live offline
+   * senza retry né traccia. La segnalazione WebRTC richiede rete,
+   * ma la libreria deve esserci, coerente con la versione. */
+  './vendor/peerjs.min.js',
   './vendor/stockfish-19-lite-single.js',
   './manifest.webmanifest',
   './icons/icon.svg',
@@ -66,11 +72,6 @@ var PRECACHE = [
  * data/study.js è qui per robustezza: se una build non lo include,
  * l'app si installa comunque senza la biblioteca. */
 var PRECACHE_OPTIONAL = [
-  /* PeerJS (partita live): richiede rete per segnalazione/WebRTC,
-   * ma precaricarlo rende l'avvio live istantaneo e coerente con
-   * la versione pubblicata. Optional: se una build non lo include,
-   * l'installazione offline non deve fallire per questo. */
-  './vendor/peerjs.min.js',
   './vendor/stockfish-19-lite-single.wasm',
   './vendor/stockfish-19-lite-single.wasm.b64.txt',
   './icons/icon-192.png',
@@ -108,8 +109,33 @@ function wasmInCache(cache) {
   })).then(function (hits) { return hits.indexOf(true) >= 0; });
 }
 
-function verifyWasm(cache) {
-  return wasmInCache(cache).then(function (ok) {
+/* Anche le icone PNG vanno verificate post-install, come il WASM:
+ * su Pages arrivano da ICON_B64 (put che può fallire in silenzio),
+ * in locale da cache.add optional. Senza verifica, icona mancante =
+ * installazione/manifest degradati offline senza traccia. Retry
+ * singolo: re-put da base64 se disponibile, altrimenti cache.add. */
+var ICON_URLS = ['./icons/icon-192.png', './icons/icon-512.png'];
+
+function verifyIcons(cache) {
+  return Promise.all(ICON_URLS.map(function (url) {
+    return cache.match(url).then(function (hit) {
+      if (hit) return null;
+      var name = url.split('/').pop();
+      var retry = ICON_B64[name]
+        ? cache.put(url, iconResponse(name))
+        : cache.add(url);
+      return retry.catch(function () {}).then(function () {
+        return cache.match(url);
+      }).then(function (hit2) { return hit2 ? null : url; },
+        function () { return url; });
+    }, function () { return url; });
+  })).then(function (results) {
+    return results.filter(function (url) { return !!url; });
+  });
+}
+
+function verifyPrecache(cache) {
+  var wasmCheck = wasmInCache(cache).then(function (ok) {
     if (ok) return true;
     /* Un solo ritento: rete ballerina al primo install non deve
      * lasciare l'app senza motore fino al prossimo aggiornamento. */
@@ -117,9 +143,17 @@ function verifyWasm(cache) {
       return cache.add(url).catch(function () { /* assente in questa
         distribuzione: è atteso per una delle due forme */ });
     })).then(function () { return wasmInCache(cache); });
-  }).then(function (ok) {
-    var status = { ok: ok, version: APP_VERSION,
-      missing: ok ? [] : WASM_URLS.slice(), at: Date.now() };
+  });
+  return Promise.all([wasmCheck, verifyIcons(cache)])
+    .then(function (results) {
+    var wasmOk = results[0];
+    var missingIcons = results[1];
+    var ok = wasmOk && !missingIcons.length;
+    var missing = (wasmOk ? [] : WASM_URLS.slice())
+      .concat(missingIcons);
+    var status = { ok: ok, wasmOk: wasmOk,
+      iconsOk: !missingIcons.length, version: APP_VERSION,
+      missing: missing, at: Date.now() };
     var flag = cache.put(PRECACHE_STATUS_URL, new Response(
       JSON.stringify(status),
       { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -152,7 +186,7 @@ self.addEventListener('install', function (event) {
             .catch(function () {}));
         });
         return Promise.all(jobs).then(function () {
-          return verifyWasm(cache);
+          return verifyPrecache(cache);
         }).then(function () {
           /* Aggiornamento scoperto senza finestre aperte (controllo
              in background): attiva subito, così la prossima apertura

@@ -326,7 +326,11 @@
       var givenKey = null;
       if (typeof m.classification === 'string') givenKey = m.classification;
       else if (m.classification && typeof m.classification.key === 'string') givenKey = m.classification.key;
-      var key = (givenKey && counts.hasOwnProperty(givenKey)) ? givenKey : cls.key;
+      /* 'sconosciuta' dichiarata dal chiamante va onorata: senza,
+         riclassificare dai cp (magari stantii) la farebbe rientrare
+         in conteggi/ACPL/critici come se fosse stata valutata. */
+      var key = givenKey === 'sconosciuta' ? 'sconosciuta'
+        : (givenKey && counts.hasOwnProperty(givenKey)) ? givenKey : cls.key;
       // Mossa saltata (motore muto su quella posizione): mai
       // giudicata, peso 0, fuori da conteggi/ACPL/critici.
       if (m.skipped) key = 'sconosciuta';
@@ -360,7 +364,8 @@
       // Centipawn loss (cap +-1000), dal punto di vista di chi muove
       var ref = cpFor(color, isNum(m.cpBest) ? m.cpBest : m.cpBefore);
       var aft = cpFor(color, m.cpAfter);
-      if (!isForced && !isBook && ref !== null && aft !== null) {
+      if (!isForced && !isBook && key !== 'sconosciuta' &&
+          ref !== null && aft !== null) {
         var cpl = clamp(clamp(ref, -1000, 1000) - clamp(aft, -1000, 1000), 0, 1000);
         cplSum += cpl; cplN++;
       }
@@ -372,7 +377,7 @@
       if (!isForced && !isBook && key === 'blunder') pa.blunders++;
       if (isSig) pa.sig++;
 
-      if (!isForced && !isBook &&
+      if (!isForced && !isBook && key !== 'sconosciuta' &&
           (wpLoss >= 10 || key === 'blunder' || key === 'brillante' || m.wasMateMissed)) {
         criticalCands.push({ idx: entry.idx, wpLoss: wpLoss, key: key });
       }

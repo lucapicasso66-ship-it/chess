@@ -33,6 +33,7 @@
   var IDB_STORE = 'kv';
   var IDB_HEAVY_KEY = 'heavy-v1';
   var IDB_BACKUP_KEY = 'pre-migration-backup-v1';
+  var IDB_UNKNOWN_BACKUP_KEY = 'heavy-unknown-backup-v1'; // copia raw di un payload heavy-v1 di forma/v ignota
   /* Sfratto LRU cache analisi: le partite non si cancellano mai da sole,
    * la cache (rigenerabile rianalizzando) sì, oltre questi tetti. */
   var MAX_ANALYSIS_CACHES = 300;
@@ -195,6 +196,16 @@
    * decine di MB in IndexedDB a ogni mossa (la partita in corso è
    * leggera). Copre id, dimensioni e i campi che cambiano davvero
    * (cache analisi, voto, mosse amico, ripasso errori). */
+  /* Hash economico di una stringa per l'impronta: rileva anche cambi
+   * a parità di lunghezza (titoli, spiegazioni) senza copiare testi
+   * lunghi nella firma a ogni salvataggio. */
+  function strSig(v) {
+    if (typeof v !== 'string' || !v) return '';
+    var h = 5381;
+    for (var i = 0; i < v.length; i++) h = ((h << 5) + h + v.charCodeAt(i)) | 0;
+    return v.length + '.' + h;
+  }
+
   function heavySignature(state) {
     var parts = [];
     (Array.isArray(state.games) ? state.games : []).forEach(function (g) {
@@ -204,23 +215,32 @@
         ':' + (g.analysisCache ? g.analysisCache.at : 0) +
         ':' + (g.grade ? g.grade.grade : '') +
         ':' + (g.gradeW ? g.gradeW.grade : '') +
-        ':' + (g.gradeB ? g.gradeB.grade : ''));
+        ':' + (g.gradeB ? g.gradeB.grade : '') +
+        ':' + strSig(g.white) + ':' + strSig(g.black) +
+        ':' + (g.hintsUsed || 0));
     });
     (Array.isArray(state.studies) ? state.studies : []).forEach(function (s) {
       if (s) parts.push('s' + s.id + ':' + (s.pgn ? s.pgn.length : 0) +
-        ':' + (s.movesUci ? s.movesUci.length : 0));
+        ':' + (s.movesUci ? s.movesUci.length : 0) +
+        ':' + strSig(s.title));
     });
     (Array.isArray(state.personalPuzzles) ? state.personalPuzzles : []).forEach(function (p) {
-      if (p) parts.push('p' + p.id + ':' + (p.moves ? p.moves.length : 0));
+      if (p) parts.push('p' + p.id + ':' + (p.moves ? p.moves.length : 0) +
+        ':' + strSig(p.title));
     });
     (Array.isArray(state.friendGames) ? state.friendGames : []).forEach(function (g) {
       if (g) parts.push('f' + g.id + ':' + (g.moves ? g.moves.length : 0) +
         ':' + (g.updatedAt || 0) + ':' + (g.resigned || '') +
-        ':' + (g.drawAgreed ? 1 : 0));
+        ':' + (g.drawAgreed ? 1 : 0) +
+        ':' + (g.offerDraw ? 1 : 0) + ':' + (g.offerBy || '') +
+        ':' + strSig(g.names && g.names.w) +
+        ':' + strSig(g.names && g.names.b));
     });
     (Array.isArray(state.mistakes) ? state.mistakes : []).forEach(function (m) {
       if (m) parts.push('m' + m.id + ':' + (m.due || 0) + ':' + (m.reps || 0) +
-        ':' + (m.occurrences || 0));
+        ':' + (m.occurrences || 0) + ':' + (m.lapses || 0) +
+        ':' + (m.lastReviewedAt || 0) + ':' + (m.lastSeenAt || 0) +
+        ':' + strSig(m.explanation));
     });
     return parts.join('|');
   }
@@ -818,10 +838,111 @@
     };
   }
 
+  /* Timestamp di recenza per tipo di record pesante: è la chiave di
+   * ordinamento per i cap (cadono i più vecchi, non gli ultimi
+   * nell'array) e di scelta tra duplicati con lo stesso id.
+   * Per gli errori conta l'ultima attività (ripasso/vista), non solo
+   * la creazione; per le partite amico l'ultimo aggiornamento. */
+  function heavyRecordTime(field, rec) {
+    if (!isPlainObject(rec)) return 0;
+    if (field === 'games') {
+      if (typeof rec.date === 'number' && isFinite(rec.date)) return rec.date;
+      var parsed = (typeof rec.date === 'string') ? Date.parse(rec.date) : NaN;
+      return isFinite(parsed) ? parsed : 0;
+    }
+    if (field === 'mistakes') {
+      return Math.max(num(rec.createdAt, 0), num(rec.lastSeenAt, 0),
+        num(rec.lastReviewedAt, 0));
+    }
+    if (field === 'friendGames') {
+      return Math.max(num(rec.createdAt, 0), num(rec.updatedAt, 0));
+    }
+    return num(rec.createdAt, 0); // studies, personalPuzzles
+  }
+
+  /* Tra due copie dello stesso id vince la più recente; a parità di
+   * tempo vince la più ricca (cache analisi/voto per le partite,
+   * spiegazione/ripassi per gli errori, più mosse per gli altri):
+   * un duplicato vecchio senza cache non deve cancellare l'analisi. */
+  function heavyRecordWins(field, rec, prev) {
+    function dedupTime(r) {
+      var t = heavyRecordTime(field, r);
+      if (field === 'games' && r.analysisCache) {
+        t = Math.max(t, num(r.analysisCache.at, 0));
+      }
+      return t;
+    }
+    function richness(r) {
+      if (field === 'games') {
+        return (r.analysisCache ? 4 : 0) + (r.grade ? 2 : 0) +
+          (r.gradeW ? 1 : 0) + (r.gradeB ? 1 : 0);
+      }
+      if (field === 'mistakes') return r.explanation ? 1 : 0;
+      return 0;
+    }
+    function size(r) {
+      if (field === 'games') return (r.movesUci || []).length;
+      if (field === 'mistakes') {
+        return num(r.reps, 0) + num(r.occurrences, 0) + num(r.lapses, 0);
+      }
+      if (field === 'studies') return (r.movesUci || []).length;
+      return (r.moves || []).length; // personalPuzzles, friendGames
+    }
+    var tRec = dedupTime(rec), tPrev = dedupTime(prev);
+    if (tRec !== tPrev) return tRec > tPrev;
+    if (richness(rec) !== richness(prev)) return richness(rec) > richness(prev);
+    return size(rec) > size(prev);
+  }
+
+  /* Collezione pesante sanitizzata: dedup per id (vince la copia più
+   * recente/ricca), ordinamento cronologico crescente e cap che
+   * tiene i più recenti per data, non gli ultimi nell'array.
+   * Import enormi: pre-selezione grezza (dedup+sort sui timestamp,
+   * senza validare) così la validazione resta limitata a ~2x cap. */
+  function cleanCollection(raw, field, cap, sanitizeFn) {
+    if (!Array.isArray(raw)) return [];
+    var src = raw;
+    if (src.length > cap * 4) {
+      var rawByKey = {}, rawKeys = [];
+      src.forEach(function (rec, i) {
+        var cleanId = isPlainObject(rec)
+          ? (cleanStr(rec.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') : '';
+        var key = cleanId ? 'id:' + cleanId : 'idx:' + i;
+        if (!rawByKey[key]) { rawByKey[key] = rec; rawKeys.push(key); }
+        else if (isPlainObject(rec) && isPlainObject(rawByKey[key]) &&
+                 heavyRecordWins(field, rec, rawByKey[key])) {
+          rawByKey[key] = rec;
+        }
+      });
+      src = rawKeys.map(function (k, i) { return { rec: rawByKey[k], i: i }; })
+        .sort(function (a, b) {
+          return (heavyRecordTime(field, a.rec) - heavyRecordTime(field, b.rec)) ||
+            (a.i - b.i);
+        })
+        .slice(-cap * 2)
+        .map(function (e) { return e.rec; });
+    }
+    var byId = {}, order = [];
+    src.forEach(function (rec) {
+      var clean = sanitizeFn(rec);
+      if (!clean) return;
+      var prev = byId[clean.id];
+      if (!prev) { byId[clean.id] = clean; order.push(clean.id); }
+      else if (heavyRecordWins(field, clean, prev)) byId[clean.id] = clean;
+    });
+    return order.map(function (id, i) { return { rec: byId[id], i: i }; })
+      .sort(function (a, b) {
+        return (heavyRecordTime(field, a.rec) - heavyRecordTime(field, b.rec)) ||
+          (a.i - b.i);
+      })
+      .slice(-cap)
+      .map(function (e) { return e.rec; });
+  }
+
   /* Ricostruisce lo stato dai soli campi noti e validati: campi extra,
    * tipi sbagliati e stringhe enormi non sopravvivono a load/import/save.
-   * I cap si applicano PRIMA della validazione record-per-record (tieni i
-   * più recenti), così un import da 100k record resta leggero. */
+   * Le collezioni pesanti passano da cleanCollection: dedup per id e
+   * cap sui più recenti per data (vedi sopra). */
   function sanitize(state) {
     var src = isPlainObject(state) ? state : {};
     var d = defaultState();
@@ -957,8 +1078,7 @@
         lastDay: cleanLastDay(profile.lastDay),
         streak: clampInt(profile.streak, 0, 100000, 0)
       },
-      games: (Array.isArray(src.games) ? src.games.slice(-MAX_GAMES) : [])
-        .map(sanitizeGame).filter(Boolean),
+      games: cleanCollection(src.games, 'games', MAX_GAMES, sanitizeGame),
       puzzles: {
         attempts: clampInt(puzzles.attempts, 0, 1000000, 0),
         solved: clampInt(puzzles.solved, 0, 1000000, 0),
@@ -968,17 +1088,15 @@
       },
       openings: { progress: cleanNumMap(openings.progress, 0, 1000000, 1000) },
       endgames: { done: cleanNumMap(endgames.done, 0, 4102444800000, 1000) },
-      mistakes: (Array.isArray(src.mistakes) ? src.mistakes.slice(-MAX_MISTAKES) : [])
-        .map(sanitizeMistake).filter(Boolean),
+      mistakes: cleanCollection(src.mistakes, 'mistakes', MAX_MISTAKES,
+        sanitizeMistake),
       studyProgress: sanitizeStudyProgress(src.studyProgress),
-      studies: (Array.isArray(src.studies) ? src.studies.slice(-MAX_STUDIES) : [])
-        .map(sanitizeStudy).filter(Boolean),
-      personalPuzzles: (Array.isArray(src.personalPuzzles)
-        ? src.personalPuzzles.slice(-MAX_PERSONAL_PUZZLES) : [])
-        .map(sanitizePersonalPuzzle).filter(Boolean),
-      friendGames: (Array.isArray(src.friendGames)
-        ? src.friendGames.slice(-MAX_FRIEND_GAMES) : [])
-        .map(sanitizeFriendGame).filter(Boolean),
+      studies: cleanCollection(src.studies, 'studies', MAX_STUDIES,
+        sanitizeStudy),
+      personalPuzzles: cleanCollection(src.personalPuzzles,
+        'personalPuzzles', MAX_PERSONAL_PUZZLES, sanitizePersonalPuzzle),
+      friendGames: cleanCollection(src.friendGames, 'friendGames',
+        MAX_FRIEND_GAMES, sanitizeFriendGame),
       botLadder: sanitizeBotLadder(src.botLadder),
       currentGame: sanitizeCurrentGame(src.currentGame),
       stats: {
@@ -1074,10 +1192,26 @@
    * IndexedDB: collezioni svuotate + marcatore con conteggi, così un
    * load() sa che deve idratare e un backup grezzo resta leggibile. */
   function serializeLight(state) {
-    var copy = sanitize(state);
+    /* Niente sanitize dei pesanti: con 500 partite/300 cache costava
+     * ~200ms a ogni save sincrono, per poi buttare le collezioni.
+     * Copia shallow con collezioni già vuote (sanitize valida solo i
+     * leggeri) e conteggi dalle lunghezze in memoria, cappati ai
+     * massimi che sanitizeHeavy applicherà in IndexedDB. */
+    var caps = { games: MAX_GAMES, studies: MAX_STUDIES,
+      personalPuzzles: MAX_PERSONAL_PUZZLES, friendGames: MAX_FRIEND_GAMES,
+      mistakes: MAX_MISTAKES };
+    var counts = {};
+    var lightSrc = {};
+    Object.keys(isPlainObject(state) ? state : {}).forEach(function (k) {
+      lightSrc[k] = state[k];
+    });
+    HEAVY_FIELDS.forEach(function (f) {
+      var len = (state && Array.isArray(state[f])) ? state[f].length : 0;
+      counts[f] = Math.min(len, caps[f]);
+      lightSrc[f] = [];
+    });
+    var copy = sanitize(lightSrc);
     delete copy.recovered;
-    var counts = heavyCounts(copy);
-    HEAVY_FIELDS.forEach(function (f) { copy[f] = []; });
     copy._heavy = { v: 1, where: 'indexeddb', counts: counts, savedAt: Date.now() };
     return JSON.stringify(copy);
   }
@@ -1103,17 +1237,12 @@
           if (!isPlainObject(rec) || !rec.id) return;
           var prev = byId[rec.id];
           if (!prev) { byId[rec.id] = rec; order.push(rec.id); return; }
-          var tPrev = Math.max(num(prev.date, 0), num(prev.updatedAt, 0),
-            num(prev.createdAt, 0),
-            prev.analysisCache ? num(prev.analysisCache.at, 0) : 0);
-          var tRec = Math.max(num(rec.date, 0), num(rec.updatedAt, 0),
-            num(rec.createdAt, 0),
-            rec.analysisCache ? num(rec.analysisCache.at, 0) : 0);
-          /* A parità vince chi ha la cache analisi. */
-          if (tRec > tPrev ||
-              (tRec === tPrev && rec.analysisCache && !prev.analysisCache)) {
-            byId[rec.id] = rec;
-          }
+          /* Vince la copia più recente per tipo (per gli errori
+           * contano lastReviewedAt/lastSeenAt, per le partite anche
+           * cache/voto): vedi heavyRecordWins. Il cap finale in
+           * sanitizeHeavy ordina per data prima di tagliare, così
+           * una partita nuova in testa all'array non viene sfrattata. */
+          if (heavyRecordWins(f, rec, prev)) byId[rec.id] = rec;
         });
       });
       out[f] = order.map(function (id) { return byId[id]; });
@@ -1218,8 +1347,33 @@
       return Promise.resolve(migrationInfo);
     }
     return adapter.get(IDB_HEAVY_KEY).then(function (stored) {
-      var storedHeavy = (stored && isPlainObject(stored.data))
-        ? sanitizeHeavy(stored.data) : null;
+      /* Payload presente ma di forma ignota o versione non supportata
+       * (es. scritto da una versione più nuova dell'app): NON va
+       * distrutto. Niente put sopra heavy-v1, niente alleggerimento
+       * di localStorage, conteggi non azzerati: si resta sul fallback
+       * localStorage con i dati legacy in memoria, si segnala
+       * l'errore e si copia il raw in una chiave di backup. Solo
+       * stored===undefined significa "nessun dato in IndexedDB". */
+      var storedValid = isPlainObject(stored) && stored.v === 1 &&
+        isPlainObject(stored.data) && HEAVY_FIELDS.every(function (f) {
+          return stored.data[f] === undefined || Array.isArray(stored.data[f]);
+        });
+      if (stored !== undefined && !storedValid) {
+        idbMode = 'unavailable';
+        lastError = new Error('Payload IndexedDB di forma o versione non supportata');
+        migrationInfo = { mode: 'localstorage', migrated: false,
+          counts: heavyCounts(legacy),
+          error: 'indexeddb-formato-non-supportato' };
+        var backupDone = function () { return migrationInfo; };
+        try {
+          return adapter.put(IDB_UNKNOWN_BACKUP_KEY, {
+            at: Date.now(), raw: stored
+          }).then(backupDone, backupDone);
+        } catch (e) {
+          return migrationInfo; // backup best effort, heavy-v1 intatto
+        }
+      }
+      var storedHeavy = storedValid ? sanitizeHeavy(stored.data) : null;
       var finalHeavy;
       var migrated = false;
       if (storedHeavy && hasLegacy) {
@@ -1235,7 +1389,10 @@
       } else {
         finalHeavy = sanitizeHeavy({});
       }
-      var needsWrite = migrated || !storedHeavy;
+      /* Si scrive solo per migrare/unire dati legacy oppure se
+       * heavy-v1 era assente (stored===undefined): un payload valido
+       * già presente non viene riscritto a ogni avvio. */
+      var needsWrite = migrated || stored === undefined;
       var chain = Promise.resolve();
       if (migrated) {
         /* Backup pre-migrazione: copia grezza di localStorage dentro
@@ -1330,24 +1487,77 @@
       /* Leggeri sincroni in localStorage, pesanti async in IndexedDB
        * solo se cambiati (impronta). Un errore pesanti arriva via
        * onHeavyError/lastSaveInfo, non come crash del save. */
-      try {
-        storageSet(serializeLight(state));
+      var lightSaved = function (trimmedQuota, droppedSeenReview) {
         lastError = null;
         var sig = heavySignature(state);
         var heavyPending = sig !== lastHeavySig;
         if (heavyPending) queueHeavyWrite(state, false);
         lastSaveInfo = Object.assign(
-          { ok: true, trimmed: prunedCache > 0 }, noDropped(), {
+          { ok: true, trimmed: prunedCache > 0 || trimmedQuota },
+          noDropped(), {
             droppedCache: prunedCache,
             droppedAnalysisCaches: prunedCache,
-            reason: prunedCache > 0 ? 'cache-lru' : null,
+            droppedSeenReview: droppedSeenReview || 0,
+            reason: trimmedQuota ? 'quota'
+              : (prunedCache > 0 ? 'cache-lru' : null),
             storage: 'indexeddb', heavyPending: heavyPending,
             at: Date.now()
           });
         return true;
+      };
+      try {
+        storageSet(serializeLight(state));
+        return lightSaved(false, 0);
       } catch (e) {
+        if (!isQuotaError(e)) {
+          lastError = e;
+          lastSaveInfo = Object.assign({ ok: false, trimmed: false },
+            noDropped(), { reason: 'error',
+              storage: 'indexeddb', at: Date.now() });
+          return false;
+        }
+        /* Quota localStorage anche col blob leggero: prima via la
+         * copia corrotta (può occupare MB e restare per sempre),
+         * poi trim progressivo di seen (rigenerabile) e review.
+         * Memoria allineata a ciò che finisce su disco; se anche
+         * l'ultimo tentativo fallisce, seen/review in memoria
+         * vengono ripristinati (niente perdita silenziosa). */
+        try { storageRemove(CORRUPT_KEY); } catch (e0) {}
+        try {
+          storageSet(serializeLight(state));
+          return lightSaved(true, 0);
+        } catch (e1) {
+          if (!isQuotaError(e1)) e = e1;
+        }
+        var puzzles = isPlainObject(state.puzzles) ? state.puzzles : null;
+        var savedSeen = puzzles ? puzzles.seen : undefined;
+        var savedReview = puzzles ? puzzles.review : undefined;
+        var droppedSeenReview = 0;
+        var stages = ['seen', 'review'];
+        for (var si = 0; si < stages.length && puzzles; si++) {
+          if (stages[si] === 'seen' && isPlainObject(puzzles.seen)) {
+            droppedSeenReview += Object.keys(puzzles.seen).length;
+            puzzles.seen = {};
+          } else if (stages[si] === 'review' && Array.isArray(puzzles.review)) {
+            droppedSeenReview += puzzles.review.length;
+            puzzles.review = [];
+          } else {
+            continue;
+          }
+          try {
+            storageSet(serializeLight(state));
+            return lightSaved(true, droppedSeenReview);
+          } catch (e2) {
+            e = e2;
+            if (!isQuotaError(e2)) break;
+          }
+        }
+        if (puzzles) {
+          puzzles.seen = savedSeen;
+          puzzles.review = savedReview;
+        }
         lastError = e;
-        lastSaveInfo = Object.assign({ ok: false, trimmed: false },
+        lastSaveInfo = Object.assign({ ok: false, trimmed: true },
           noDropped(), { reason: isQuotaError(e) ? 'quota' : 'error',
             storage: 'indexeddb', at: Date.now() });
         return false;

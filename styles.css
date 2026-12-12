@@ -6,7 +6,8 @@
 }
 html[data-theme="light"]{
   --bg:#f3f1e7; --bg2:#ebe7d8; --card:#fffdf4; --card2:#f6f2e2; --text:#1d2620; --muted:#5d6b60;
-  --accent:#4c7a3f; --accent2:#679653; --on-accent:#ffffff; --border:#d8d2bd; --shadow:0 10px 26px rgba(60,55,30,.16);
+  /* accent2 #46703a: AA su card/card2/bg/bg2 (era #679653, 3,4:1) */
+  --accent:#4c7a3f; --accent2:#46703a; --on-accent:#ffffff; --border:#d8d2bd; --shadow:0 10px 26px rgba(60,55,30,.16);
   /* warn/danger scuri: i valori dark su fondo chiaro erano 1,6:1 e
      2,9:1; questi passano AA (>=4,5:1) su card/bg/card2 chiari. */
   --warn:#8a6100; --danger:#b23a1d;
@@ -18,12 +19,13 @@ html[data-theme="light"] .cls-errore{color:#9c4508}
 .sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;padding:0}
+html{scroll-padding-bottom:calc(92px + env(safe-area-inset-bottom))}
 body{background:linear-gradient(180deg,var(--bg),var(--bg2));color:var(--text);
   font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:16px;line-height:1.45;
   min-height:100dvh}
 button,input,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer}
-#app{max-width:760px;margin:0 auto;padding:0 14px calc(86px + env(safe-area-inset-bottom))}
+#app{max-width:760px;margin:0 auto;padding:0 14px calc(132px + env(safe-area-inset-bottom))}
 #topbar{display:flex;align-items:center;justify-content:space-between;padding:14px 2px 8px;position:sticky;top:0;
   background:linear-gradient(180deg,var(--bg) 82%,transparent);z-index:30}
 .brand{font-weight:800;font-size:1.22rem;letter-spacing:.2px;display:flex;gap:.45rem;align-items:center}
@@ -140,15 +142,17 @@ input[type="range"]{width:100%;accent-color:var(--accent);height:44px}
 .progress{height:10px;background:var(--card2);border-radius:999px;overflow:hidden;border:1px solid var(--border)}
 .progress>i{display:block;height:100%;background:var(--accent);transition:width .3s}
 .stat-num{font-size:1.7rem;font-weight:850;line-height:1.1}
-.bar-row{display:grid;grid-template-columns:130px 1fr 52px;gap:10px;align-items:center;margin:.45rem 0;font-size:.93rem}
+.bar-row{display:grid;grid-template-columns:minmax(0,130px) minmax(0,1fr) minmax(0,52px);gap:10px;align-items:center;margin:.45rem 0;font-size:.93rem}
+.bar-row>*{min-width:0;overflow-wrap:anywhere}
 .bar-track{height:10px;background:var(--card2);border-radius:999px;overflow:hidden}
 .bar-track>i{display:block;height:100%;background:var(--accent)}
 .list-item{display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%;text-align:left;
   background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px;margin:8px 0;min-height:64px}
-.list-item .li-title{font-weight:750}.list-item .li-sub{color:var(--muted);font-size:.9rem}
+.list-item>*{min-width:0}
+.list-item .li-title{font-weight:750;overflow-wrap:anywhere}.list-item .li-sub{color:var(--muted);font-size:.9rem;overflow-wrap:anywhere}
 .grade-big{font-size:3.4rem;font-weight:900;line-height:1;color:var(--accent2)}
-.phase-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;text-align:center}
-.phase-grid .card{margin:0;padding:12px 6px}
+.phase-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;text-align:center}
+.phase-grid .card{margin:0;padding:12px 6px;min-width:0;overflow-wrap:anywhere}
 .chart-wrap{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:8px;margin:10px 0}
 .chart-wrap svg{width:100%;height:auto;display:block}
 .lesson{border-left:4px solid var(--accent);background:var(--card);border-radius:0 13px 13px 0;padding:12px 14px;margin:10px 0}
@@ -172,7 +176,7 @@ input[type="range"]{width:100%;accent-color:var(--accent);height:44px}
 .kbd-hint{font-size:.85rem;color:var(--muted)}
 details.card summary{cursor:pointer;font-weight:750;min-height:44px;display:flex;align-items:center}
 /* biblioteca di studio */
-.list-item .li-main{flex:1;text-align:left;background:transparent;border:0;padding:0;color:inherit;min-height:44px}
+.list-item .li-main{flex:1;min-width:0;text-align:left;background:transparent;border:0;padding:0;color:inherit;min-height:44px}
 .study-controls{grid-template-columns:repeat(5,1fr)}
 @media(max-width:430px){.study-controls{grid-template-columns:repeat(5,1fr)}}
 .move-list .mv-btn{background:transparent;border:0;color:inherit;font:inherit;cursor:pointer;min-height:44px;min-width:44px}
@@ -232,7 +236,7 @@ details.card summary{cursor:pointer;font-weight:750;min-height:44px;display:flex
 .live-code{font-size:2rem;font-weight:900;letter-spacing:.18em;text-align:center;padding:10px}
 .chat-log{max-height:150px;overflow:auto;background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:10px;margin:8px 0}
 .chat-log p{margin:.25rem 0;word-break:break-word}
-.import-summary .bar-row{grid-template-columns:150px 1fr 64px}
+.import-summary .bar-row{grid-template-columns:minmax(0,150px) minmax(0,1fr) minmax(0,64px)}
 /* Stockfish al massimo */
 .seg-wrap{flex-wrap:wrap}
 .seg-wrap button{flex:1 1 30%}
@@ -252,3 +256,5 @@ input[type="text"],input[type="number"],select,textarea{font-size:16px}
 .list-item .li-main{min-height:44px}
 .board.theme-notte .piece.b{color:#05070a;text-shadow:0 1px 2px rgba(255,255,255,.95),0 0 5px rgba(255,255,255,.85),-1px 0 2px rgba(255,255,255,.8),1px 0 2px rgba(255,255,255,.8)}
 .board.theme-notte.pieces-contorno .piece.b,.board.theme-notte.pieces-pieno .piece.b{color:#05070a;text-shadow:0 1px 2px rgba(255,255,255,.95),0 0 6px rgba(255,255,255,.9),-1px 0 2px rgba(255,255,255,.85),1px 0 2px rgba(255,255,255,.85)}
+/* 320px: in fondo per vincere sulle regole .import-summary sopra */
+@media(max-width:380px){.bar-row{grid-template-columns:minmax(0,92px) minmax(0,1fr) minmax(0,44px);gap:8px}.import-summary .bar-row{grid-template-columns:minmax(0,104px) minmax(0,1fr) minmax(0,48px)}.phase-grid{gap:6px;font-size:.92rem}.phase-grid .card{padding:10px 3px}.list-item{gap:8px;padding:12px}}

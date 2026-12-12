@@ -75,6 +75,8 @@
   var session = null;
   var ortRef = null;
   var downloadPromise = null;
+  var downloadListeners = []; /* onProgress di TUTTI i chiamanti */
+  var downloadDone = 0;       /* byte gia' riportati (per chi si aggancia dopo) */
   var loadPromise = null;
   var predictChain = Promise.resolve(); /* serializza le inferenze */
   var FETCH_IDLE_MS = 30000;   /* download appeso: abort dopo 30 s senza chunk */
@@ -310,19 +312,33 @@
 
   function download(onProgress) {
     if (state.loaded) return Promise.resolve(status());
-    if (downloadPromise) return downloadPromise;
-    state.phase = 'downloading';
-    state.error = null;
-    var done = 0;
-    function report(n) {
-      done += n;
-      state.progress = clamp(done / TOTAL_BYTES, 0, 1);
+    if (downloadPromise) {
+      /* Download gia' in corso (es. avviato dalla UI): il secondo
+         chiamante non deve perdere i progressi, altrimenti il suo
+         timer di inattivita' scatta a vuoto durante un download
+         lento ma sano. Registralo e dagli subito lo stato attuale. */
       if (typeof onProgress === 'function') {
+        downloadListeners.push(onProgress);
         try {
-          onProgress({ loaded: done, total: TOTAL_BYTES,
+          onProgress({ loaded: downloadDone, total: TOTAL_BYTES,
             ratio: state.progress });
         } catch (e) { /* callback UI: mai bloccare il download */ }
       }
+      return downloadPromise;
+    }
+    state.phase = 'downloading';
+    state.error = null;
+    downloadDone = 0;
+    downloadListeners = typeof onProgress === 'function' ? [onProgress] : [];
+    function report(n) {
+      downloadDone += n;
+      state.progress = clamp(downloadDone / TOTAL_BYTES, 0, 1);
+      downloadListeners.slice().forEach(function (cb) {
+        try {
+          cb({ loaded: downloadDone, total: TOTAL_BYTES,
+            ratio: state.progress });
+        } catch (e) { /* callback UI: mai bloccare il download */ }
+      });
     }
     var cachePromise = cacheAvailable()
       ? caches.open(CACHE_NAME).catch(function () { return null; })
@@ -339,17 +355,6 @@
             ? cache.match(assetRequest(asset)).catch(function () { return null; })
             : Promise.resolve(null);
           return fromCache.then(function (hit) {
-            if (hit) {
-              return hit.arrayBuffer().then(function (buffer) {
-                if (buffer.byteLength === asset.bytes) {
-                  memoryAssets[asset.key] = buffer;
-                  report(asset.bytes);
-                  return null;
-                }
-                return fetchAsset(asset, report).then(store);
-              });
-            }
-            return fetchAsset(asset, report).then(store);
             function store(buffer) {
               memoryAssets[asset.key] = buffer;
               if (!cache) return null;
@@ -358,20 +363,56 @@
                   'Content-Length': String(buffer.byteLength) }
               })).catch(function () { /* quota: resta in memoria */ });
             }
+            if (!hit) return fetchAsset(asset, report).then(store);
+            return hit.arrayBuffer().then(function (buffer) {
+              if (buffer.byteLength !== asset.bytes)
+                return fetchAsset(asset, report).then(store);
+              /* Cache hit: la sola dimensione non basta (entry
+                 corrotta/sostituita a parita' di byte). Verifica lo
+                 SHA-256 come per il download; su mismatch cancella
+                 l'entry e riscarica. Senza SubtleCrypto (hex null)
+                 si accetta come prima. */
+              return sha256Hex(buffer).then(function (hex) {
+                if (!hex || hex === asset.sha256) {
+                  memoryAssets[asset.key] = buffer;
+                  report(asset.bytes);
+                  return null;
+                }
+                var del = cache && cache.delete
+                  ? cache.delete(assetRequest(asset))
+                      .catch(function () { return false; })
+                  : Promise.resolve(false);
+                return del.then(function () {
+                  return fetchAsset(asset, report).then(store);
+                });
+              });
+            });
           });
         });
       });
-      return chain;
-    }).then(function () {
-      state.cached = true;
+      return chain.then(function () {
+        /* cached=true solo se OGNI asset risulta davvero in Cache
+           Storage: un put fallito (quota) lascia il modello solo in
+           memoria e non deve spacciarsi per offline. */
+        if (!cache) return false;
+        return Promise.all(ASSETS.map(function (asset) {
+          return cache.match(assetRequest(asset)).then(function (hit) {
+            return !!hit;
+          }, function () { return false; });
+        })).then(function (hits) { return hits.every(Boolean); });
+      });
+    }).then(function (cached) {
+      state.cached = cached;
       state.progress = 1;
       if (state.phase === 'downloading') state.phase = 'idle';
       downloadPromise = null;
+      downloadListeners = [];
       return status();
     }).catch(function (err) {
       state.phase = 'error';
       state.error = String(err && err.message || err);
       downloadPromise = null;
+      downloadListeners = [];
       throw err;
     });
     return downloadPromise;
@@ -412,7 +453,12 @@
 
   function ensureSession(onProgress) {
     if (session) return Promise.resolve(session);
-    if (loadPromise) return loadPromise;
+    if (loadPromise) {
+      /* Caricamento gia' in corso: aggancia comunque onProgress al
+         download sottostante, o il timer del chiamante scatta a vuoto. */
+      if (downloadPromise) download(onProgress);
+      return loadPromise;
+    }
     loadPromise = download(onProgress).then(function () {
       state.phase = 'loading';
       return loadOrtScript();
@@ -509,7 +555,10 @@
        la catena segue il lavoro vero, non il timeout del chiamante. */
     var work = predictChain.then(run, run);
     predictChain = work.then(function () {}, function () {});
-    arm();
+    /* Niente arm() qui: in coda dietro un altro predict (magari un
+       download lento da 21 MB) il timer scatterebbe a vuoto. Si arma
+       solo in run(), quando il lavoro e' davvero partito; i progressi
+       del download lo riarmanno via onProgress. */
     return Promise.race([work, new Promise(function (resolve, reject) {
       rejectIdle = reject;
     })]).then(function (r) {
@@ -592,6 +641,7 @@
         predictChain = Promise.resolve();
         memoryAssets = {};
         state.phase = 'idle';
+        state.cached = null;
         state.loaded = false;
         state.progress = 0;
         state.error = null;
