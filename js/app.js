@@ -5366,7 +5366,7 @@ function screenLive(view, arg) {
       '<div class="controls"><button class="btn" id="live-draw"' +
       (over || !connected || offerBy === myColor ? ' disabled' : '') + '>½ Patta</button>' +
       '<button class="btn danger" id="live-resign"' +
-      (over || !everConnected ? ' disabled' : '') + '>🏳 Abbandona</button>' +
+      (over || !oppGuestId ? ' disabled' : '') + '>🏳 Abbandona</button>' +
       '<button class="btn" id="live-rematch"' +
       (over && connected ? '' : ' disabled title="Disponibile a partita finita e connessi"') + '>↻ Rivincita</button>' +
       '<button class="btn" id="live-leave">Esci</button></div>' +
@@ -5380,11 +5380,11 @@ function screenLive(view, arg) {
     board = new Board($('#live-board', root), {
       chess: chess, orientation: myColor, movableColor: myColor,
       interactive: function () {
-        return !over && everConnected && !pendingMove && chess.turn() === myColor;
+        return !over && !!oppGuestId && !pendingMove && chess.turn() === myColor; /* oppGuestId: hello vero, everConnected puo' accendersi da solo */
       },
       onMove: function (from, to, promo) {
         /* Rivalidazione completa: la board può essere stale. */
-        if (!everConnected) { toast('Aspetta che l\'amico entri in stanza.'); return Promise.resolve(false); }
+        if (!oppGuestId) { toast('Aspetta che l\'amico entri in stanza.'); return Promise.resolve(false); }
         if (over) { toast('Partita finita.'); return Promise.resolve(false); }
         if (pendingMove) { toast('Aspetta la conferma della mossa precedente.'); return Promise.resolve(false); }
         if (chess.turn() !== myColor) { toast('Non è il tuo turno.'); return Promise.resolve(false); }
