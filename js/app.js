@@ -4564,8 +4564,31 @@ function screenImporta(view) {
   renderActions();
 }
 
-/* ---------- PARTITA LIVE CON AMICO (PeerJS/WebRTC) ---------- */
+/* ---------- PARTITA LIVE CON AMICO (PeerJS/WebRTC) ----------
+ * Protocollo affidabile v2 (retrocompatibile col v1 senza ply):
+ * - ogni mossa {t:'move',ply,uci,fen,gid} aspetta {t:'ack',ply};
+ *   ritrasmissione a 2s/5s/10s, poi state-sync completo. Duplicati
+ *   ri-ackati senza riapplicare; gap di ply -> sync-request.
+ * - heartbeat ping/pong ogni 5s, timeout 12s: stato onesto,
+ *   reconnect automatico (guestId persistente: l'host sostituisce
+ *   la vecchia connessione dello stesso guest, niente "terzo
+ *   incomodo" per chi rientra).
+ * - sync bidirezionale ply/hash: chi è indietro si allinea; l'host
+ *   è autorevole in divergenza, ma una mossa guest non ackata
+ *   viene ritrasmessa finché non è nello stato dell'host.
+ * - move/ack/state/sync/ping/pong non sono MAI scartati dal rate
+ *   limit (bucket separati solo per chat e controlli). */
 var LIVE_PREFIX = 'scacchi-coach-';
+var LIVE_ICE = { iceServers: [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.mozilla.com:3478' },
+  /* TURN pubblico di default PeerJS (credenziali pubbliche della
+     libreria, nessuna chiave segreta): senza, reti simmetriche
+     restano bloccate su "Mi collego…" per sempre. */
+  { urls: 'turn:0.peerjs.com:3478', username: 'peerjs', credential: 'peerjsp' }
+] };
 function liveCode() {
   var chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789', out = '';
   var buf = new Uint32Array(8);
@@ -4579,7 +4602,7 @@ function liveHashCode() {
   return m ? m[1].toUpperCase() : null;
 }
 function screenLive(view, arg) {
-  var joinCode = (arg && arg.code) || liveHashCode() || '';
+  var joinCode = String((arg && arg.code) || liveHashCode() || '').toUpperCase();
   view.innerHTML = backBtn('gioca', 'Gioca') +
     header('⚡ Partita live con un amico', 'Stanza in tempo reale via WebRTC (PeerJS gratuito): crea un codice, mandalo al tuo amico, giocate con orologio 10+0.') +
     '<div id="live-root"></div>';
@@ -4587,13 +4610,32 @@ function screenLive(view, arg) {
   var root = $('#live-root', view);
   var ct = compToken(view);
   var peer = null, conn = null, chess = newChess(), board = null;
-  var myColor = 'w', isHost = false, code = '', myName = 'Io', oppName = 'Amico';
+  var myColor = 'w', isHost = false, code = '', oppName = 'Amico';
+  var myName = 'Io';
+  try { myName = cleanFriendName(localStorage.getItem('scacchi-coach-live-name'), 'Io'); } catch (e) {}
+  var myGuestId = '';
+  try {
+    myGuestId = String(localStorage.getItem('scacchi-coach-live-guest-id') || '');
+    if (!/^[A-Za-z0-9-]{8,64}$/.test(myGuestId)) {
+      myGuestId = 'g-' + uid() + '-' + Math.random().toString(36).slice(2, 10);
+      localStorage.setItem('scacchi-coach-live-guest-id', myGuestId);
+    }
+  } catch (e) { myGuestId = 'g-' + uid(); }
   var over = false, resultText = '', offerBy = null, clocks = { w: 600000, b: 600000 };
-  var resultCode = '*', historyId = 'live-' + uid();
+  var resultCode = '*', historyId = 'live-' + uid(), gid = 'gm-' + uid();
   var turnStartedAt = now(), clockTimer = null, chat = [], statusMsg = '';
-  var destroyed = false;
-  var connPeerId = null, awaitingSync = false, lobbyBusy = false;
-  var msgTimes = [];
+  var destroyed = false, lobbyBusy = false, autoJoined = false;
+  /* --- stato connessione/protocollo --- */
+  var connState = 'idle'; /* idle|connecting|connected|reconnecting|offline|failed */
+  var everConnected = false, oppGuestId = null, awaitingSync = false;
+  var lastSeenAt = 0, peerGen = 0, peerOpen = false;
+  var candidates = []; /* connessioni in attesa di hello (host) */
+  var pendingMove = null; /* {ply,uci,fen,clocks,turnStartedAt,attempts,timer} */
+  var heartbeatTimer = null, reconnectTimer = null, syncTimer = null;
+  var connTimeoutTimer = null, peerTimeoutTimer = null;
+  var reconnectAttempts = 0, connectAttempts = 0, joinAttempts = 0, roomFull = false;
+  var lastStateSentAt = 0, lastSyncCheckAt = 0, lastOppMoveText = '';
+  var chatMsgTimes = [], ctrlMsgTimes = [];
   function clampClocks(c) {
     if (!c || !isFinite(c.w) || !isFinite(c.b)) return null;
     return { w: clamp(Math.round(c.w), 0, 600000), b: clamp(Math.round(c.b), 0, 600000) };
@@ -4602,28 +4644,391 @@ function screenLive(view, arg) {
     var t = Number(v), n = now();
     return isFinite(t) ? clamp(t, n - 300000, n + 300000) : n;
   }
-  var chatMsgTimes = [];
-  function rateOk(isChat) {
+  function movesUci() { return chess.history({ verbose: true }).map(moveUci); }
+  function plyOf() { return chess.history().length; }
+  function hashMoves(list) {
+    var h = 5381, s = list.join(' ');
+    for (var i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+    return (h >>> 0).toString(36) + ':' + list.length;
+  }
+  function myHash() { return hashMoves(movesUci()); }
+  /* Rate limit separati: chat e controlli hanno il loro bucket;
+     i messaggi critici (move/ack/state/sync/ping/pong/hello) non
+     passano mai di qui, quindi non vengono mai scartati. */
+  function rateOk(bucketName) {
     var n = now();
-    var bucket = isChat ? chatMsgTimes : msgTimes;
+    var bucket = bucketName === 'chat' ? chatMsgTimes : ctrlMsgTimes;
     bucket = bucket.filter(function (t) { return n - t < 5000; });
-    if (isChat) chatMsgTimes = bucket; else msgTimes = bucket;
-    if (bucket.length >= 30) return false;
+    if (bucketName === 'chat') chatMsgTimes = bucket; else ctrlMsgTimes = bucket;
+    if (bucket.length >= (bucketName === 'chat' ? 20 : 30)) return false;
     bucket.push(n);
     return true;
   }
+  function connAlive() { return !!(conn && conn.open); }
+  function sendTo(c, obj) {
+    if (!c || !c.open) return false;
+    try { c.send(obj); return true; } catch (e) { return false; }
+  }
+  function send(obj) { return sendTo(conn, obj); }
+  function connStatusText() {
+    if (pendingMove) {
+      return connAlive()
+        ? 'Mossa inviata, attendo conferma dell’amico…'
+        : 'Mossa in coda: la invio appena la connessione torna.';
+    }
+    if (statusMsg) return statusMsg;
+    if (connState === 'connected' && connAlive()) return 'Connesso con ' + oppName + ' ✓';
+    if (connState === 'connecting') return isHost ? 'Creo la stanza…' : 'Mi collego alla stanza ' + code + '…';
+    if (connState === 'reconnecting') return 'Connessione caduta: mi ricollego…';
+    if (connState === 'failed') return 'Connessione non riuscita: premi Riprova o usa la modalità link.';
+    if (connState === 'offline') return 'Non connesso.';
+    return code ? 'In attesa dell’amico…' : '';
+  }
+  function updateConnUI() {
+    var el = $('#live-conn', root);
+    if (el) el.textContent = connStatusText();
+    var rb = $('#live-reconnect', root);
+    if (rb) rb.hidden = connAlive() && connState === 'connected';
+  }
+  function setStatus(msg, redraw) {
+    statusMsg = msg || '';
+    if (redraw) draw(); else updateConnUI();
+  }
+  function persistName() {
+    try { localStorage.setItem('scacchi-coach-live-name', myName); } catch (e) {}
+  }
+  function setLiveHash() {
+    if (!code) return;
+    window.__ccLiveCode = code;
+    try { history.replaceState(null, '', location.href.split('#')[0] + '#live=' + code); } catch (e) {}
+  }
+  /* ---------- mossa pendente: ack / retry / coda ---------- */
+  function clearPending() {
+    if (pendingMove && pendingMove.timer) clearTimeout(pendingMove.timer);
+    pendingMove = null;
+  }
+  function schedulePendingRetry() {
+    if (!pendingMove || destroyed) return;
+    if (pendingMove.timer) clearTimeout(pendingMove.timer);
+    var delays = [2000, 5000, 10000, 15000];
+    var d = delays[Math.min(Math.max(pendingMove.attempts - 1, 0), delays.length - 1)];
+    pendingMove.timer = setTimeout(function () {
+      if (destroyed || !pendingMove) return;
+      transmitPending(true);
+    }, d);
+  }
+  function transmitPending(isRetry) {
+    if (!pendingMove || destroyed) return;
+    var sent = send({ t: 'move', ply: pendingMove.ply, uci: pendingMove.uci,
+      fen: pendingMove.fen, gid: gid, clocks: pendingMove.clocks,
+      turnStartedAt: pendingMove.turnStartedAt });
+    if (sent) {
+      pendingMove.attempts++;
+      if (isRetry && pendingMove.attempts >= 3) {
+        /* Ack mai arrivato: manda lo stato completo, chi è indietro
+           si allinea e conferma con sync-ok/ack. */
+        sendState();
+        requestSync('pending-retry');
+      }
+      setStatus('', false);
+    } else {
+      setStatus('', false); /* testo derivato: mossa in coda */
+      if (connState === 'connected') markDisconnected('send-failed');
+    }
+    schedulePendingRetry();
+    updateConnUI();
+  }
+  function queuePendingMove(uci) {
+    clearPending();
+    pendingMove = { ply: plyOf(), uci: uci, fen: chess.fen(),
+      clocks: { w: clocks.w, b: clocks.b }, turnStartedAt: turnStartedAt,
+      attempts: 0, timer: null };
+    transmitPending(false);
+  }
+  /* ---------- sync bidirezionale ---------- */
+  function stateMsg() {
+    var list = movesUci();
+    return { t: 'state', ply: list.length, hash: hashMoves(list), gid: gid,
+      moves: list, fen: chess.fen(),
+      hostColor: isHost ? myColor : (myColor === 'w' ? 'b' : 'w'),
+      names: isHost ? { host: myName, guest: oppName } : { host: oppName, guest: myName },
+      clocks: clocks, turnStartedAt: turnStartedAt, over: over,
+      resultText: resultText, resultCode: resultCode, offerBy: offerBy };
+  }
+  function sendState(toConn) {
+    lastStateSentAt = now();
+    return toConn ? sendTo(toConn, stateMsg()) : send(stateMsg());
+  }
+  function sendSyncOk(toConn) {
+    var list = movesUci();
+    var msg = { t: 'sync-ok', ply: list.length, hash: hashMoves(list), gid: gid,
+      lastUci: list.length ? list[list.length - 1] : null };
+    return toConn ? sendTo(toConn, msg) : send(msg);
+  }
+  function requestSync(reason) {
+    if (destroyed || !code) return;
+    awaitingSync = true;
+    send({ t: 'sync-request', ply: plyOf(), hash: myHash(), gid: gid,
+      pendingPly: pendingMove ? pendingMove.ply : null, reason: reason || '' });
+    if (syncTimer) clearTimeout(syncTimer);
+    syncTimer = setTimeout(function () {
+      if (destroyed || !awaitingSync) return;
+      if (connAlive()) requestSync('retry');
+      else scheduleReconnect(500);
+    }, 3000);
+  }
+  function clearAwaitingSync() {
+    awaitingSync = false;
+    if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; }
+  }
+  function validateStateMoves(m) {
+    if (!Array.isArray(m.moves) || m.moves.length > 600) return null;
+    var c = newChess();
+    for (var i = 0; i < m.moves.length; i++) {
+      var u = m.moves[i];
+      if (typeof u !== 'string' || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(u)) return null;
+      try { applyUci(c, u); } catch (e) { return null; }
+    }
+    return c;
+  }
+  function isPrefix(shorter, longer) {
+    if (shorter.length > longer.length) return false;
+    for (var i = 0; i < shorter.length; i++) if (shorter[i] !== longer[i]) return false;
+    return true;
+  }
+  function applyState(m) {
+    var c = validateStateMoves(m);
+    if (!c) { requestSync('bad-state'); return; }
+    var theirPly = m.moves.length, myPly = plyOf(), mine = movesUci();
+    var sameHash = hashMoves(m.moves) === hashMoves(mine);
+    if (theirPly < myPly && !m.over) {
+      /* L'altro è indietro: se ho una mossa non ackata la ritrasmetto,
+         altrimenti gli mando il mio stato (con throttle anti-loop). */
+      clearAwaitingSync();
+      if (pendingMove && pendingMove.ply === myPly) transmitPending(true);
+      else if (now() - lastStateSentAt > 2000) sendState();
+      return;
+    }
+    if (theirPly === myPly && sameHash && !m.over) {
+      clearAwaitingSync();
+      if (pendingMove && m.moves[pendingMove.ply - 1] === pendingMove.uci) {
+        clearPending(); setStatus('', false);
+      }
+      sendSyncOk();
+      return;
+    }
+    /* Stato più avanti o divergente: accetto se viene dall'host
+       (autorevole), se estende esattamente la mia storia, o se
+       stavo aspettando la sync iniziale/riconnessione. */
+    var fromHost = !isHost;
+    var extendsMine = isPrefix(mine, m.moves);
+    if (!fromHost && !extendsMine && !awaitingSync && theirPly <= myPly && !m.over) {
+      sendState(); /* host autorevole: rimando il mio stato */
+      return;
+    }
+    var hadPending = pendingMove;
+    chess = c;
+    if (m.gid && typeof m.gid === 'string') gid = m.gid.slice(0, 64);
+    if (m.hostColor === 'w' || m.hostColor === 'b')
+      myColor = isHost ? m.hostColor : (m.hostColor === 'w' ? 'b' : 'w');
+    if (m.names) oppName = cleanFriendName(isHost ? m.names.guest : m.names.host, 'Amico');
+    var cc = clampClocks(m.clocks); if (cc) clocks = cc;
+    turnStartedAt = clampTurnStarted(m.turnStartedAt);
+    over = !!m.over; resultText = String(m.resultText || '').slice(0, 120);
+    if (m.resultCode === '1-0' || m.resultCode === '0-1' || m.resultCode === '1/2-1/2')
+      resultCode = m.resultCode;
+    offerBy = (!over && (m.offerBy === 'w' || m.offerBy === 'b')) ? m.offerBy : null;
+    clearAwaitingSync();
+    if (hadPending) {
+      if (m.moves[hadPending.ply - 1] === hadPending.uci) clearPending();
+      else if (theirPly >= hadPending.ply || over) {
+        clearPending();
+        toast('La tua mossa non è stata accettata: posizione risincronizzata con l’amico.');
+      } else transmitPending(true);
+    }
+    if (over) { liveGameActive = false; saveLiveHistory(); }
+    setStatus('', false);
+    sendSyncOk();
+    draw();
+  }
+  function handleSyncRequest(m, fromConn) {
+    var theirPly = Number(m.ply), myPly = plyOf();
+    if (!isFinite(theirPly)) { sendState(fromConn); return; }
+    if (m.needState || theirPly < myPly) { sendState(fromConn); return; }
+    if (theirPly === myPly) {
+      if (m.hash === myHash()) sendSyncOk(fromConn);
+      else sendState(fromConn); /* divergenza: host vince, guest rimanda e riceve */
+      return;
+    }
+    /* L'altro è più avanti: chiedo il suo stato. */
+    sendTo(fromConn, { t: 'sync-request', ply: myPly, hash: myHash(), gid: gid,
+      needState: true, reason: 'behind' });
+    awaitingSync = true;
+  }
+  function checkPlyHash(theirPly, theirHash) {
+    if (!isFinite(theirPly) || destroyed) return;
+    if (now() - lastSyncCheckAt < 4000) return;
+    var myPly = plyOf();
+    if (theirPly === myPly && theirHash === myHash()) {
+      if (pendingMove && theirPly >= pendingMove.ply) { clearPending(); updateConnUI(); }
+      clearAwaitingSync();
+      return;
+    }
+    lastSyncCheckAt = now();
+    if (theirPly < myPly) {
+      if (pendingMove) transmitPending(true);
+      else if (now() - lastStateSentAt > 2000) sendState();
+    } else requestSync('ply-hash');
+  }
+  /* ---------- heartbeat / reconnect ---------- */
+  function pingNow() {
+    if (!connAlive()) return;
+    send({ t: 'ping', ts: now(), ply: plyOf(), hash: myHash(), gid: gid });
+  }
+  function startHeartbeat() {
+    if (heartbeatTimer) return;
+    heartbeatTimer = setInterval(function () {
+      if (destroyed) { clearInterval(heartbeatTimer); heartbeatTimer = null; return; }
+      if (!connAlive()) return;
+      if (everConnected && lastSeenAt && now() - lastSeenAt > 12000) {
+        markDisconnected('heartbeat-timeout');
+        return;
+      }
+      pingNow();
+    }, 5000);
+  }
+  function markDisconnected(reason) {
+    var old = conn;
+    conn = null;
+    if (old) { try { old.close(); } catch (e) {} }
+    if (destroyed || !code) return;
+    connState = everConnected ? 'reconnecting' : 'offline';
+    statusMsg = reason === 'heartbeat-timeout'
+      ? 'Connessione persa (nessuna risposta da 12s): mi ricollego…'
+      : 'Connessione caduta: mi ricollego…';
+    draw();
+    scheduleReconnect(600);
+  }
+  function scheduleReconnect(delay) {
+    if (destroyed || !code || reconnectTimer || roomFull) return;
+    reconnectTimer = setTimeout(function () {
+      reconnectTimer = null;
+      reconnectNow(false);
+    }, delay == null ? 1000 : delay);
+  }
+  function reconnectNow(manual) {
+    if (destroyed || !code) return;
+    if (connAlive()) { pingNow(); requestSync('manual'); updateConnUI(); return; }
+    if (manual) {
+      roomFull = false;
+      reconnectAttempts = 0; connectAttempts = 0; joinAttempts = 0;
+      if (conn && !conn.open) { /* tentativo appeso: chiudilo e riparti */
+        var stale = conn; conn = null;
+        try { stale.close(); } catch (e) {}
+      }
+    }
+    connState = everConnected ? 'reconnecting' : 'connecting';
+    statusMsg = '';
+    draw();
+    if (!peer || peer.destroyed) { createPeer(); return; }
+    if (!peerOpen || peer.disconnected) {
+      try { peer.reconnect(); } catch (e) {}
+      armPeerTimeout();
+      return;
+    }
+    if (!isHost) connectToHost();
+    else setStatus('In attesa che l’amico si ricolleghi… (codice ' + code + ')', false);
+  }
+  function armPeerTimeout() {
+    if (peerTimeoutTimer) clearTimeout(peerTimeoutTimer);
+    var gen = peerGen;
+    peerTimeoutTimer = setTimeout(function () {
+      if (destroyed || gen !== peerGen || peerOpen) return;
+      /* Broker PeerJS non risponde da 15s: ricrea il peer da zero. */
+      connectAttempts++;
+      statusMsg = 'Il servizio di connessione non risponde (tentativo ' +
+        connectAttempts + '/3): riprovo…';
+      try { if (peer) peer.destroy(); } catch (e) {}
+      peer = null; peerOpen = false;
+      if (connectAttempts >= 3) {
+        connState = 'failed'; lobbyBusy = false;
+        statusMsg = 'Connessione al servizio live non riuscita dopo 3 tentativi. ' +
+          'Controlla la rete e premi Riprova, oppure usa la modalità link.';
+        draw();
+        return;
+      }
+      draw();
+      scheduleReconnect(1200);
+    }, 15000);
+  }
+  function armConnTimeout(c) {
+    if (connTimeoutTimer) clearTimeout(connTimeoutTimer);
+    connTimeoutTimer = setTimeout(function () {
+      if (destroyed || conn !== c || c.open) return;
+      /* Guest: "Mi collego…" da 15s senza open = ICE/broker bloccato.
+         Chiudi e ritenta, max 3 tentativi automatici, poi onesto. */
+      connectAttempts++;
+      try { c.close(); } catch (e) {}
+      if (conn === c) conn = null;
+      if (connectAttempts >= 3) {
+        connState = 'failed'; lobbyBusy = false;
+        var ice = iceStateOf(c);
+        statusMsg = 'Collegamento all’amico non riuscito dopo 3 tentativi' +
+          (ice ? ' (stato rete: ' + ice + ')' : '') +
+          '. Uno dei due è su una rete che blocca WebRTC: premi Riprova, ' +
+          'cambia rete (Wi-Fi/dati) o usa la modalità link.';
+        draw();
+        return;
+      }
+      connState = 'reconnecting';
+      statusMsg = 'Collegamento lento (tentativo ' + connectAttempts + '/3): riprovo…';
+      draw();
+      scheduleReconnect(1000);
+    }, 15000);
+  }
+  function iceStateOf(c) {
+    try {
+      var pc = c && c.peerConnection;
+      return pc ? String(pc.iceConnectionState || pc.connectionState || '') : '';
+    } catch (e) { return ''; }
+  }
+  function onVisibleOrOnline() {
+    if (destroyed || !code) return;
+    /* Tab in background: i timer sono stati strozzati, dai una
+       finestra di grazia prima di dichiarare timeout. */
+    if (connAlive()) {
+      lastSeenAt = Math.max(lastSeenAt, now() - 6000);
+      pingNow();
+      requestSync('visible');
+    } else scheduleReconnect(300);
+  }
+  function visHandler() { if (document.visibilityState === 'visible') onVisibleOrOnline(); }
+  function onlineHandler() { onVisibleOrOnline(); }
+  document.addEventListener('visibilitychange', visHandler);
+  window.addEventListener('online', onlineHandler);
   function cleanup() {
     destroyed = true;
     liveGameActive = false;
     if (clockTimer) clearInterval(clockTimer);
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    [reconnectTimer, syncTimer, connTimeoutTimer, peerTimeoutTimer].forEach(function (t) {
+      if (t) clearTimeout(t);
+    });
+    clearPending();
+    document.removeEventListener('visibilitychange', visHandler);
+    window.removeEventListener('online', onlineHandler);
+    candidates.forEach(function (c) { try { c.close(); } catch (e) {} });
+    candidates = [];
     try { if (conn) conn.close(); } catch (e) {}
     try { if (peer) peer.destroy(); } catch (e) {}
+    if (window.__ccLiveCode === code) window.__ccLiveCode = '';
     if (board) board.destroy();
   }
   onCleanup(cleanup);
   function peerAvailable() { return typeof window.Peer === 'function'; }
   function showLobby(msg) {
     lobbyBusy = false; /* rientro in lobby dopo errore: pulsanti vivi */
+    connState = 'idle';
     root.innerHTML =
       (msg ? '<div class="feedback warn">' + esc(msg) + '</div>' : '') +
       (!peerAvailable()
@@ -4635,8 +5040,10 @@ function screenLive(view, arg) {
           '<button class="btn primary block" id="live-create">Crea stanza</button></div>' +
           '<div class="card"><label class="field"><span>Codice stanza dell’amico</span>' +
           '<input type="text" id="live-join-code" maxlength="10" style="text-transform:uppercase" placeholder="Es. K7QX2M" value="' + esc(joinCode) + '"></label>' +
-          '<button class="btn primary block" id="live-join">Entra nella stanza</button>' +
-          '<p class="muted small">Serve connessione per entrambi. Privacy: il broker gratuito PeerJS vede codice stanza e dati di connessione, e con WebRTC i due telefoni si scambiano gli indirizzi IP. Se la connessione cade, rientra con lo stesso codice: la posizione si risincronizza.</p></div>');
+          '<button class="btn primary block" id="live-join">' +
+          (joinCode ? 'Entra nella stanza ' + esc(joinCode) : 'Entra nella stanza') + '</button>' +
+          (joinCode ? '<p class="muted small">Invito rilevato dal link: mi collego da solo tra un attimo, oppure premi il pulsante.</p>' : '') +
+          '<p class="muted small">Serve connessione per entrambi. Privacy: il broker gratuito PeerJS vede codice stanza e dati di connessione, e con WebRTC i due telefoni si scambiano gli indirizzi IP. Se la connessione cade, si ricollega da sola e la posizione si risincronizza.</p></div>');
     if (!peerAvailable()) return;
     var hostColor = 'w';
     $$('#live-color button', root).forEach(function (b) {
@@ -4646,50 +5053,27 @@ function screenLive(view, arg) {
       if (lobbyBusy) return;
       lobbyBusy = true;
       $('#live-create', root).disabled = true; $('#live-join', root).disabled = true;
-      myName = cleanFriendName($('#live-name', root).value, 'Io');
+      myName = cleanFriendName($('#live-name', root).value, 'Io'); persistName();
       createRoom(hostColor);
     };
     $('#live-join', root).onclick = function () {
       if (lobbyBusy) return;
-      myName = cleanFriendName($('#live-name', root).value, 'Io');
+      myName = cleanFriendName($('#live-name', root).value, 'Io'); persistName();
       var c = String($('#live-join-code', root).value || '').trim().toUpperCase();
       if (!/^[A-Z0-9]{4,10}$/.test(c)) { showLobby('Codice non valido: servono 4–10 lettere/numeri.'); return; }
       lobbyBusy = true;
       $('#live-create', root).disabled = true; $('#live-join', root).disabled = true;
       joinRoom(c);
     };
-  }
-  function send(obj) { try { if (conn && conn.open) conn.send(obj); } catch (e) {} }
-  function stateMsg() {
-    return { t: 'state', moves: chess.history({ verbose: true }).map(moveUci),
-      hostColor: isHost ? myColor : (myColor === 'w' ? 'b' : 'w'),
-      names: isHost ? { host: myName, guest: oppName } : { host: oppName, guest: myName },
-      clocks: clocks, turnStartedAt: turnStartedAt, over: over,
-      resultText: resultText, resultCode: resultCode, offerBy: offerBy };
-  }
-  function applyState(m) {
-    /* Solo host -> guest, solo in sync iniziale/riconnessione. */
-    if (isHost || !awaitingSync) return;
-    if (!Array.isArray(m.moves) || m.moves.length > 600) return;
-    var c = newChess(), ok = true;
-    m.moves.forEach(function (u) {
-      if (typeof u !== 'string' || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(u)) { ok = false; return; }
-      try { applyUci(c, u); } catch (e) { ok = false; }
-    });
-    if (!ok) return;
-    awaitingSync = false;
-    chess = c;
-    if (m.hostColor === 'w' || m.hostColor === 'b')
-      myColor = m.hostColor === 'w' ? 'b' : 'w';
-    if (m.names) oppName = cleanFriendName(m.names.host, 'Amico');
-    var cc = clampClocks(m.clocks); if (cc) clocks = cc;
-    turnStartedAt = clampTurnStarted(m.turnStartedAt);
-    over = !!m.over; resultText = String(m.resultText || '').slice(0, 120);
-    if (m.resultCode === '1-0' || m.resultCode === '0-1' || m.resultCode === '1/2-1/2')
-      resultCode = m.resultCode;
-    if (over) saveLiveHistory();
-    offerBy = (!over && (m.offerBy === 'w' || m.offerBy === 'b')) ? m.offerBy : null;
-    draw();
+    /* Deep link #live=CODICE: join automatico (una volta sola). */
+    if (joinCode && /^[A-Z0-9]{4,10}$/.test(joinCode) && !autoJoined) {
+      autoJoined = true;
+      setTimeout(function () {
+        if (destroyed || lobbyBusy || code) return;
+        lobbyBusy = true;
+        joinRoom(joinCode);
+      }, 400);
+    }
   }
   function remaining(color) {
     if (over || chess.history().length === 0) return clocks[color];
@@ -4720,29 +5104,46 @@ function screenLive(view, arg) {
     var prevChatText = prevChatInput ? prevChatInput.value : '';
     var turnTxt = over ? esc(resultText || 'Partita finita')
       : chess.turn() === myColor ? 'Tocca a te' : 'Tocca a ' + esc(oppName) + '…';
-    root.innerHTML =
-      '<div class="card" style="text-align:center"><div class="muted small">Codice stanza</div>' +
-      '<div class="live-code">' + esc(code) + '</div>' +
-      '<div class="grid2"><button class="btn" id="live-share">📤 Condividi invito</button>' +
-      '<button class="btn" id="live-copy">Copia codice</button></div>' +
-      '<p class="muted small" id="live-conn">' + esc(statusMsg || (conn && conn.open ? 'Connesso ✓' : 'In attesa dell’amico…')) + '</p></div>' +
+    var connected = connAlive() && connState === 'connected';
+    var compact = everConnected || plyOf() > 0;
+    var codeCard = compact
+      ? '<div class="card live-bar"><span class="live-bar-code">⚡ ' + esc(code) + '</span>' +
+        '<button class="btn small" id="live-share">📤 Invito</button>' +
+        '<button class="btn small" id="live-copy">Copia codice</button>' +
+        '<button class="btn small" id="live-sync">↻ Risincronizza</button>' +
+        '<button class="btn small primary" id="live-reconnect"' + (connected ? ' hidden' : '') + '>🔌 Riprova / Riconnetti</button>' +
+        '<span class="muted small" id="live-conn">' + esc(connStatusText()) + '</span></div>'
+      : '<div class="card" style="text-align:center"><div class="muted small">Codice stanza</div>' +
+        '<div class="live-code">' + esc(code) + '</div>' +
+        '<div class="grid2"><button class="btn" id="live-share">📤 Condividi invito</button>' +
+        '<button class="btn" id="live-copy">Copia codice</button></div>' +
+        '<p class="muted small" id="live-conn">' + esc(connStatusText()) + '</p>' +
+        '<div class="grid2"><button class="btn" id="live-sync">↻ Risincronizza</button>' +
+        '<button class="btn primary" id="live-reconnect"' + (connected ? ' hidden' : '') + '>🔌 Riprova / Riconnetti</button></div></div>';
+    root.innerHTML = codeCard +
+      '<div class="feedback live-turn' + (over ? ' warn' : chess.turn() === myColor ? ' good' : '') + '">' +
+      '<div class="fb-title">' + turnTxt + '</div>' +
+      (lastOppMoveText && !over ? '<p class="live-banner">' + esc(lastOppMoveText) + '</p>' : '') +
+      (pendingMove ? '<p class="muted small">' + esc(connStatusText()) + '</p>' : '') +
+      (!connected && everConnected && !over
+        ? '<p class="muted small">Connessione assente: le mosse restano in coda e partono da sole quando torna.</p>' : '') +
+      '</div>' +
       '<div class="player-row"><span class="player-name">' + esc(oppName) + ' (' + (myColor === 'w' ? 'Nero' : 'Bianco') + ')</span>' +
       '<span class="clock" id="live-clock-opp">' + fmtClock(remaining(myColor === 'w' ? 'b' : 'w')) + '</span></div>' +
-      '<div class="board-wrap"><div id="live-board"></div></div>' +
+      '<div class="board-wrap live-board-wrap"><div id="live-board"></div></div>' +
       '<div class="player-row"><span class="player-name">' + esc(myName) + ' (' + (myColor === 'w' ? 'Bianco' : 'Nero') + ')</span>' +
       '<span class="clock" id="live-clock-me">' + fmtClock(remaining(myColor)) + '</span></div>' +
-      '<div class="feedback ' + (over ? 'warn' : '') + '"><div class="fb-title">' + turnTxt + '</div>' +
       (offerBy && offerBy !== myColor && !over
-        ? '<p>' + esc(oppName) + ' propone patta.</p><div class="grid2">' +
+        ? '<div class="feedback warn"><p>' + esc(oppName) + ' propone patta.</p><div class="grid2">' +
           '<button class="btn primary" id="live-draw-yes">Accetta patta</button>' +
-          '<button class="btn" id="live-draw-no">Rifiuta</button></div>'
-        : '') + '</div>' +
+          '<button class="btn" id="live-draw-no">Rifiuta</button></div></div>'
+        : '') +
       '<div class="controls"><button class="btn" id="live-draw"' +
-      (over || !(conn && conn.open) || offerBy === myColor ? ' disabled' : '') + '>½ Patta</button>' +
+      (over || !connected || offerBy === myColor ? ' disabled' : '') + '>½ Patta</button>' +
       '<button class="btn danger" id="live-resign"' +
-      (over || !(conn && conn.open) ? ' disabled' : '') + '>🏳 Abbandona</button>' +
+      (over ? ' disabled' : '') + '>🏳 Abbandona</button>' +
       '<button class="btn" id="live-rematch"' +
-      (over && conn && conn.open ? '' : ' disabled title="Disponibile a partita finita e connessi"') + '>↻ Rivincita</button>' +
+      (over && connected ? '' : ' disabled title="Disponibile a partita finita e connessi"') + '>↻ Rivincita</button>' +
       '<button class="btn" id="live-leave">Esci</button></div>' +
       '<div class="move-list" id="live-moves"></div>' +
       '<div class="chat-log" id="live-chat">' + (chat.length ? chat.map(function (m) {
@@ -4753,17 +5154,26 @@ function screenLive(view, arg) {
     if (board) board.destroy();
     board = new Board($('#live-board', root), {
       chess: chess, orientation: myColor, movableColor: myColor,
-      interactive: function () { return !over && conn && conn.open && chess.turn() === myColor; },
+      interactive: function () {
+        return !over && !pendingMove && chess.turn() === myColor;
+      },
       onMove: function (from, to, promo) {
+        /* Rivalidazione completa: la board può essere stale. */
+        if (over) { toast('Partita finita.'); return Promise.resolve(false); }
+        if (pendingMove) { toast('Aspetta la conferma della mossa precedente.'); return Promise.resolve(false); }
+        if (chess.turn() !== myColor) { toast('Non è il tuo turno.'); return Promise.resolve(false); }
         var uci = from + to + (promo || '');
         var clone = tryChess(chess.fen());
         try { applyUci(clone, uci); } catch (e) { return Promise.resolve(false); }
         clocks[myColor] = remaining(myColor);
         applyUci(chess, uci);
-        turnStartedAt = now(); offerBy = null;
+        turnStartedAt = now(); offerBy = null; lastOppMoveText = '';
         feedback(chess.inCheck() ? 'check' : 'move');
-        send({ t: 'move', uci: uci, clocks: clocks, turnStartedAt: turnStartedAt });
-        checkEnd(); draw();
+        checkEnd();
+        if (!connAlive() && everConnected)
+          toast('Sei disconnesso: mossa in coda, la invio appena torna la connessione.');
+        queuePendingMove(uci);
+        draw();
         return Promise.resolve(true);
       }
     });
@@ -4783,22 +5193,37 @@ function screenLive(view, arg) {
         '♟️ Giochiamo live a scacchi! Apri il link e gioca con me: ' + link + ' (codice ' + code + ')');
     };
     $('#live-copy', root).onclick = function () { copyText(code, 'Codice copiato: ' + code); };
+    var syncBtn = $('#live-sync', root);
+    if (syncBtn) syncBtn.onclick = function () {
+      if (connAlive()) { pingNow(); requestSync('manual'); toast('Risincronizzazione richiesta.'); }
+      else reconnectNow(true);
+    };
+    var recBtn = $('#live-reconnect', root);
+    if (recBtn) recBtn.onclick = function () { reconnectNow(true); };
     $('#live-draw', root).onclick = function () {
-      if (over || !(conn && conn.open) || offerBy === myColor) return;
-      offerBy = myColor; send({ t: 'draw-offer' }); toast('Proposta di patta inviata.'); draw();
+      if (over || !connAlive() || offerBy === myColor) return;
+      if (!send({ t: 'draw-offer' })) { toast('Non connesso: proposta non inviata.'); return; }
+      offerBy = myColor; toast('Proposta di patta inviata.'); draw();
     };
     var dy = $('#live-draw-yes', root), dn = $('#live-draw-no', root);
-    if (dy) dy.onclick = function () { endGame('Patta concordata 🤝', '1/2-1/2'); send({ t: 'draw-accept' }); };
+    if (dy) dy.onclick = function () {
+      if (!send({ t: 'draw-accept' })) toast('Non connesso: la patta si risincronizza al rientro.');
+      endGame('Patta concordata 🤝', '1/2-1/2');
+    };
     if (dn) dn.onclick = function () { offerBy = null; send({ t: 'draw-decline' }); draw(); };
     $('#live-resign', root).onclick = function () {
-      if (over || !(conn && conn.open)) return;
+      if (over) return;
       confirmModal('Abbandonare?', 'La partita live verrà chiusa come sconfitta.', 'Abbandona').then(function (ok) {
-        if (ok) { endGame('Hai abbandonato. Ha vinto ' + oppName + '.', myColor === 'w' ? '0-1' : '1-0'); send({ t: 'resign' }); }
+        if (!ok || destroyed) return;
+        if (!send({ t: 'resign' })) toast('Non connesso: abbandono registrato, si risincronizza al rientro.');
+        endGame('Hai abbandonato. Ha vinto ' + oppName + '.', myColor === 'w' ? '0-1' : '1-0');
       });
     };
     $('#live-rematch', root).onclick = function () {
-      if (!over || !(conn && conn.open)) return;
-      send({ t: 'rematch' }); resetGame(myColor === 'w' ? 'b' : 'w');
+      if (!over || !connAlive()) return;
+      var newGid = 'gm-' + uid();
+      if (!send({ t: 'rematch', gid: newGid })) { toast('Non connesso: rivincita non inviata.'); return; }
+      resetGame(myColor === 'w' ? 'b' : 'w', newGid);
       toast('Rivincita: colori invertiti.');
     };
     $('#live-leave', root).onclick = function () { cleanup(); go('gioca'); };
@@ -4806,9 +5231,12 @@ function screenLive(view, arg) {
       var input = $('#live-chat-in', root);
       var text = String(input.value || '').trim().slice(0, 200);
       if (!text) return;
+      if (!send({ t: 'chat', text: text })) {
+        toast('Non connesso: messaggio non inviato.');
+        return; /* testo resta nel campo */
+      }
       input.value = '';
       pushChat({ who: myName, text: text });
-      send({ t: 'chat', text: text });
     }
     $('#live-chat-send', root).onclick = sendChat;
     $('#live-chat-in', root).onkeydown = function (e) { if (e.key === 'Enter') sendChat(); };
@@ -4821,27 +5249,26 @@ function screenLive(view, arg) {
       cm.textContent = fmtClock(remaining(myColor));
       if (!over && chess.history().length && remaining(chess.turn()) <= 0) {
         var loser = chess.turn();
+        send({ t: 'flag' });
         endGame(loser === myColor ? 'Tempo scaduto: hai perso.' : 'Tempo scaduto per ' + oppName + ': hai vinto! 🏆',
           loser === 'w' ? '0-1' : '1-0');
-        send({ t: 'flag' });
       }
     }, 250);
   }
   function saveLiveHistory() {
-    var movesUci = chess.history({ verbose: true }).map(moveUci);
-    if (!movesUci.length) return;
+    var movesUci2 = chess.history({ verbose: true }).map(moveUci);
+    if (!movesUci2.length) return;
     var entry = { id: historyId, date: now(), playerColor: myColor,
       level: 'amico', mode: 'live', result: resultCode, startFen: null,
-      fromFenStart: null, pgn: '', movesUci: movesUci, grade: null,
+      fromFenStart: null, pgn: '', movesUci: movesUci2, grade: null,
       opening: null, hintsUsed: 0,
       white: myColor === 'w' ? myName : oppName,
       black: myColor === 'b' ? myName : oppName };
-    try { var ecoL = ecoMatch(movesUci);
+    try { var ecoL = ecoMatch(movesUci2);
       if (ecoL) entry.opening = { eco: ecoL.code, name: ecoL.name }; } catch (e) {}
     entry.pgn = pgnOfGame(entry);
     var existing = (state.games || []).filter(function (g) { return g.id === historyId; })[0];
     if (existing) {
-      /* Aggiorna senza perdere voto/cache analisi già fatti. */
       var keepGrade = existing.grade, keepCache = existing.analysisCache;
       var keepGradeSide = existing.gradeSide, keepW = existing.gradeW, keepB = existing.gradeB;
       Object.keys(entry).forEach(function (k) { existing[k] = entry[k]; });
@@ -4855,14 +5282,18 @@ function screenLive(view, arg) {
   function endGame(text, code2) {
     over = true; resultText = text; liveGameActive = false;
     if (code2) resultCode = code2;
+    clearPending();
     saveLiveHistory();
     draw();
     if (swUpdateManager) swUpdateManager.scheduleAfterGame();
   }
-  function resetGame(newMyColor) {
+  function resetGame(newMyColor, newGid) {
     chess = newChess(); myColor = newMyColor; over = false; resultText = '';
     resultCode = '*'; historyId = 'live-' + uid();
+    if (newGid) gid = String(newGid).slice(0, 64);
     offerBy = null; clocks = { w: 600000, b: 600000 }; turnStartedAt = now();
+    lastOppMoveText = '';
+    clearPending(); clearAwaitingSync();
     liveGameActive = !!code;
     draw();
   }
@@ -4877,139 +5308,375 @@ function screenLive(view, arg) {
       saveLiveHistory();
     }
   }
-  function onData(m) {
-    if (!m || typeof m !== 'object' || Array.isArray(m)) return;
-    if (!rateOk(m.t === 'chat')) return;
-    var oppColor = myColor === 'w' ? 'b' : 'w';
-    if (m.t === 'hello') {
-      oppName = cleanFriendName(m.name, 'Amico');
-      statusMsg = 'Connesso con ' + oppName + ' ✓';
-      if (isHost) send(stateMsg());
+  function handleMove(m) {
+    var uci = String(m.uci || '');
+    var theirPly = Number(m.ply);
+    if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) { requestSync('bad-uci'); return; }
+    if (m.gid && m.gid !== gid && plyOf() > 0) { requestSync('gid-mismatch'); return; }
+    var myPly = plyOf();
+    if (isFinite(theirPly) && theirPly <= myPly) {
+      /* Duplicato (retry del mittente): ri-acka, non riapplicare. */
+      if (movesUci()[theirPly - 1] === uci) send({ t: 'ack', ply: theirPly, gid: gid });
+      else if (isHost) sendState();
+      else requestSync('dup-divergent');
+      return;
+    }
+    if (isFinite(theirPly) && theirPly > myPly + 1) {
+      /* Gap: manca almeno una mossa, chiedi lo stato completo. */
+      statusMsg = 'Mossa mancante rilevata: risincronizzo…';
+      requestSync('gap');
       draw();
-    } else if (m.t === 'state') {
-      if (isHost) return; /* state solo host -> guest */
-      statusMsg = 'Connesso ✓'; applyState(m);
-    } else if (m.t === 'move') {
-      if (over) return;
-      if (chess.history().length >= 600) return;
-      if (chess.turn() === myColor) { /* fuori turno: risincronizza */
-        if (isHost) send(stateMsg());
-        else { awaitingSync = true; send({ t: 'sync' }); }
-        return;
+      return;
+    }
+    if (over) { send({ t: 'ack', ply: theirPly, gid: gid }); return; }
+    if (chess.turn() === myColor) {
+      /* Fuori turno: divergenza, risincronizza senza applicare. */
+      if (isHost) sendState(); else requestSync('out-of-turn');
+      return;
+    }
+    if (myPly >= 600) return;
+    var clone = tryChess(chess.fen());
+    try { applyUci(clone, uci); }
+    catch (e) {
+      toast('Mossa non valida ricevuta: risincronizzo la posizione.');
+      if (isHost) sendState(); else requestSync('illegal');
+      return;
+    }
+    if (m.fen && clone.fen() !== String(m.fen)) {
+      /* Posizione divergente prima della mossa: non applicare. */
+      if (isHost) sendState(); else requestSync('fen-mismatch');
+      return;
+    }
+    var played = applyUci(chess, uci);
+    var mc = clampClocks(m.clocks);
+    if (mc) clocks = mc;
+    turnStartedAt = clampTurnStarted(m.turnStartedAt);
+    offerBy = null;
+    var san = sanIt(played && played.san ? played.san : uci);
+    lastOppMoveText = '♟ ' + oppName + ' ha giocato ' + san +
+      (chess.inCheck() ? ' — scacco!' : '');
+    feedback(chess.inCheck() ? 'check' : 'move');
+    checkEnd();
+    send({ t: 'ack', ply: plyOf(), gid: gid });
+    announce(lastOppMoveText + (over ? '. ' + resultText : '. Tocca a te.'));
+    toast(lastOppMoveText, 4200);
+    setStatus('', false);
+    draw();
+  }
+  function onHello(m, c) {
+    oppName = cleanFriendName(m.name, 'Amico');
+    if (m.guestId) oppGuestId = String(m.guestId).slice(0, 64);
+    everConnected = true;
+    connState = 'connected';
+    reconnectAttempts = 0; connectAttempts = 0; joinAttempts = 0;
+    lastSeenAt = now();
+    statusMsg = '';
+    lobbyBusy = false;
+    checkPlyHash(Number(m.ply), m.hash);
+    if (isHost) sendState(c);
+    else if (!awaitingSync) requestSync('hello');
+    if (pendingMove) transmitPending(true);
+    draw();
+  }
+  function onData(m, c) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) return;
+    /* Sorgente verificata: solo la connessione corrente parla;
+       un candidato host può solo presentarsi con hello. */
+    if (c !== conn) {
+      if (isHost && m.t === 'hello' && candidates.indexOf(c) >= 0) acceptCandidate(c, m);
+      return;
+    }
+    lastSeenAt = now();
+    if (connState !== 'connected') { connState = 'connected'; everConnected = true; }
+    var oppColor = myColor === 'w' ? 'b' : 'w';
+    switch (m.t) {
+      case 'hello': onHello(m, c); break;
+      case 'ping':
+        send({ t: 'pong', ts: m.ts, ply: plyOf(), hash: myHash(), gid: gid });
+        checkPlyHash(Number(m.ply), m.hash);
+        break;
+      case 'pong': checkPlyHash(Number(m.ply), m.hash); break;
+      case 'move': handleMove(m); break;
+      case 'ack':
+        if (pendingMove && Number(m.ply) >= pendingMove.ply) {
+          clearPending();
+          setStatus('Connesso con ' + oppName + ' ✓ — mossa confermata.', false);
+          draw();
+        }
+        break;
+      case 'sync-ok':
+        clearAwaitingSync();
+        if (pendingMove && Number(m.ply) >= pendingMove.ply &&
+            (Number(m.ply) > pendingMove.ply || m.lastUci === pendingMove.uci)) {
+          clearPending(); draw();
+        } else updateConnUI();
+        break;
+      case 'state': applyState(m); break;
+      case 'sync-request': handleSyncRequest(m, c); break;
+      case 'sync': /* vecchio client v1 */
+        if (isHost) sendState(c); else requestSync('legacy');
+        break;
+      case 'room-full':
+        roomFull = true;
+        clearAwaitingSync();
+        connState = 'failed';
+        statusMsg = 'Stanza già occupata da un altro giocatore. Se sei tu rientrato, ' +
+          'aspetta qualche secondo e premi Riprova.';
+        draw();
+        break;
+      case 'draw-offer':
+        if (!rateOk('ctrl') || over || offerBy) return;
+        offerBy = oppColor; draw();
+        break;
+      case 'draw-accept':
+        if (!rateOk('ctrl') || over || offerBy !== myColor) return;
+        endGame('Patta concordata 🤝', '1/2-1/2');
+        break;
+      case 'draw-decline':
+        if (!rateOk('ctrl') || over || offerBy !== myColor) return;
+        offerBy = null; toast(oppName + ' ha rifiutato la patta.'); draw();
+        break;
+      case 'resign':
+        if (!rateOk('ctrl') || over) return;
+        endGame(oppName + ' ha abbandonato: hai vinto! 🏆', oppColor === 'w' ? '0-1' : '1-0');
+        break;
+      case 'flag':
+        if (!rateOk('ctrl') || over) return;
+        if (remaining(oppColor) > 2000) return;
+        endGame('Tempo scaduto per ' + oppName + ': hai vinto! 🏆', oppColor === 'w' ? '0-1' : '1-0');
+        break;
+      case 'rematch':
+        if (!rateOk('ctrl') || !over) return;
+        resetGame(myColor === 'w' ? 'b' : 'w', m.gid);
+        toast(oppName + ' chiede la rivincita: colori invertiti.');
+        break;
+      case 'chat': {
+        if (!rateOk('chat')) return;
+        var text = String(m.text || '').trim().slice(0, 200);
+        if (text) pushChat({ who: oppName, text: text });
+        break;
       }
-      var uci = String(m.uci || '');
-      if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) {
-        if (isHost) send(stateMsg()); else { awaitingSync = true; send({ t: 'sync' }); }
-        return;
-      }
-      var clone = tryChess(chess.fen());
-      try { applyUci(clone, uci); }
-      catch (e) {
-        toast('Mossa non valida ricevuta: risincronizzo la posizione.');
-        if (isHost) send(stateMsg()); else { awaitingSync = true; send({ t: 'sync' }); }
-        return;
-      }
-      applyUci(chess, uci);
-      var mc = clampClocks(m.clocks);
-      if (mc) clocks = mc;
-      turnStartedAt = clampTurnStarted(m.turnStartedAt);
-      offerBy = null;
-      feedback(chess.inCheck() ? 'check' : 'move');
-      checkEnd(); draw();
-    } else if (m.t === 'sync') {
-      if (isHost) send(stateMsg());
-    } else if (m.t === 'draw-offer') {
-      if (over || offerBy) return;
-      offerBy = oppColor; draw();
-    } else if (m.t === 'draw-accept') {
-      if (over || offerBy !== myColor) return; /* solo se ho proposto io */
-      endGame('Patta concordata 🤝', '1/2-1/2');
-    } else if (m.t === 'draw-decline') {
-      if (over || offerBy !== myColor) return;
-      offerBy = null; toast(oppName + ' ha rifiutato la patta.'); draw();
-    } else if (m.t === 'resign') {
-      if (over) return;
-      endGame(oppName + ' ha abbandonato: hai vinto! 🏆', oppColor === 'w' ? '0-1' : '1-0');
-    } else if (m.t === 'flag') {
-      if (over) return;
-      /* Coerente solo se il tempo dell'avversario è davvero scaduto
-         (2 s di tolleranza per latenza/orologi). */
-      if (remaining(oppColor) > 2000) return;
-      endGame('Tempo scaduto per ' + oppName + ': hai vinto! 🏆', oppColor === 'w' ? '0-1' : '1-0');
-    } else if (m.t === 'rematch') {
-      if (!over) return;
-      resetGame(myColor === 'w' ? 'b' : 'w');
-      toast(oppName + ' chiede la rivincita: colori invertiti.');
-    } else if (m.t === 'chat') {
-      var text = String(m.text || '').trim().slice(0, 200);
-      if (!text) return;
-      pushChat({ who: oppName, text: text });
+      default: break;
     }
   }
-  function wireConn(c) {
+  function sendHello(c) {
+    sendTo(c, { t: 'hello', name: myName, guestId: myGuestId,
+      ply: plyOf(), hash: myHash(), gid: gid, isHost: isHost });
+  }
+  function acceptCandidate(c, hello) {
+    candidates = candidates.filter(function (x) { return x !== c; });
+    var sameGuest = hello.guestId && oppGuestId &&
+      String(hello.guestId) === oppGuestId;
+    var oldDead = !conn || !conn.open ||
+      (lastSeenAt && now() - lastSeenAt > 12000);
+    if (conn && conn.open && !sameGuest && !oldDead) {
+      /* Terzo incomodo vero: stanza occupata da un altro guest vivo. */
+      sendTo(c, { t: 'room-full' });
+      /* Chiusura ritardata: chiudere subito può perdere il messaggio. */
+      setTimeout(function () { try { c.close(); } catch (e) {} }, 400);
+      return;
+    }
+    if (conn && conn !== c) { try { conn.close(); } catch (e) {} }
     conn = c;
-    connPeerId = c.peer || null;
+    connState = 'connected';
+    lastSeenAt = now();
+    sendHello(c);
+    onHello(hello, c);
+  }
+  function wireConn(c, isCandidate) {
+    if (!isCandidate) conn = c;
+    else candidates.push(c);
+    var helloTimer = null;
+    if (isCandidate) {
+      helloTimer = setTimeout(function () {
+        candidates = candidates.filter(function (x) { return x !== c; });
+        if (conn !== c) { try { c.close(); } catch (e) {} }
+      }, 15000);
+    }
     c.on('open', function () {
-      statusMsg = 'Connesso ✓';
-      send({ t: 'hello', name: myName });
-      if (!isHost) { awaitingSync = true; send({ t: 'sync' }); }
+      if (destroyed) return;
+      if (isCandidate && conn !== c) return; /* aspetta hello per decidere */
+      if (conn !== c) return;
+      if (connTimeoutTimer) { clearTimeout(connTimeoutTimer); connTimeoutTimer = null; }
+      /* Guest: open WebRTC non basta, connesso vero solo a hello/state
+         dell'host (una stanza occupata risponde room-full). */
+      connState = isHost ? 'connected' : 'connecting';
+      if (isHost) everConnected = true;
+      lastSeenAt = now();
+      connectAttempts = 0; reconnectAttempts = 0;
+      sendHello(c);
+      if (!isHost) requestSync('open');
+      if (pendingMove) transmitPending(true);
+      startHeartbeat();
+      setStatus('', false);
       draw();
     });
-    c.on('data', onData);
+    c.on('data', function (m) {
+      if (helloTimer && conn === c) { clearTimeout(helloTimer); helloTimer = null; }
+      onData(m, c);
+    });
     c.on('close', function () {
-      if (conn === c) { conn = null; connPeerId = null; }
-      statusMsg = 'Connessione caduta: rientra con lo stesso codice per risincronizzare.';
-      if (!destroyed) draw();
+      if (helloTimer) clearTimeout(helloTimer);
+      candidates = candidates.filter(function (x) { return x !== c; });
+      if (conn !== c || destroyed) return; /* vecchia conn: non toccare lo stato nuovo */
+      conn = null;
+      if (connState === 'failed') { draw(); return; }
+      connState = everConnected ? 'reconnecting' : 'offline';
+      statusMsg = everConnected
+        ? 'Connessione caduta: mi ricollego…'
+        : 'Connessione chiusa prima di partire: premi Riprova.';
+      draw();
+      if (everConnected) scheduleReconnect(800);
     });
-    c.on('error', function () {
-      statusMsg = 'Errore di connessione: riprova o usa la modalità link.';
-      if (!destroyed) draw();
+    c.on('error', function (err) {
+      if (conn !== c || destroyed) return;
+      var type = err && err.type ? String(err.type) : '';
+      statusMsg = 'Errore di connessione' + (type ? ' (' + type + ')' : '') +
+        ': riprovo automaticamente…';
+      draw();
+      scheduleReconnect(1200);
     });
+    /* ICE fallita/disconnected: diagnostica visibile, non silenzio. */
+    try {
+      var pc = c.peerConnection;
+      if (pc && pc.addEventListener) {
+        pc.addEventListener('iceconnectionstatechange', function () {
+          if (destroyed || conn !== c) return;
+          var st = String(pc.iceConnectionState || '');
+          if (st === 'failed') {
+            statusMsg = 'Rete bloccata tra i due telefoni (ICE failed): ' +
+              'cambia rete o usa la modalità link. Riprovo…';
+            draw();
+            scheduleReconnect(1500);
+          } else if (st === 'disconnected') {
+            statusMsg = 'Connessione instabile (ICE disconnected)…';
+            updateConnUI();
+          }
+        });
+      }
+    } catch (e) {}
   }
   function peerError(err) {
-    var type = err && err.type;
-    if (type === 'peer-unavailable') return 'Stanza non trovata: controlla il codice e che l’amico abbia creato la stanza.';
-    if (type === 'unavailable-id') return 'Codice già in uso: riprova, ne genero un altro.';
-    if (type === 'network' || type === 'server-error' || type === 'socket-error')
-      return 'Rete PeerJS non raggiungibile: controlla la connessione o usa la modalità link.';
-    return 'Errore live: ' + ((err && err.message) || type || 'sconosciuto') + '. Puoi usare la modalità link.';
+    var type = err && err.type ? String(err.type) : '';
+    var detail = type ? ' [' + type + ']' : '';
+    if (type === 'peer-unavailable') return 'Stanza non trovata: controlla il codice e che l’amico abbia creato la stanza.' + detail;
+    if (type === 'unavailable-id') return 'Codice già in uso: riprova, ne genero un altro.' + detail;
+    if (type === 'network' || type === 'server-error' || type === 'socket-error' || type === 'socket-closed')
+      return 'Rete PeerJS non raggiungibile: controlla la connessione o usa la modalità link.' + detail;
+    if (type === 'browser-incompatible') return 'Browser senza WebRTC: usa la modalità link.' + detail;
+    return 'Errore live: ' + ((err && err.message) || type || 'sconosciuto') + detail + '. Puoi usare la modalità link.';
+  }
+  function connectToHost() {
+    if (destroyed || isHost || !peer || !peerOpen) return;
+    if (conn && (conn.open || connState === 'connecting')) return; /* niente doppie connessioni */
+    connState = 'connecting';
+    statusMsg = '';
+    draw();
+    var c;
+    try { c = peer.connect(LIVE_PREFIX + code, { reliable: true }); }
+    catch (e) {
+      statusMsg = 'Collegamento non avviato: premi Riprova.';
+      connState = 'failed'; draw(); return;
+    }
+    wireConn(c, false);
+    armConnTimeout(c);
+  }
+  function createPeer() {
+    var gen = ++peerGen;
+    peerOpen = false;
+    try {
+      peer = isHost
+        ? new window.Peer(LIVE_PREFIX + code, { config: LIVE_ICE })
+        : new window.Peer(undefined, { config: LIVE_ICE });
+    } catch (e) {
+      connState = 'failed';
+      showLobby('Live non disponibile in questo browser: usa la modalità link.');
+      return;
+    }
+    armPeerTimeout();
+    peer.on('open', function () {
+      if (destroyed || gen !== peerGen) return;
+      peerOpen = true;
+      connectAttempts = 0;
+      if (peerTimeoutTimer) { clearTimeout(peerTimeoutTimer); peerTimeoutTimer = null; }
+      if (isHost) {
+        if (!everConnected) statusMsg = 'Stanza pronta: condividi il codice ' + code;
+        else statusMsg = 'Stanza riaperta: aspetto che l’amico si ricolleghi…';
+        connState = connAlive() ? 'connected' : 'idle';
+        draw();
+      } else connectToHost();
+    });
+    peer.on('connection', function (c) {
+      if (destroyed || gen !== peerGen) { try { c.close(); } catch (e) {} return; }
+      if (!isHost) { try { c.close(); } catch (e) {} return; }
+      wireConn(c, true); /* decide l'hello: stesso guest o stanza libera */
+    });
+    peer.on('disconnected', function () {
+      if (destroyed || gen !== peerGen) return;
+      peerOpen = false;
+      statusMsg = 'Servizio di connessione perso: mi ricollego…';
+      updateConnUI();
+      try { peer.reconnect(); } catch (e) {}
+      armPeerTimeout();
+    });
+    peer.on('error', function (err) {
+      if (destroyed || gen !== peerGen) return;
+      var type = err && err.type;
+      if (type === 'unavailable-id' && isHost) {
+        if (!everConnected && plyOf() === 0) { createRoom(myColor); return; }
+        statusMsg = 'Codice stanza ancora occupato sul server: riprovo… [unavailable-id]';
+        draw();
+        scheduleReconnect(3000);
+        return;
+      }
+      if (type === 'peer-unavailable' && !isHost) {
+        if (conn && !conn.open) { /* conn morta: liberala per il retry */
+          var dead = conn; conn = null;
+          try { dead.close(); } catch (e) {}
+        }
+        joinAttempts++;
+        if (everConnected || joinAttempts < 3) {
+          connState = 'reconnecting';
+          statusMsg = everConnected
+            ? 'Stanza non ancora riaperta dall’amico: riprovo…'
+            : 'Stanza non trovata (tentativo ' + joinAttempts + '/3): ' +
+              'verifica che l’amico abbia creato la stanza, riprovo…';
+          draw();
+          scheduleReconnect(2500);
+        } else {
+          lobbyBusy = false;
+          showLobby(peerError(err));
+        }
+        return;
+      }
+      lobbyBusy = false;
+      connState = connAlive() ? 'connected' : 'failed';
+      statusMsg = peerError(err);
+      draw();
+    });
   }
   function createRoom(hostColor) {
     isHost = true; myColor = hostColor; code = liveCode();
-    chess = newChess(); over = false; clocks = { w: 600000, b: 600000 }; turnStartedAt = now();
-    statusMsg = 'Creo la stanza…'; draw();
-    try { peer = new window.Peer(LIVE_PREFIX + code); }
-    catch (e) { showLobby('Live non disponibile in questo browser: usa la modalità link.'); return; }
-    peer.on('open', function () { statusMsg = 'Stanza pronta: condividi il codice ' + code; draw(); });
-    peer.on('connection', function (c) {
-      if (conn && conn.open && c.peer !== connPeerId) {
-        try { c.close(); } catch (e) {}
-        return; /* terzo incomodo: stanza già occupata */
-      }
-      if (conn && c.peer === connPeerId) { try { conn.close(); } catch (e) {} }
-      wireConn(c);
-    });
-    peer.on('disconnected', function () { try { peer.reconnect(); } catch (e) {} });
-    peer.on('error', function (err) {
-      if (err && err.type === 'unavailable-id') { createRoom(hostColor); return; }
-      lobbyBusy = false;
-      statusMsg = peerError(err); draw();
-    });
+    chess = newChess(); over = false; clocks = { w: 600000, b: 600000 };
+    turnStartedAt = now(); gid = 'gm-' + uid(); historyId = 'live-' + uid();
+    everConnected = false; oppGuestId = null; lastOppMoveText = '';
+    clearPending(); clearAwaitingSync();
+    connState = 'connecting'; statusMsg = 'Creo la stanza…';
+    setLiveHash();
+    draw();
+    createPeer();
   }
   function joinRoom(c) {
     isHost = false; code = c; myColor = 'b';
-    chess = newChess(); over = false; clocks = { w: 600000, b: 600000 }; turnStartedAt = now();
-    statusMsg = 'Mi collego alla stanza ' + code + '…'; draw();
-    try { peer = new window.Peer(); }
-    catch (e) { showLobby('Live non disponibile in questo browser: usa la modalità link.'); return; }
-    peer.on('open', function () { wireConn(peer.connect(LIVE_PREFIX + code, { reliable: true })); });
-    peer.on('disconnected', function () { try { peer.reconnect(); } catch (e) {} });
-    peer.on('error', function (err) {
-      lobbyBusy = false;
-      /* Stanza inesistente: torna in lobby per correggere il codice. */
-      if (err && err.type === 'peer-unavailable') { showLobby(peerError(err)); return; }
-      statusMsg = peerError(err); draw();
-    });
+    chess = newChess(); over = false; clocks = { w: 600000, b: 600000 };
+    turnStartedAt = now(); historyId = 'live-' + uid();
+    everConnected = false; oppGuestId = null; lastOppMoveText = '';
+    joinAttempts = 0; connectAttempts = 0;
+    clearPending();
+    connState = 'connecting'; statusMsg = '';
+    setLiveHash();
+    draw();
+    createPeer();
   }
   showLobby('');
 }
@@ -7516,7 +8183,8 @@ function init() {
       return;
     }
     var lc = liveHashCode();
-    if (lc && currentScreen !== 'live') go('live', { code: lc });
+    if (lc && (currentScreen !== 'live' || window.__ccLiveCode !== lc))
+      go('live', { code: lc });
   });
   var friendPayload = friendHashPayload();
   var liveCode0 = liveHashCode();

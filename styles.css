@@ -234,6 +234,12 @@ details.card summary{cursor:pointer;font-weight:750;min-height:44px;display:flex
 .bot-avatar{font-size:2.2rem;line-height:1}
 .bot-meta{flex:1}.bot-name{font-weight:850}.bot-sub{color:var(--muted);font-size:.9rem}
 .live-code{font-size:2rem;font-weight:900;letter-spacing:.18em;text-align:center;padding:10px}
+.live-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;margin:8px 0}
+.live-bar-code{font-weight:900;letter-spacing:.12em}
+.live-bar #live-conn{flex:1 1 100%}
+.live-turn{margin:8px 0;padding:10px 12px}
+.live-banner{font-weight:800;font-size:1.05rem;margin:.25rem 0}
+.live-board-wrap .sq.last::before{background:rgba(246,246,105,.75);box-shadow:inset 0 0 0 3px rgba(180,120,0,.85)}
 .chat-log{max-height:150px;overflow:auto;background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:10px;margin:8px 0}
 .chat-log p{margin:.25rem 0;word-break:break-word}
 .import-summary .bar-row{grid-template-columns:minmax(0,150px) minmax(0,1fr) minmax(0,64px)}
