@@ -154,6 +154,23 @@
     // Matto forzato per chi muove (mate dal punto di vista del Bianco)
     var mateForMover = isNum(input.mateBest) && input.mateBest !== 0 &&
       ((color === 'w' && input.mateBest > 0) || (color === 'b' && input.mateBest < 0));
+    /* onlyMove dai dati MultiPV: la migliore tiene (wpLoss<=5) e la
+       seconda perde almeno 15 punti win% in piu'. Se il chiamante lo
+       dichiara, vale anche senza gap. lines[] top-N accettate. */
+    if (altGap === null && Array.isArray(input.lines) && input.lines.length > 1) {
+      var l0 = input.lines[0] || {}, l1 = input.lines[1] || {};
+      var c0 = isNum(l0.cp) ? l0.cp : (isNum(l0.mate) ? mateToCp(l0.mate) : null);
+      var c1 = isNum(l1.cp) ? l1.cp : (isNum(l1.mate) ? mateToCp(l1.mate) : null);
+      if (c0 !== null && c1 !== null)
+        altGap = clamp(winPctFor(color, c0) - winPctFor(color, c1), 0, 100);
+    }
+    var onlyMove = !!input.onlyMove ||
+      (altGap !== null && altGap >= 15 && wpLoss !== null && wpLoss <= 5);
+    var mateAfterForMover = isNum(input.mateAfter) && input.mateAfter !== 0 &&
+      ((color === 'w' && input.mateAfter > 0) ||
+       (color === 'b' && input.mateAfter < 0));
+    var wasMateMissed = !!input.wasMateMissed ||
+      (mateForMover && !mateAfterForMover && !input.isBest);
 
     var key;
     if (wpLoss === null) {
@@ -180,7 +197,7 @@
           ((altGap !== null && altGap >= 10 && !alreadyWon) || mateSacBrilliant)) {
         key = 'brillante';
       } else if (!input.forced && !input.book && !positionLost &&
-          ((altGap !== null && altGap >= 10) || input.onlyMove)) {
+          ((altGap !== null && altGap >= 10) || onlyMove)) {
         // unica mossa che salva/vince, o alternative molto peggiori.
         // In posizione persa l'unica mossa non e' 'ottima': e' solo la migliore.
         key = 'ottima';
@@ -201,7 +218,9 @@
         : Math.round(accuracyForWpLoss(wpLoss) * 10) / 10
     };
     if (!hasEval && !input.isBest) out.unknown = true;
-    if (input.wasMateMissed) out.tag = 'occasione mancata';
+    if (wasMateMissed) { out.tag = 'occasione mancata'; out.wasMateMissed = true; }
+    if (onlyMove) out.onlyMove = true;
+    if (altGap !== null) out.altGap = Math.round(altGap * 10) / 10;
     if (input.book) out.book = true;
     if (input.forced) out.forced = true;
     return out;
@@ -276,6 +295,69 @@
    *                 bestUci,phase,classification:{key}|key,wpLoss,accuracy,
    *                 forced?,book?}]  cp dal punto di vista del Bianco.
    */
+  /* Cap voto proporzionale alla gravita' reale (wpLoss peggiore),
+     non solo al conteggio blunder: un blunder da 21 punti non vale
+     uno da 80. Blunder extra abbassano ulteriormente. */
+  function blunderCapFor(maxWpLoss, blunders) {
+    if (!blunders || !isNum(maxWpLoss) || maxWpLoss <= 20) return 10;
+    var pts = [[20, 8.8], [30, 8.0], [45, 7.1], [60, 6.3],
+               [80, 5.5], [100, 4.8]];
+    var cap = pts[pts.length - 1][1];
+    for (var i = 1; i < pts.length; i++) {
+      if (maxWpLoss <= pts[i][0]) {
+        cap = pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) *
+          (maxWpLoss - pts[i - 1][0]) / (pts[i][0] - pts[i - 1][0]);
+        break;
+      }
+    }
+    cap -= Math.max(0, blunders - 1) * 0.7;
+    return Math.round(clamp(cap, 4.5, 10) * 10) / 10;
+  }
+
+  /* Filtri revisione: indici nell'array originale.
+     filter: 'critical'|'blunder'|'errore'|'imprecisione'|'brillante'|
+     'ottima'|'mateMissed'|'onlyMove'|'book'|'skipped'|'all' */
+  function filterCritical(moveAnalyses, filter, playerColor) {
+    var list = Array.isArray(moveAnalyses) ? moveAnalyses : [];
+    var f = filter || 'critical';
+    var out = [];
+    list.forEach(function (m, idx) {
+      if (!m || typeof m !== 'object') return;
+      if (playerColor && m.color !== playerColor) return;
+      var key = typeof m.classification === 'string' ? m.classification
+        : (m.classification && m.classification.key) || m.cls || null;
+      var cls = null;
+      function ensureCls() {
+        if (!cls) cls = classifyMove({
+          color: m.color, cpBefore: m.cpBefore, cpBest: m.cpBest,
+          cpAfter: m.cpAfter, wpLoss: m.wpLoss,
+          isBest: !!(m.bestUci && m.uci && m.bestUci === m.uci),
+          wasMateMissed: m.wasMateMissed, mateBest: m.mateBest,
+          mateAfter: m.mateAfter, secondBestCp: m.secondBestCp,
+          lines: m.lines, onlyMove: m.onlyMove,
+          forced: m.forced, book: m.book
+        });
+        return cls;
+      }
+      if (!key) key = ensureCls().key;
+      var wp = isNum(m.wpLoss) ? m.wpLoss : ensureCls().wpLoss;
+      var hit = false;
+      if (f === 'all') hit = true;
+      else if (f === 'critical')
+        hit = !m.forced && !m.book && !m.skipped &&
+          ((wp !== null && wp >= 10) || key === 'blunder' ||
+           key === 'brillante' || !!(m.wasMateMissed || ensureCls().wasMateMissed));
+      else if (f === 'mateMissed')
+        hit = !!(m.wasMateMissed || ensureCls().wasMateMissed);
+      else if (f === 'onlyMove') hit = !!(m.onlyMove || ensureCls().onlyMove);
+      else if (f === 'book') hit = !!m.book;
+      else if (f === 'skipped') hit = !!(m.skipped || m.skip);
+      else hit = key === f;
+      if (hit) out.push(idx);
+    });
+    return out;
+  }
+
   function gradeGame(moveAnalyses, playerColor) {
     var color = playerColor === 'b' ? 'b' : 'w';
     var list = Array.isArray(moveAnalyses) ? moveAnalyses : [];
@@ -284,7 +366,9 @@
     var empty = {
       grade: 0, accuracy: 0, acpl: 0, counts: counts, phases: phases,
       critical: [], cappedByBlunder: false, reliable: false,
-      blunders: 0, significantMoves: 0, moves: 0, playerColor: color
+      blunders: 0, missedMates: 0, onlyMoves: 0, bookMoves: 0,
+      skippedMoves: 0, degradedMoves: 0, avgDepth: 0, maxWpLoss: 0,
+      significantMoves: 0, moves: 0, playerColor: color
     };
     if (!list.length) return empty;
 
@@ -299,11 +383,13 @@
     if (!mine.length) return empty;
 
     var wSum = 0, accSum = 0, cplSum = 0, cplN = 0;
-    var significant = 0, blunders = 0;
+    var significant = 0, blunders = 0, missedMates = 0, onlyMoves = 0;
+    var bookMoves = 0, skippedMoves = 0, degradedMoves = 0;
+    var depthSum = 0, depthN = 0, maxWpLoss = 0;
     var phaseAgg = {
-      apertura: { w: 0, acc: 0, sig: 0, moves: 0, blunders: 0 },
-      mediogioco: { w: 0, acc: 0, sig: 0, moves: 0, blunders: 0 },
-      finale: { w: 0, acc: 0, sig: 0, moves: 0, blunders: 0 }
+      apertura: { w: 0, acc: 0, sig: 0, moves: 0, blunders: 0, maxWp: 0 },
+      mediogioco: { w: 0, acc: 0, sig: 0, moves: 0, blunders: 0, maxWp: 0 },
+      finale: { w: 0, acc: 0, sig: 0, moves: 0, blunders: 0, maxWp: 0 }
     };
     var criticalCands = [];
 
@@ -316,7 +402,7 @@
         isBest: !!(m.bestUci && m.uci && m.bestUci === m.uci),
         wasMateMissed: !!m.wasMateMissed,
         sacrificedValue: m.sacrificedValue,
-        secondBestCp: m.secondBestCp,
+        secondBestCp: m.secondBestCp, lines: m.lines,
         mateBest: m.mateBest, mateAfter: m.mateAfter,
         fenBefore: m.fenBefore, uci: m.uci || m.playedUci,
         onlyMove: !!m.onlyMove,
@@ -333,7 +419,7 @@
         : (givenKey && counts.hasOwnProperty(givenKey)) ? givenKey : cls.key;
       // Mossa saltata (motore muto su quella posizione): mai
       // giudicata, peso 0, fuori da conteggi/ACPL/critici.
-      if (m.skipped) key = 'sconosciuta';
+      if (m.skipped || m.skip) key = 'sconosciuta';
       // Una mossa forzata non e' una scelta e una di libro non e' merito ne'
       // colpa del giocatore: entrambe escluse da conteggi, cap del voto,
       // ACPL e momenti critici (il peso ridotto in accuracy resta).
@@ -347,13 +433,22 @@
 
       var wpLoss = isNum(m.wpLoss) ? clamp(m.wpLoss, 0, 100)
         : (isNum(cls.wpLoss) ? cls.wpLoss : 0);
+      if (isBook) bookMoves++;
+      if (m.skipped || m.skip) skippedMoves++;
+      if (m.degraded) degradedMoves++;
+      if (isNum(m.depth) && m.depth > 0) { depthSum += m.depth; depthN++; }
+      if (!isForced && !isBook && key !== 'sconosciuta') {
+        if (wpLoss > maxWpLoss) maxWpLoss = wpLoss;
+        if (cls.wasMateMissed || m.wasMateMissed) missedMates++;
+        if (cls.onlyMove || m.onlyMove) onlyMoves++;
+      }
       var acc = isNum(m.accuracy) ? clamp(m.accuracy, 0, 100) : accuracyForWpLoss(wpLoss);
 
       // Peso: mosse forzate escluse, di libro e posizioni gia' decise pesano meno
       var weight = 1;
       var isSig = true;
       if (isForced) { weight = 0; isSig = false; }
-      else if (m.book) { weight = 0.25; isSig = false; }
+      else if (m.book) { weight = 0.1; isSig = false; }
       if (key === 'sconosciuta') { weight = 0; isSig = false; }
       var wpBefore = winPctFor(color, isNum(m.cpBest) ? m.cpBest : m.cpBefore);
       if (wpBefore !== null && (wpBefore > 92 || wpBefore < 8)) weight = Math.min(weight, 0.4);
@@ -375,24 +470,27 @@
       var pa = phaseAgg[phase];
       pa.w += weight; pa.acc += acc * weight; pa.moves++;
       if (!isForced && !isBook && key === 'blunder') pa.blunders++;
+      if (!isForced && !isBook && key !== 'sconosciuta' && wpLoss > pa.maxWp)
+        pa.maxWp = wpLoss;
       if (isSig) pa.sig++;
 
       if (!isForced && !isBook && key !== 'sconosciuta' &&
-          (wpLoss >= 10 || key === 'blunder' || key === 'brillante' || m.wasMateMissed)) {
+          (wpLoss >= 10 || key === 'blunder' || key === 'brillante' ||
+           m.wasMateMissed || cls.wasMateMissed)) {
         criticalCands.push({ idx: entry.idx, wpLoss: wpLoss, key: key });
       }
     });
 
     var accuracy = wSum > 0 ? accSum / wSum : 0;
     var rawGrade = gradeFromAccuracy(accuracy);
-    var cap = blunders >= 3 ? 5.8 : blunders === 2 ? 6.8 : blunders === 1 ? 7.8 : 10;
+    var cap = blunderCapFor(maxWpLoss, blunders);
     var grade = Math.min(rawGrade, cap);
 
     ['apertura', 'mediogioco', 'finale'].forEach(function (ph) {
       var pa = phaseAgg[ph];
       if (pa.sig < 5 || pa.w === 0) { phases[ph] = null; return; }
       var pAcc = pa.acc / pa.w;
-      var pCap = pa.blunders >= 3 ? 5.8 : pa.blunders === 2 ? 6.8 : pa.blunders === 1 ? 7.8 : 10;
+      var pCap = blunderCapFor(pa.maxWp, pa.blunders);
       phases[ph] = {
         grade: Math.round(Math.min(gradeFromAccuracy(pAcc), pCap) * 10) / 10,
         accuracy: Math.round(pAcc * 10) / 10,
@@ -418,7 +516,14 @@
       cappedByBlunder: blunders > 0 && rawGrade > cap,
       blunderCap: blunders > 0 ? cap : null,
       blunders: blunders,
-      reliable: significant >= 8,
+      missedMates: missedMates,
+      onlyMoves: onlyMoves,
+      bookMoves: bookMoves,
+      skippedMoves: skippedMoves,
+      degradedMoves: degradedMoves,
+      avgDepth: depthN ? Math.round(depthSum / depthN * 10) / 10 : 0,
+      maxWpLoss: Math.round(maxWpLoss * 10) / 10,
+      reliable: significant >= 8 && skippedMoves === 0,
       significantMoves: significant,
       moves: mine.length,
       playerColor: color
@@ -1727,6 +1832,8 @@
     mateToCp: mateToCp,
     classifyMove: classifyMove,
     gradeGame: gradeGame,
+    filterCritical: filterCritical,
+    blunderCapFor: blunderCapFor,
     detectPhase: detectPhase,
     explainMove: explainMove,
     lessonsFromGame: lessonsFromGame,

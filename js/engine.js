@@ -653,7 +653,8 @@
     } else {
       cp = Math.round(turn > 0 ? score : -score);
     }
-    return { multipv: multipv, depth: depth, cp: cp, mate: mate, pv: pv };
+    return { multipv: multipv, depth: depth, cp: cp, mate: mate, pv: pv,
+             engine: 'fallback', bound: false };
   }
 
   /* Esiste una mossa che da' matto subito? Con halfmove >= 100 la
@@ -667,6 +668,30 @@
       if (mate) return true;
     }
     return false;
+  }
+
+  /* Streaming analisi: callback opzionale opts.onInfo(snapshot).
+     Snapshot immutabile-ish {fen,bestmove,lines,depth,engine,degraded,
+     final}; ogni linea {multipv,depth,cp,mate,pv,engine,bound,boundType?}.
+     Errori della UI non devono mai rompere la ricerca. */
+  function emitInfo(opts, fen, res, final) {
+    if (!opts || typeof opts.onInfo !== 'function' || !res) return;
+    try {
+      opts.onInfo({
+        fen: fen, bestmove: res.bestmove || null,
+        lines: (res.lines || []).map(function (l) {
+          return { multipv: l.multipv, depth: l.depth || 0,
+            cp: l.cp != null ? l.cp : null,
+            mate: l.mate != null ? l.mate : null,
+            pv: (l.pv || []).slice(), engine: l.engine || res.engine || null,
+            bound: !!l.bound, boundType: l.boundType || null };
+        }),
+        depth: res.depth || ((res.lines && res.lines[0] &&
+          res.lines[0].depth) || 0),
+        engine: res.engine || null, degraded: !!res.degraded,
+        final: !!final
+      });
+    } catch (e) { /* callback UI: mai fatale */ }
   }
 
   function fallbackAnalyzeSync(fen, opts) {
@@ -737,9 +762,12 @@
     var lines = results.slice(0, multipv).map(function (r, idx) {
       return scoreToLine(r.score, r.pv, depth, turn, idx + 1);
     });
-    return { bestmove: lines.length ? lines[0].pv[0] : null,
-             lines: lines, engine: 'fallback',
+    var fbOut = { bestmove: lines.length ? lines[0].pv[0] : null,
+             lines: lines, engine: 'fallback', depth: depth,
+             degraded: !!searchBudget.exhausted,
              exhausted: !!searchBudget.exhausted };
+    emitInfo(opts, fen, fbOut, true);
+    return fbOut;
     } finally {
       searchBudget = prevBudget;
     }
@@ -1360,7 +1388,8 @@
   function parseInfoLine(line, turn) {
     var t = line.split(/\s+/);
     if (t[0] !== 'info') return null;
-    var depth = 0, multipv = 1, cp = null, mate = null, pv = null, bound = false;
+    var depth = 0, multipv = 1, cp = null, mate = null, pv = null;
+    var bound = false, boundType = null;
     for (var i = 1; i < t.length; i++) {
       var tok = t[i];
       if (tok === 'depth') depth = parseInt(t[++i], 10) || 0;
@@ -1369,7 +1398,10 @@
         var kind = t[++i], val = parseInt(t[++i], 10);
         if (kind === 'cp' && isFinite(val)) cp = val;
         else if (kind === 'mate' && isFinite(val)) mate = val;
-        if (t[i + 1] === 'lowerbound' || t[i + 1] === 'upperbound') bound = true;
+        if (t[i + 1] === 'lowerbound' || t[i + 1] === 'upperbound') {
+          bound = true;
+          boundType = t[i + 1] === 'lowerbound' ? 'lower' : 'upper';
+        }
       } else if (tok === 'pv') {
         pv = t.slice(i + 1).filter(function (x) {
           return /^[a-h][1-8][a-h][1-8][nbrq]?$/.test(x);
@@ -1394,7 +1426,9 @@
       cp: cp === null ? null : cp * sign,
       mate: mate === null ? null : mate * sign,
       pv: pv,
-      bound: bound || undefined
+      engine: 'stockfish',
+      bound: bound,
+      boundType: boundType
     };
   }
 
@@ -1515,13 +1549,26 @@
       });
     }
     lines = lines.slice(0, want);
-    lines.forEach(function (l, i) { l.multipv = i + 1; });
+    lines.forEach(function (l, i) {
+      l.multipv = i + 1;
+      l.engine = 'stockfish';
+      l.depth = l.depth || 0;
+      l.bound = !!l.bound;
+      if (!l.boundType) l.boundType = null;
+    });
     if (!bestmove && lines.length) bestmove = lines[0].pv[0];
     if (!lines.length) {
-      return { bestmove: bestmove || null, lines: [],
-               engine: 'stockfish', incomplete: true };
+      return { bestmove: bestmove || null, lines: [], depth: 0,
+               engine: 'stockfish', incomplete: true, degraded: true };
     }
-    var out = { bestmove: bestmove, lines: lines, engine: 'stockfish' };
+    var outDepth = lines.reduce(function (a, l) {
+      return Math.max(a, l.depth || 0);
+    }, 0);
+    var degraded = bestmoveUnscored || lines.some(function (l) {
+      return l.bound || (l.depth || 0) < outDepth;
+    });
+    var out = { bestmove: bestmove, lines: lines, engine: 'stockfish',
+                depth: outDepth, degraded: degraded };
     if (bestmoveUnscored) out.bestmoveUnscored = true;
     return out;
   }
@@ -1588,6 +1635,7 @@
             }
             failures = 0; /* ricerca riuscita: azzera i guasti */
             noteEngine('stockfish');
+            emitInfo(opts, fen, res, true);
             finish(res);
             return;
           }
@@ -1595,7 +1643,19 @@
           if (parsed) {
             var map = parsed.bound ? boundByPv : linesByPv;
             var prev = map[parsed.multipv];
-            if (!prev || parsed.depth >= prev.depth) map[parsed.multipv] = parsed;
+            if (!prev || parsed.depth >= prev.depth) {
+              map[parsed.multipv] = parsed;
+              /* Streaming MultiPV (fino a 5 per la revisione): snapshot
+                 coerente a ogni miglioramento, bestmove provvisoria =
+                 prima linea esatta alla profondita' massima. */
+              if (opts.onInfo) {
+                var snap = collectLines(fen,
+                  JSON.parse(JSON.stringify(linesByPv)),
+                  JSON.parse(JSON.stringify(boundByPv)),
+                  null, opts.multipv);
+                if (!snap.incomplete) emitInfo(opts, fen, snap, false);
+              }
+            }
           }
         },
         fail: function (reason) { finish(fallbackResult(reason)); },
@@ -1776,7 +1836,8 @@
       deadlineMs: isNum(opts.deadlineMs)
         ? clamp(Math.round(opts.deadlineMs), 500, 60000)
         : (isNum(opts.timeoutMs)
-            ? clamp(Math.round(opts.timeoutMs), 500, 60000) : null)
+            ? clamp(Math.round(opts.timeoutMs), 500, 60000) : null),
+      onInfo: typeof opts.onInfo === 'function' ? opts.onInfo : null
     };
   }
 
@@ -1848,7 +1909,8 @@
             Math.round(deadline / 1000) + ' s)'), 'timeout');
         try {
           var r = fallbackAnalyzeSync(fen, {
-            multipv: o.multipv, movetime: Math.min(o.movetime, 1000)
+            multipv: o.multipv, movetime: Math.min(o.movetime, 1000),
+            onInfo: o.onInfo
           });
           r.timeout = true;
           return r;
@@ -2375,6 +2437,8 @@
         : (uci ? [uci] : []),
       engine: res && 'engine' in res ? res.engine
         : (engineMode || 'fallback'),
+      bound: !!(line && line.bound),
+      degraded: !!(res && res.degraded),
       movetime: movetime
     };
     if (res && res.terminal) out.terminal = res.terminal;

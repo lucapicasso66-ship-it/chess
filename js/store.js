@@ -214,6 +214,10 @@
       parts.push('g' + g.id + ':' + (g.movesUci ? g.movesUci.length : 0) +
         ':' + (g.pgn ? g.pgn.length : 0) + ':' + g.result +
         ':' + (g.analysisCache ? g.analysisCache.at : 0) +
+        ':' + (g.exploration ? (g.exploration.updatedAt || 0) + '.' +
+          (g.exploration.nodes ? g.exploration.nodes.length : 0) + '.' +
+          (g.exploration.cursor == null ? '' : g.exploration.cursor) + '.' +
+          strSig(g.exploration.hash) : '') +
         ':' + (g.grade ? g.grade.grade : '') +
         ':' + (g.gradeW ? g.gradeW.grade : '') +
         ':' + (g.gradeB ? g.gradeB.grade : '') +
@@ -262,7 +266,9 @@
       if (g && g.analysisCache) {
         /* Stima economica (~180 byte/semimossa nel JSON reale): niente
          * stringify di MB a ogni salvataggio. */
-        var bytes = 200 + ((g.analysisCache.moves || []).length * 180);
+        var bytes = 200 + (g.analysisCache.moves || []).reduce(function (a, m) {
+          return a + 220 + ((m && m.lines) ? m.lines.length * 160 : 0);
+        }, 0);
         cached.push({ i: i, at: num(g.analysisCache.at, 0), bytes: bytes });
       }
     });
@@ -564,6 +570,13 @@
       cappedByBlunder: cleanBool(g.cappedByBlunder, false),
       blunderCap: clampNum(g.blunderCap, 0, 10, null),
       blunders: clampInt(g.blunders, 0, 10000, 0),
+      missedMates: clampInt(g.missedMates, 0, 10000, 0),
+      onlyMoves: clampInt(g.onlyMoves, 0, 10000, 0),
+      bookMoves: clampInt(g.bookMoves, 0, 10000, 0),
+      skippedMoves: clampInt(g.skippedMoves, 0, 10000, 0),
+      degradedMoves: clampInt(g.degradedMoves, 0, 10000, 0),
+      avgDepth: clampNum(g.avgDepth, 0, 100, 0),
+      maxWpLoss: clampNum(g.maxWpLoss, 0, 100, 0),
       reliable: cleanBool(g.reliable, true),
       significantMoves: clampInt(g.significantMoves, 0, MAX_MOVES, 0),
       elo: clampInt(g.elo, 300, 3100, null),
@@ -580,12 +593,37 @@
    * scartata PRIMA delle partite (vedi writeNow). */
   var CLS_KEYS = ['brillante','ottima','migliore','buona','imprecisione',
     'errore','blunder','sconosciuta'];
+  function cleanEngineName(v) {
+    return (v === 'stockfish' || v === 'fallback' || v === 'maia3')
+      ? v : null;
+  }
+  function sanitizeCacheLine(l) {
+    if (!isPlainObject(l)) return null;
+    var pv = cleanUciList(l.pv).slice(0, 12);
+    var uci = isUci(l.uci) ? l.uci : (pv.length ? pv[0] : null);
+    if (!uci) return null;
+    if (!pv.length) pv = [uci];
+    return {
+      uci: uci,
+      cp: clampInt(l.cp, -2000, 2000, null),
+      mate: clampInt(l.mate, -100, 100, null),
+      pv: pv,
+      depth: clampInt(l.depth, 0, 100, 0),
+      bound: cleanBool(l.bound, false)
+    };
+  }
+  /* Cache v2 (v1 accettata e migrata): conserva skip/wasMateMissed/
+     depth/engine/degraded e top3 linee per riaprire revisione e
+     filtri senza rianalizzare. */
   function sanitizeAnalysisCache(c) {
     if (!isPlainObject(c) || !Array.isArray(c.moves)) return null;
+    if (c.v !== undefined && c.v !== 1 && c.v !== 2) return null;
     var moves = [];
     for (var i = 0; i < c.moves.length && i < 600; i++) {
       var m = c.moves[i];
       if (!isPlainObject(m)) return null;
+      var lines = (Array.isArray(m.lines) ? m.lines : [])
+        .map(sanitizeCacheLine).filter(Boolean).slice(0, 3);
       moves.push({
         cp: clampInt(m.cp, -2000, 2000, 0),
         cpAfter: clampInt(m.cpAfter, -2000, 2000, 0),
@@ -598,7 +636,14 @@
         sac: clampInt(m.sac, 0, 2000, 0),
         book: cleanBool(m.book, false),
         forced: cleanBool(m.forced, false),
-        pv: cleanUciList(m.pv).slice(0, 6)
+        skip: cleanBool(m.skip !== undefined ? m.skip : m.skipped, false),
+        wasMateMissed: cleanBool(m.wasMateMissed, false),
+        onlyMove: cleanBool(m.onlyMove, false),
+        depth: clampInt(m.depth, 0, 100, 0),
+        engine: cleanEngineName(m.engine),
+        degraded: cleanBool(m.degraded, false),
+        lines: lines,
+        pv: cleanUciList(m.pv).slice(0, 12)
       });
     }
     if (!moves.length) return null;
@@ -613,11 +658,138 @@
       if (!eco.code && !eco.name) eco = null;
     }
     return {
-      v: 1,
-      ms: [300, 1000, 2000, 5000, 10000].indexOf(c.ms) >= 0 ? c.ms : 300,
+      v: 2,
+      version: 2,
+      ms: clampInt(c.ms, 50, 30000, 300),
       at: clampNum(c.at, 0, 4102444800000, Date.now()),
+      engine: cleanEngineName(c.engine),
+      degraded: cleanBool(c.degraded,
+        moves.some(function (m) { return m.degraded || m.skip; })),
+      depth: clampInt(c.depth, 0, 100,
+        moves.reduce(function (a, m) { return Math.max(a, m.depth || 0); }, 0)),
       eco: eco,
       moves: moves
+    };
+  }
+
+  /* Esplorazione revisione (albero varianti) per partita.
+     Contratto canonico persistito:
+       {v:1, updatedAt, hash, cursor, nodes:[[id,parent,uci,comment],...]}
+     id: intero >=0 o stringa breve; parent: id o -1/null (radice);
+     uci: null solo radice; comment max 500. In input accetta anche
+     nodi oggetto {id,parent,uci,comment}. Cap 2000 nodi: oltre, si
+     conserva radice + antenati del cursor + primi nodi validi.
+     Nodi orfani/ciclici/duplicati scartati; cursor invalido -> radice. */
+  var MAX_EXPLORATION_NODES = 2000;
+  function cleanNodeId(v) {
+    if (typeof v === 'number' && isFinite(v) && v >= 0)
+      return Math.round(v);
+    if (typeof v === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(v)) return v;
+    return null;
+  }
+  function sanitizeExploration(e) {
+    if (!isPlainObject(e) || !Array.isArray(e.nodes)) return null;
+    var raw = [];
+    e.nodes.slice(0, MAX_EXPLORATION_NODES * 2).forEach(function (n) {
+      var id, parent, uci, comment;
+      if (Array.isArray(n)) {
+        id = cleanNodeId(n[0]);
+        parent = (n[1] === -1 || n[1] === null || n[1] === undefined)
+          ? -1 : cleanNodeId(n[1]);
+        uci = isUci(n[2]) ? n[2] : null;
+        comment = n[3];
+      } else if (isPlainObject(n)) {
+        id = cleanNodeId(n.id);
+        parent = (n.parent === -1 || n.parent === null ||
+          n.parent === undefined) ? -1 : cleanNodeId(n.parent);
+        uci = isUci(n.uci) ? n.uci : null;
+        comment = n.comment;
+      } else return;
+      if (id === null || parent === null) return;
+      if (parent !== -1 && !uci) return;
+      raw.push([id, parent, parent === -1 ? null : uci,
+        (cleanStr(comment, 500, '') || '').replace(/[<>]/g, '')]);
+    });
+    if (!raw.length) return null;
+    var byId = Object.create(null);
+    raw.forEach(function (n) {
+      if (!byId[n[0]]) byId[n[0]] = n;
+    });
+    /* Validita': catena parent fino a radice senza cicli. */
+    function chainOk(n) {
+      var seen = Object.create(null), cur = n, guard = 0;
+      while (cur && cur[1] !== -1 && guard++ <= raw.length + 1) {
+        if (seen[cur[0]]) return false;
+        seen[cur[0]] = true;
+        cur = byId[cur[1]];
+        if (!cur) return false;
+      }
+      return !!cur && cur[1] === -1;
+    }
+    var valid = raw.filter(function (n) {
+      return byId[n[0]] === n && chainOk(n);
+    });
+    if (!valid.length) return null;
+    var roots = valid.filter(function (n) { return n[1] === -1; });
+    if (!roots.length) return null;
+    var rootId = roots[0][0];
+    valid = valid.filter(function (n) {
+      var cur = n, guard = 0;
+      while (cur && cur[1] !== -1 && guard++ <= valid.length + 1)
+        cur = byId[cur[1]];
+      return cur && cur[0] === rootId;
+    });
+    var cursor = cleanNodeId(e.cursor);
+    var validIds = Object.create(null);
+    valid.forEach(function (n) { validIds[n[0]] = true; });
+    if (cursor === null || !validIds[cursor]) cursor = rootId;
+    if (valid.length > MAX_EXPLORATION_NODES) {
+      var ancestry = [], cur2 = byId[cursor], g2 = 0;
+      while (cur2 && g2++ <= valid.length + 1) {
+        ancestry.unshift(cur2);
+        if (cur2[1] === -1) break;
+        cur2 = byId[cur2[1]];
+      }
+      /* Catena cursor piu' lunga del cap: radice + ultimi nodi,
+         il primo tenuto viene riagganciato alla radice (percorso
+         compresso, cursor sempre raggiungibile). */
+      if (ancestry.length > MAX_EXPLORATION_NODES) {
+        ancestry = [ancestry[0]].concat(
+          ancestry.slice(-(MAX_EXPLORATION_NODES - 1)));
+        ancestry[1] = [ancestry[1][0], rootId, ancestry[1][2],
+          ancestry[1][3]];
+        byId[ancestry[1][0]] = ancestry[1];
+        valid = valid.map(function (n) {
+          return n[0] === ancestry[1][0] ? ancestry[1] : n;
+        });
+      }
+      var keep = Object.create(null);
+      ancestry.forEach(function (n) { keep[n[0]] = true; });
+      var kept = valid.filter(function (n) { return keep[n[0]]; });
+      for (var i = 0; i < valid.length &&
+           kept.length < MAX_EXPLORATION_NODES; i++) {
+        if (!keep[valid[i][0]]) { kept.push(valid[i]); keep[valid[i][0]] = true; }
+      }
+      /* Un nodo tenuto il cui parent e' caduto nel cap diventa orfano:
+         tienilo solo se l'intera catena e' tenuta. */
+      valid = kept.filter(function (n) {
+        var c = n, guard = 0;
+        while (c && c[1] !== -1 && guard++ <= kept.length + 1) {
+          if (!keep[c[1]]) return false;
+          c = byId[c[1]];
+        }
+        return !!c;
+      });
+      if (!valid.some(function (n) { return n[0] === cursor; }))
+        cursor = rootId;
+    }
+    return {
+      v: 1,
+      updatedAt: clampNum(e.updatedAt, 0, 4102444800000, Date.now()),
+      hash: (cleanStr(e.hash, 64, '') || '')
+        .replace(/[^A-Za-z0-9_-]/g, '') || null,
+      cursor: cursor,
+      nodes: valid.slice(0, MAX_EXPLORATION_NODES)
     };
   }
 
@@ -653,6 +825,7 @@
       gradeW: sanitizeGrade(g.gradeW),
       gradeB: sanitizeGrade(g.gradeB),
       analysisCache: sanitizeAnalysisCache(g.analysisCache),
+      exploration: sanitizeExploration(g.exploration),
       white: (cleanStr(g.white, 60, '') || '').replace(/[<>"]/g, '') || null,
       black: (cleanStr(g.black, 60, '') || '').replace(/[<>"]/g, '') || null,
       opening: opening,
@@ -877,18 +1050,23 @@
       if (field === 'games' && r.analysisCache) {
         t = Math.max(t, num(r.analysisCache.at, 0));
       }
+      if (field === 'games' && r.exploration) {
+        t = Math.max(t, num(r.exploration.updatedAt, 0));
+      }
       return t;
     }
     function richness(r) {
       if (field === 'games') {
-        return (r.analysisCache ? 4 : 0) + (r.grade ? 2 : 0) +
-          (r.gradeW ? 1 : 0) + (r.gradeB ? 1 : 0);
+        return (r.analysisCache ? 4 : 0) + (r.exploration ? 3 : 0) +
+          (r.grade ? 2 : 0) + (r.gradeW ? 1 : 0) + (r.gradeB ? 1 : 0);
       }
       if (field === 'mistakes') return r.explanation ? 1 : 0;
       return 0;
     }
     function size(r) {
-      if (field === 'games') return (r.movesUci || []).length;
+      if (field === 'games') return (r.movesUci || []).length +
+        (r.exploration && r.exploration.nodes
+          ? r.exploration.nodes.length : 0);
       if (field === 'mistakes') {
         return num(r.reps, 0) + num(r.occurrences, 0) + num(r.lapses, 0);
       }
@@ -906,6 +1084,28 @@
    * tiene i più recenti per data, non gli ultimi nell'array.
    * Import enormi: pre-selezione grezza (dedup+sort sui timestamp,
    * senza validare) così la validazione resta limitata a ~2x cap. */
+  /* Stessa partita, copie diverse: base = vincitrice per recenza, ma
+     exploration e analysisCache si prendono dalla copia piu' recente
+     di ciascuna (una revisione nuova non deve sparire perche' l'altra
+     copia ha una cache piu' nuova, e viceversa). */
+  function mergeGameSubfields(winner, loser) {
+    if (!winner || !loser) return winner;
+    var out = winner;
+    function newer(a, b, key) {
+      if (!a) return b || null;
+      if (!b) return a;
+      return num(b[key], 0) > num(a[key], 0) ? b : a;
+    }
+    var expl = newer(winner.exploration, loser.exploration, 'updatedAt');
+    var cache = newer(winner.analysisCache, loser.analysisCache, 'at');
+    if (expl !== winner.exploration || cache !== winner.analysisCache) {
+      out = Object.assign({}, winner);
+      out.exploration = expl;
+      out.analysisCache = cache;
+    }
+    return out;
+  }
+
   function cleanCollection(raw, field, cap, sanitizeFn) {
     if (!Array.isArray(raw)) return [];
     var src = raw;
@@ -935,7 +1135,11 @@
       if (!clean) return;
       var prev = byId[clean.id];
       if (!prev) { byId[clean.id] = clean; order.push(clean.id); }
-      else if (heavyRecordWins(field, clean, prev)) byId[clean.id] = clean;
+      else if (heavyRecordWins(field, clean, prev))
+        byId[clean.id] = field === 'games'
+          ? mergeGameSubfields(clean, prev) : clean;
+      else if (field === 'games')
+        byId[clean.id] = mergeGameSubfields(prev, clean);
     });
     return order.map(function (id, i) { return { rec: byId[id], i: i }; })
       .sort(function (a, b) {
@@ -1249,7 +1453,10 @@
            * cache/voto): vedi heavyRecordWins. Il cap finale in
            * sanitizeHeavy ordina per data prima di tagliare, così
            * una partita nuova in testa all'array non viene sfrattata. */
-          if (heavyRecordWins(f, rec, prev)) byId[rec.id] = rec;
+          if (heavyRecordWins(f, rec, prev))
+            byId[rec.id] = f === 'games' ? mergeGameSubfields(rec, prev) : rec;
+          else if (f === 'games')
+            byId[rec.id] = mergeGameSubfields(prev, rec);
         });
       });
       out[f] = order.map(function (id) { return byId[id]; });
@@ -1275,26 +1482,55 @@
       return { ok: true, droppedCache: 0 };
     }).catch(function (e) {
       if (!isQuotaError(e)) throw e;
-      var dropped = 0;
+      var dropped = 0, droppedExpl = 0;
       (state.games || []).forEach(function (g) {
         if (g && g.analysisCache) { delete g.analysisCache; dropped++; }
       });
-      if (!dropped) throw e;
-      var retry = sanitizeHeavy(extractHeavy(state));
-      return adapter.put(IDB_HEAVY_KEY, {
-        v: 1, savedAt: Date.now(), counts: heavyCounts(retry), data: retry
-      }).then(function () {
-        lastHeavySig = heavySignature(retry);
-        var info = Object.assign({ ok: true, trimmed: true }, noDropped(), {
-          droppedCache: dropped, droppedAnalysisCaches: dropped,
-          reason: 'quota-indexeddb', storage: 'indexeddb', at: Date.now()
+      function putRetry() {
+        var retry = sanitizeHeavy(extractHeavy(state));
+        return adapter.put(IDB_HEAVY_KEY, {
+          v: 1, savedAt: Date.now(), counts: heavyCounts(retry), data: retry
+        }).then(function () {
+          lastHeavySig = heavySignature(retry);
+          var info = Object.assign({ ok: true, trimmed: true }, noDropped(), {
+            droppedCache: dropped, droppedAnalysisCaches: dropped,
+            droppedExplorations: droppedExpl,
+            reason: 'quota-indexeddb', storage: 'indexeddb', at: Date.now()
+          });
+          lastSaveInfo = info;
+          if (heavyErrorHandler) {
+            try { heavyErrorHandler(info); } catch (e2) {}
+          }
+          return { ok: true, droppedCache: dropped,
+                   droppedExplorations: droppedExpl };
         });
-        lastSaveInfo = info;
-        if (heavyErrorHandler) {
-          try { heavyErrorHandler(info); } catch (e2) {}
-        }
-        return { ok: true, droppedCache: dropped };
-      });
+      }
+      if (dropped) {
+        return putRetry().catch(function (e2) {
+          if (!isQuotaError(e2)) throw e2;
+          /* Cache gia' sacrificate e quota ancora piena: ora le
+             esplorazioni piu' vecchie (lavoro utente, ma dopo le
+             cache rigenerabili), poi ultimo tentativo. */
+          (state.games || []).filter(function (g) {
+            return g && g.exploration;
+          }).sort(function (a, b) {
+            return num(a.exploration.updatedAt, 0) -
+              num(b.exploration.updatedAt, 0);
+          }).forEach(function (g) {
+            delete g.exploration; droppedExpl++;
+          });
+          if (!droppedExpl) throw e2;
+          return putRetry();
+        });
+      }
+      (state.games || []).filter(function (g) {
+        return g && g.exploration;
+      }).sort(function (a, b) {
+        return num(a.exploration.updatedAt, 0) -
+          num(b.exploration.updatedAt, 0);
+      }).forEach(function (g) { delete g.exploration; droppedExpl++; });
+      if (!droppedExpl) throw e;
+      return putRetry();
     });
   }
 
@@ -1487,10 +1723,12 @@
   function noDropped() {
     return { droppedGames: 0, droppedMistakes: 0, droppedStudies: 0,
       droppedPuzzles: 0, droppedFriend: 0, droppedCache: 0,
-      droppedSeenReview: 0 };
+      droppedExplorations: 0, droppedSeenReview: 0 };
   }
 
+  var prunedExplorations = 0;
   function writeNow(state) {
+    prunedExplorations = 0;
     /* Sfratto LRU cache oltre tetto, in entrambi i modi: allinea la
      * memoria e viene riportato in lastSaveInfo (mai silenzioso). */
     var prunedCache = pruneAnalysisCaches(state);
@@ -1598,6 +1836,26 @@
         }
         if (stripped) payload = serialize(state);
         prunedCache += stripped;
+        if (payload.length > LS_SOFT_LIMIT_CHARS) {
+          var explGames = (state.games || []).filter(function (g) {
+            return g && g.exploration;
+          }).sort(function (a, b) {
+            return num(a.exploration.updatedAt, 0) -
+              num(b.exploration.updatedAt, 0);
+          });
+          var strippedExpl = 0;
+          for (var ei = 0; ei < explGames.length &&
+               payload.length > LS_SOFT_LIMIT_CHARS; ei++) {
+            delete explGames[ei].exploration;
+            strippedExpl++;
+            if (ei % 10 === 9 || ei === explGames.length - 1)
+              payload = serialize(state);
+          }
+          if (strippedExpl) {
+            payload = serialize(state);
+            prunedExplorations = strippedExpl;
+          }
+        }
       }
       storageSet(payload);
       lastError = null;
@@ -1605,7 +1863,9 @@
         { ok: true, trimmed: prunedCache > 0 }, noDropped(), {
           droppedCache: prunedCache,
           droppedAnalysisCaches: prunedCache,
-          reason: prunedCache > 0 ? 'cache-lru' : null,
+          droppedExplorations: prunedExplorations,
+          reason: prunedCache > 0 ? 'cache-lru'
+            : (prunedExplorations > 0 ? 'quota' : null),
           storage: 'localstorage', at: Date.now()
         });
       return true;
@@ -1679,8 +1939,16 @@
               : trimmed.personalPuzzles.slice(-a.personalPuzzles);
           }
           if (a.stripCache !== false && Array.isArray(trimmed.games)) {
+            dropped.droppedExplorations = trimmed.games.filter(function (g) {
+              return g && g.exploration;
+            }).length;
             trimmed.games = trimmed.games.map(function (g) {
-              if (g && g.analysisCache) { var c2 = clone(g); delete c2.analysisCache; return c2; }
+              if (g && (g.analysisCache || g.exploration)) {
+                var c2 = clone(g);
+                delete c2.analysisCache;
+                delete c2.exploration;
+                return c2;
+              }
               return g;
             });
           }
@@ -2147,6 +2415,9 @@
     _heavyForTests: {
       extractHeavy: extractHeavy, mergeHeavy: mergeHeavy,
       pruneAnalysisCaches: pruneAnalysisCaches,
+      sanitizeAnalysisCache: sanitizeAnalysisCache,
+      sanitizeExploration: sanitizeExploration,
+      mergeGameSubfields: mergeGameSubfields,
       heavySignature: heavySignature,
       MAX_ANALYSIS_CACHES: MAX_ANALYSIS_CACHES,
       LS_SOFT_LIMIT_CHARS: LS_SOFT_LIMIT_CHARS

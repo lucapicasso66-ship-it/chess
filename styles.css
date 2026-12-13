@@ -264,3 +264,28 @@ input[type="text"],input[type="number"],select,textarea{font-size:16px}
 .board.theme-notte.pieces-contorno .piece.b,.board.theme-notte.pieces-pieno .piece.b{color:#05070a;text-shadow:0 1px 2px rgba(255,255,255,.95),0 0 6px rgba(255,255,255,.9),-1px 0 2px rgba(255,255,255,.85),1px 0 2px rgba(255,255,255,.85)}
 /* 320px: in fondo per vincere sulle regole .import-summary sopra */
 @media(max-width:380px){.bar-row{grid-template-columns:minmax(0,92px) minmax(0,1fr) minmax(0,44px);gap:8px}.import-summary .bar-row{grid-template-columns:minmax(0,104px) minmax(0,1fr) minmax(0,48px)}.phase-grid{gap:6px;font-size:.92rem}.phase-grid .card{padding:10px 3px}.list-item{gap:8px;padding:12px}}
+
+/* Revisione singola partita + varianti (board-first) */
+.rv-tabs{margin:10px 0}
+.rv-beforeafter{margin:10px 0 0}
+.rv-nav{grid-template-columns:repeat(4,1fr)}
+.rv-branch-nav{grid-template-columns:repeat(3,1fr)}
+.rv-status{margin-top:10px}
+.rv-crumb{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px}
+.rv-crumb-chip{cursor:pointer;border:1px solid var(--border)}
+.rv-crumb-chip.on{background:var(--accent);color:var(--on-accent);font-weight:800}
+.rv-crumb-chip.variant{border-color:var(--accent2)}
+.rv-alts .chip{cursor:pointer;margin:2px 4px 6px 0;border:1px solid var(--border)}
+.rv-moves{max-height:240px;overflow:auto;border:1px solid var(--border);border-radius:14px;padding:6px;background:var(--card)}
+.rv-mv-row{display:grid;grid-template-columns:44px 1fr 1fr;gap:4px;align-items:center}
+.rv-mv-row .num{color:var(--muted);font-weight:700;text-align:right;padding-right:4px}
+.rv-mv{text-align:left;background:transparent;border:0;color:inherit;font:inherit;cursor:pointer;min-height:44px;border-radius:8px;padding:.2rem .5rem}
+.rv-mv.cur{background:var(--accent);color:var(--on-accent);font-weight:800}
+.rv-mv.out-theory{outline:1px dashed var(--warn)}
+.rv-line{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0}
+.rv-line .pv-line{flex:1 1 140px}
+.rv-pv-token{cursor:pointer;border:1px solid var(--border)}
+.rv-deep{grid-template-columns:1fr 1fr}
+.rv-opp .field{margin-top:8px}
+.rv-note{width:100%;box-sizing:border-box}
+@media(max-width:430px){.rv-nav{grid-template-columns:repeat(4,1fr)}.rv-branch-nav{grid-template-columns:repeat(2,1fr)}}
