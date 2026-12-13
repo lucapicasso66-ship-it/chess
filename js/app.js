@@ -4577,7 +4577,12 @@ function screenImporta(view) {
  *   è autorevole in divergenza, ma una mossa guest non ackata
  *   viene ritrasmessa finché non è nello stato dell'host.
  * - move/ack/state/sync/ping/pong non sono MAI scartati dal rate
- *   limit (bucket separati solo per chat e controlli). */
+ *   limit (bucket separati solo per chat e controlli).
+ * Doppio trasporto: WebRTC + relay pub/sub ntfy.sh (topic derivati
+ * dal codice stanza, -h2g / -g2h). Ogni messaggio porta mid univoco
+ * e srcId/destId: invio su entrambi i canali, ricezione deduplicata.
+ * Se WebRTC muore (NAT simmetrico, TURN pubblico debole) la partita
+ * continua sul relay con status onesto "canale di riserva". */
 var LIVE_PREFIX = 'scacchi-coach-';
 var LIVE_ICE = { iceServers: [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -4604,7 +4609,7 @@ function liveHashCode() {
 function screenLive(view, arg) {
   var joinCode = String((arg && arg.code) || liveHashCode() || '').toUpperCase();
   view.innerHTML = backBtn('gioca', 'Gioca') +
-    header('⚡ Partita live con un amico', 'Stanza in tempo reale via WebRTC (PeerJS gratuito): crea un codice, mandalo al tuo amico, giocate con orologio 10+0.') +
+    header('⚡ Partita live con un amico', 'Stanza in tempo reale via WebRTC (PeerJS gratuito) con canale di riserva ntfy se la rete blocca WebRTC: crea un codice, mandalo al tuo amico, giocate con orologio 10+0.') +
     '<div id="live-root"></div>';
   bindBack(view);
   var root = $('#live-root', view);
@@ -4636,6 +4641,10 @@ function screenLive(view, arg) {
   var reconnectAttempts = 0, connectAttempts = 0, joinAttempts = 0, roomFull = false;
   var lastStateSentAt = 0, lastSyncCheckAt = 0, lastOppMoveText = '';
   var chatMsgTimes = [], ctrlMsgTimes = [];
+  /* --- trasporto relay ntfy (fallback) --- */
+  var relayES = null, relayCode = '', lastRelaySeenAt = 0, relayEverSeen = false;
+  var relayErrors = 0, relayHelloTimer = null, relayPingTimer = null;
+  var midCounter = 0, seenMids = [], seenMidSet = Object.create(null);
   function clampClocks(c) {
     if (!c || !isFinite(c.w) || !isFinite(c.b)) return null;
     return { w: clamp(Math.round(c.w), 0, 600000), b: clamp(Math.round(c.b), 0, 600000) };
@@ -4664,18 +4673,164 @@ function screenLive(view, arg) {
     bucket.push(n);
     return true;
   }
-  function connAlive() { return !!(conn && conn.open); }
-  function sendTo(c, obj) {
-    if (!c || !c.open) return false;
-    try { c.send(obj); return true; } catch (e) { return false; }
+  function webrtcAlive() { return !!(conn && conn.open); }
+  /* Relay vivo = abbiamo ricevuto qualcosa dall'avversario via ntfy
+     di recente (ping relay ogni 15s, soglia 45s). */
+  function relayAlive() {
+    return !!(relayES && lastRelaySeenAt && now() - lastRelaySeenAt < 45000);
   }
-  function send(obj) { return sendTo(conn, obj); }
+  /* "Connesso" per tutta la UI = almeno un trasporto consegna. */
+  function connAlive() { return webrtcAlive() || relayAlive(); }
+  function relayOnly() { return !webrtcAlive() && relayAlive(); }
+  function stampMsg(obj, destOverride) {
+    var m = {};
+    Object.keys(obj).forEach(function (k) { m[k] = obj[k]; });
+    if (!m.mid) m.mid = myGuestId + ':' + (++midCounter) + ':' + now().toString(36);
+    m.srcId = myGuestId;
+    var dest = destOverride || (isHost ? oppGuestId : 'host');
+    if (dest) m.destId = dest;
+    return m;
+  }
+  function seenMid(mid) {
+    if (!mid || typeof mid !== 'string') return false;
+    if (seenMidSet[mid]) return true;
+    seenMidSet[mid] = 1;
+    seenMids.push(mid);
+    if (seenMids.length > 500) {
+      seenMids.splice(0, seenMids.length - 500).forEach(function (x) {
+        delete seenMidSet[x];
+      });
+    }
+    return false;
+  }
+  function relayTopic(dir) {
+    return 'scacchi-coach-' + String(code).toLowerCase() + '-' + dir;
+  }
+  function relaySendRaw(m) {
+    if (!code || typeof fetch !== 'function') return false;
+    var topic = relayTopic(isHost ? 'h2g' : 'g2h');
+    try {
+      fetch('https://ntfy.sh/' + topic, {
+        method: 'POST', body: JSON.stringify(m), keepalive: true
+      }).then(function (r) {
+        if (r && !r.ok) relayErrors++;
+      }).catch(function () { relayErrors++; });
+      return true;
+    } catch (e) { relayErrors++; return false; }
+  }
+  function sendTo(c, obj, destOverride) {
+    /* Connessione WebRTC specifica (candidato/hello/state mirati):
+       invia lì e anche sul relay, stesso mid => dedupe a destinazione. */
+    var m = stampMsg(obj, destOverride);
+    var ok = false;
+    if (c && c.open) { try { c.send(m); ok = true; } catch (e) {} }
+    if (relaySendRaw(m)) ok = true;
+    return ok;
+  }
+  /* send(obj, opts): opts.relay===false = solo WebRTC (ping 5s),
+     opts.webrtc===false = solo relay (ping 15s, room-full mirato),
+     opts.dest = destId esplicito. Default: entrambi i canali. */
+  function send(obj, opts) {
+    opts = opts || {};
+    var m = stampMsg(obj, opts.dest);
+    var ok = false;
+    if (opts.webrtc !== false && conn && conn.open) {
+      try { conn.send(m); ok = true; } catch (e) {}
+    }
+    if (opts.relay !== false && relaySendRaw(m)) ok = true;
+    return ok;
+  }
+  function startRelay() {
+    if (!code || relayCode === code && relayES) return;
+    stopRelay();
+    if (typeof EventSource !== 'function') return;
+    relayCode = code;
+    var topic = relayTopic(isHost ? 'g2h' : 'h2g');
+    try { relayES = new EventSource('https://ntfy.sh/' + topic + '/sse'); }
+    catch (e) { relayES = null; return; }
+    relayES.onmessage = function (ev) {
+      if (destroyed || relayCode !== code) return;
+      var outer;
+      try { outer = JSON.parse(ev.data); } catch (e) { return; }
+      if (!outer || outer.event !== 'message' || typeof outer.message !== 'string') return;
+      var m;
+      try { m = JSON.parse(outer.message); } catch (e) { return; }
+      onRelayData(m);
+    };
+    relayES.onerror = function () {
+      /* EventSource si ricollega da solo; contiamo solo per status. */
+      relayErrors++;
+    };
+    startHeartbeat();
+    /* Guest: hello sul relay finché l'host non risponde (e dopo ogni
+       caduta): è così che la partita parte anche senza WebRTC. */
+    if (relayHelloTimer) clearInterval(relayHelloTimer);
+    relayHelloTimer = setInterval(function () {
+      if (destroyed || !code) return;
+      if (!isHost && !relayAlive() && !roomFull) sendHello(null);
+      if (isHost && everConnected && !relayAlive() && !webrtcAlive()) {
+        /* Host: un hello/state periodico riaggancia il guest rientrato. */
+        sendHello(null);
+      }
+    }, 10000); /* 10s: gentile coi rate limit del relay pubblico */
+    if (relayPingTimer) clearInterval(relayPingTimer);
+    relayPingTimer = setInterval(function () {
+      if (destroyed || !code || !everConnected) return;
+      send({ t: 'ping', ts: now(), ply: plyOf(), hash: myHash(), gid: gid },
+        { webrtc: false });
+    }, 15000);
+  }
+  function stopRelay() {
+    if (relayES) { try { relayES.close(); } catch (e) {} relayES = null; }
+    if (relayHelloTimer) { clearInterval(relayHelloTimer); relayHelloTimer = null; }
+    if (relayPingTimer) { clearInterval(relayPingTimer); relayPingTimer = null; }
+    relayCode = '';
+  }
+  function onRelayData(m) {
+    if (!m || typeof m !== 'object' || Array.isArray(m)) return;
+    if (m.srcId && m.srcId === myGuestId) return; /* eco proprio */
+    if (seenMid(m.mid)) return; /* già arrivato via WebRTC */
+    if (isHost) {
+      /* Broadcast g2h: parla solo il guest accettato; un hello di un
+         altro guest è un candidato (o terzo incomodo -> room-full). */
+      if (m.t === 'hello') { acceptRelayHello(m); return; }
+      if (!oppGuestId || m.srcId !== oppGuestId) return;
+      if (m.destId && m.destId !== 'host' && m.destId !== myGuestId) return;
+    } else {
+      /* Broadcast h2g: ignora messaggi per un altro guest; il
+         room-full mirato a me invece va processato. */
+      if (m.destId && m.destId !== myGuestId) return;
+    }
+    lastRelaySeenAt = now();
+    relayEverSeen = true;
+    onData(m, null, 'relay');
+  }
+  function acceptRelayHello(m) {
+    var guestId = m.guestId ? String(m.guestId).slice(0, 64) : '';
+    if (!guestId) return;
+    var sameGuest = oppGuestId && guestId === oppGuestId;
+    var oppLive = connAlive() && lastSeenAt && now() - lastSeenAt < 20000;
+    if (oppGuestId && !sameGuest && oppLive) {
+      /* Terzo incomodo via relay: room-full mirato al suo guestId,
+         il guest legittimo lo ignora (destId diverso). */
+      send({ t: 'room-full' }, { webrtc: false, dest: guestId });
+      return;
+    }
+    lastRelaySeenAt = now();
+    relayEverSeen = true;
+    oppGuestId = guestId;
+    sendHello(null);
+    onHello(m, null);
+  }
   function connStatusText() {
     if (pendingMove) {
       return connAlive()
-        ? 'Mossa inviata, attendo conferma dell’amico…'
+        ? 'Mossa inviata, attendo conferma dell’amico…' +
+          (relayOnly() ? ' (canale di riserva)' : '')
         : 'Mossa in coda: la invio appena la connessione torna.';
     }
+    if (connState === 'connected' && relayOnly())
+      return 'Connesso con ' + oppName + ' (canale di riserva) ✓';
     if (statusMsg) return statusMsg;
     if (connState === 'connected' && connAlive()) return 'Connesso con ' + oppName + ' ✓';
     if (connState === 'connecting') return isHost ? 'Creo la stanza…' : 'Mi collego alla stanza ' + code + '…';
@@ -4882,15 +5037,23 @@ function screenLive(view, arg) {
   }
   /* ---------- heartbeat / reconnect ---------- */
   function pingNow() {
-    if (!connAlive()) return;
-    send({ t: 'ping', ts: now(), ply: plyOf(), hash: myHash(), gid: gid });
+    /* Ping WebRTC ogni 5s; il relay ha il suo ping ogni 15s
+       (limiti ntfy: niente POST a raffica). */
+    if (!webrtcAlive()) return;
+    send({ t: 'ping', ts: now(), ply: plyOf(), hash: myHash(), gid: gid },
+      { relay: false });
   }
   function startHeartbeat() {
     if (heartbeatTimer) return;
     heartbeatTimer = setInterval(function () {
       if (destroyed) { clearInterval(heartbeatTimer); heartbeatTimer = null; return; }
       if (!connAlive()) return;
-      if (everConnected && lastSeenAt && now() - lastSeenAt > 12000) {
+      /* Timeout: 12s se WebRTC è il canale vivo, 45s se resta solo
+         il relay (ping 15s). Se il relay ha parlato di recente la
+         connessione è viva anche con WebRTC morto. */
+      var limit = webrtcAlive() ? 12000 : 45000;
+      if (everConnected && lastSeenAt && now() - lastSeenAt > limit &&
+          !relayAlive()) {
         markDisconnected('heartbeat-timeout');
         return;
       }
@@ -4902,6 +5065,15 @@ function screenLive(view, arg) {
     conn = null;
     if (old) { try { old.close(); } catch (e) {} }
     if (destroyed || !code) return;
+    if (relayAlive()) {
+      /* WebRTC morto ma relay vivo: partita continua sul canale di
+         riserva, WebRTC si ritenta in background senza disturbare. */
+      connState = 'connected';
+      statusMsg = '';
+      draw();
+      scheduleReconnect(4000);
+      return;
+    }
     connState = everConnected ? 'reconnecting' : 'offline';
     statusMsg = reason === 'heartbeat-timeout'
       ? 'Connessione persa (nessuna risposta da 12s): mi ricollego…'
@@ -4918,18 +5090,31 @@ function screenLive(view, arg) {
   }
   function reconnectNow(manual) {
     if (destroyed || !code) return;
-    if (connAlive()) { pingNow(); requestSync('manual'); updateConnUI(); return; }
+    startRelay();
+    if (webrtcAlive()) { pingNow(); requestSync('manual'); updateConnUI(); return; }
+    if (relayAlive() && !manual) { requestSync('relay'); updateConnUI(); return; }
     if (manual) {
       roomFull = false;
       reconnectAttempts = 0; connectAttempts = 0; joinAttempts = 0;
+      if (!relayAlive()) sendHello(null); /* ripresentati anche sul relay */
       if (conn && !conn.open) { /* tentativo appeso: chiudilo e riparti */
         var stale = conn; conn = null;
         try { stale.close(); } catch (e) {}
       }
     }
-    connState = everConnected ? 'reconnecting' : 'connecting';
-    statusMsg = '';
-    draw();
+    if (!relayAlive()) {
+      connState = everConnected ? 'reconnecting' : 'connecting';
+      statusMsg = '';
+      draw();
+    }
+    if (!peerAvailable()) {
+      if (!relayAlive()) {
+        connState = 'connecting';
+        statusMsg = 'WebRTC non disponibile: provo il canale di riserva…';
+        draw();
+      }
+      return;
+    }
     if (!peer || peer.destroyed) { createPeer(); return; }
     if (!peerOpen || peer.disconnected) {
       try { peer.reconnect(); } catch (e) {}
@@ -4937,19 +5122,22 @@ function screenLive(view, arg) {
       return;
     }
     if (!isHost) connectToHost();
-    else setStatus('In attesa che l’amico si ricolleghi… (codice ' + code + ')', false);
+    else if (!relayAlive())
+      setStatus('In attesa che l’amico si ricolleghi… (codice ' + code + ')', false);
   }
   function armPeerTimeout() {
     if (peerTimeoutTimer) clearTimeout(peerTimeoutTimer);
     var gen = peerGen;
     peerTimeoutTimer = setTimeout(function () {
       if (destroyed || gen !== peerGen || peerOpen) return;
-      /* Broker PeerJS non risponde da 15s: ricrea il peer da zero. */
+      /* Broker PeerJS non risponde da 15s: ricrea il peer da zero.
+         Se il relay consegna, niente fallimento: si gioca di riserva. */
       connectAttempts++;
-      statusMsg = 'Il servizio di connessione non risponde (tentativo ' +
+      if (!relayAlive()) statusMsg = 'Il servizio di connessione non risponde (tentativo ' +
         connectAttempts + '/3): riprovo…';
       try { if (peer) peer.destroy(); } catch (e) {}
       peer = null; peerOpen = false;
+      if (relayAlive()) { connState = 'connected'; statusMsg = ''; draw(); return; }
       if (connectAttempts >= 3) {
         connState = 'failed'; lobbyBusy = false;
         statusMsg = 'Connessione al servizio live non riuscita dopo 3 tentativi. ' +
@@ -4970,6 +5158,12 @@ function screenLive(view, arg) {
       connectAttempts++;
       try { c.close(); } catch (e) {}
       if (conn === c) conn = null;
+      if (relayAlive()) {
+        /* WebRTC bloccato ma relay vivo: connesso di riserva. */
+        connState = 'connected'; statusMsg = ''; lobbyBusy = false;
+        draw();
+        return;
+      }
       if (connectAttempts >= 3) {
         connState = 'failed'; lobbyBusy = false;
         var ice = iceStateOf(c);
@@ -5015,6 +5209,7 @@ function screenLive(view, arg) {
       if (t) clearTimeout(t);
     });
     clearPending();
+    stopRelay();
     document.removeEventListener('visibilitychange', visHandler);
     window.removeEventListener('online', onlineHandler);
     candidates.forEach(function (c) { try { c.close(); } catch (e) {} });
@@ -5026,13 +5221,16 @@ function screenLive(view, arg) {
   }
   onCleanup(cleanup);
   function peerAvailable() { return typeof window.Peer === 'function'; }
+  function relayAvailable() {
+    return typeof EventSource === 'function' && typeof fetch === 'function';
+  }
   function showLobby(msg) {
     lobbyBusy = false; /* rientro in lobby dopo errore: pulsanti vivi */
     connState = 'idle';
     root.innerHTML =
       (msg ? '<div class="feedback warn">' + esc(msg) + '</div>' : '') +
-      (!peerAvailable()
-        ? '<div class="feedback bad"><div class="fb-title">Live non disponibile</div>PeerJS non è caricato o la rete blocca WebRTC. Usa la modalità <strong>Con un amico (link)</strong>: funziona ovunque, anche offline a turni.</div>'
+      (!peerAvailable() && !relayAvailable()
+        ? '<div class="feedback bad"><div class="fb-title">Live non disponibile</div>PeerJS non è caricato e manca anche il canale di riserva. Usa la modalità <strong>Con un amico (link)</strong>: funziona ovunque, anche offline a turni.</div>'
         : '<div class="card"><label class="field"><span>Il tuo nome</span>' +
           '<input type="text" id="live-name" maxlength="24" value="' + esc(myName) + '"></label>' +
           '<label class="field"><span>Colore (se crei tu la stanza)</span><div class="seg" id="live-color">' +
@@ -5043,8 +5241,8 @@ function screenLive(view, arg) {
           '<button class="btn primary block" id="live-join">' +
           (joinCode ? 'Entra nella stanza ' + esc(joinCode) : 'Entra nella stanza') + '</button>' +
           (joinCode ? '<p class="muted small">Invito rilevato dal link: mi collego da solo tra un attimo, oppure premi il pulsante.</p>' : '') +
-          '<p class="muted small">Serve connessione per entrambi. Privacy: il broker gratuito PeerJS vede codice stanza e dati di connessione, e con WebRTC i due telefoni si scambiano gli indirizzi IP. Se la connessione cade, si ricollega da sola e la posizione si risincronizza.</p></div>');
-    if (!peerAvailable()) return;
+          '<p class="muted small">Serve connessione per entrambi. Privacy: il broker gratuito PeerJS vede codice stanza e dati di connessione, e con WebRTC i due telefoni si scambiano gli indirizzi IP. Le mosse passano anche da un relay pubblico gratuito (ntfy.sh) su topic derivati dal codice stanza: chi conosce il codice può leggerle. Se la connessione cade, si ricollega da sola e la posizione si risincronizza.</p></div>');
+    if (!peerAvailable() && !relayAvailable()) return;
     var hostColor = 'w';
     $$('#live-color button', root).forEach(function (b) {
       b.onclick = function () { hostColor = b.dataset.v; $$('#live-color button', root).forEach(function (x) { x.classList.toggle('on', x === b); }); };
@@ -5378,21 +5576,27 @@ function screenLive(view, arg) {
     if (pendingMove) transmitPending(true);
     draw();
   }
-  function onData(m, c) {
+  function onData(m, c, via) {
     if (!m || typeof m !== 'object' || Array.isArray(m)) return;
     /* Sorgente verificata: solo la connessione corrente parla;
-       un candidato host può solo presentarsi con hello. */
-    if (c !== conn) {
+       un candidato host può solo presentarsi con hello. Il relay
+       (c===null, via==='relay') è già filtrato in onRelayData. */
+    if (via !== 'relay' && c !== conn) {
       if (isHost && m.t === 'hello' && candidates.indexOf(c) >= 0) acceptCandidate(c, m);
       return;
     }
+    /* Dedupe doppio canale: stesso mid già processato via relay.
+       (Il relay deduplica a sua volta in onRelayData.) */
+    if (via !== 'relay' && seenMid(m.mid)) return;
     lastSeenAt = now();
     if (connState !== 'connected') { connState = 'connected'; everConnected = true; }
     var oppColor = myColor === 'w' ? 'b' : 'w';
     switch (m.t) {
       case 'hello': onHello(m, c); break;
       case 'ping':
-        send({ t: 'pong', ts: m.ts, ply: plyOf(), hash: myHash(), gid: gid });
+        /* Pong sullo stesso canale del ping: niente POST relay ogni 5s. */
+        send({ t: 'pong', ts: m.ts, ply: plyOf(), hash: myHash(), gid: gid },
+          via === 'relay' ? { webrtc: false } : { relay: false });
         checkPlyHash(Number(m.ply), m.hash);
         break;
       case 'pong': checkPlyHash(Number(m.ply), m.hash); break;
@@ -5467,11 +5671,12 @@ function screenLive(view, arg) {
     candidates = candidates.filter(function (x) { return x !== c; });
     var sameGuest = hello.guestId && oppGuestId &&
       String(hello.guestId) === oppGuestId;
-    var oldDead = !conn || !conn.open ||
-      (lastSeenAt && now() - lastSeenAt > 12000);
-    if (conn && conn.open && !sameGuest && !oldDead) {
-      /* Terzo incomodo vero: stanza occupata da un altro guest vivo. */
-      sendTo(c, { t: 'room-full' });
+    var oldDead = !connAlive() ||
+      (lastSeenAt && now() - lastSeenAt > 20000);
+    if (connAlive() && oppGuestId && !sameGuest && !oldDead) {
+      /* Terzo incomodo vero: stanza occupata da un altro guest vivo.
+         dest mirato: sul relay broadcast il guest legittimo lo ignora. */
+      sendTo(c, { t: 'room-full' }, hello.guestId ? String(hello.guestId) : undefined);
       /* Chiusura ritardata: chiudere subito può perdere il messaggio. */
       setTimeout(function () { try { c.close(); } catch (e) {} }, 400);
       return;
@@ -5520,6 +5725,13 @@ function screenLive(view, arg) {
       candidates = candidates.filter(function (x) { return x !== c; });
       if (conn !== c || destroyed) return; /* vecchia conn: non toccare lo stato nuovo */
       conn = null;
+      if (relayAlive()) {
+        /* Solo WebRTC è caduto: si continua sul canale di riserva. */
+        connState = 'connected'; statusMsg = '';
+        draw();
+        scheduleReconnect(4000);
+        return;
+      }
       if (connState === 'failed') { draw(); return; }
       connState = everConnected ? 'reconnecting' : 'offline';
       statusMsg = everConnected
@@ -5530,6 +5742,7 @@ function screenLive(view, arg) {
     });
     c.on('error', function (err) {
       if (conn !== c || destroyed) return;
+      if (relayAlive()) { scheduleReconnect(4000); return; }
       var type = err && err.type ? String(err.type) : '';
       statusMsg = 'Errore di connessione' + (type ? ' (' + type + ')' : '') +
         ': riprovo automaticamente…';
@@ -5544,11 +5757,12 @@ function screenLive(view, arg) {
           if (destroyed || conn !== c) return;
           var st = String(pc.iceConnectionState || '');
           if (st === 'failed') {
+            if (relayAlive()) { draw(); scheduleReconnect(4000); return; }
             statusMsg = 'Rete bloccata tra i due telefoni (ICE failed): ' +
-              'cambia rete o usa la modalità link. Riprovo…';
+              'provo il canale di riserva, o cambia rete / usa la modalità link. Riprovo…';
             draw();
             scheduleReconnect(1500);
-          } else if (st === 'disconnected') {
+          } else if (st === 'disconnected' && !relayAlive()) {
             statusMsg = 'Connessione instabile (ICE disconnected)…';
             updateConnUI();
           }
@@ -5568,13 +5782,12 @@ function screenLive(view, arg) {
   }
   function connectToHost() {
     if (destroyed || isHost || !peer || !peerOpen) return;
-    if (conn && (conn.open || connState === 'connecting')) return; /* niente doppie connessioni */
-    connState = 'connecting';
-    statusMsg = '';
-    draw();
+    if (conn && (conn.open || connState === 'connecting' && !relayAlive())) return; /* niente doppie connessioni */
+    if (!relayAlive()) { connState = 'connecting'; statusMsg = ''; draw(); }
     var c;
     try { c = peer.connect(LIVE_PREFIX + code, { reliable: true }); }
     catch (e) {
+      if (relayAlive()) return;
       statusMsg = 'Collegamento non avviato: premi Riprova.';
       connState = 'failed'; draw(); return;
     }
@@ -5582,6 +5795,18 @@ function screenLive(view, arg) {
     armConnTimeout(c);
   }
   function createPeer() {
+    if (!peerAvailable()) {
+      /* Solo relay: la partita può partire lo stesso via ntfy. */
+      peer = null; peerOpen = false;
+      if (!relayAlive()) {
+        connState = 'connecting';
+        statusMsg = isHost
+          ? 'Stanza pronta (canale di riserva): condividi il codice ' + code
+          : 'Mi collego alla stanza ' + code + ' (canale di riserva)…';
+        draw();
+      }
+      return;
+    }
     var gen = ++peerGen;
     peerOpen = false;
     try {
@@ -5589,6 +5814,13 @@ function screenLive(view, arg) {
         ? new window.Peer(LIVE_PREFIX + code, { config: LIVE_ICE })
         : new window.Peer(undefined, { config: LIVE_ICE });
     } catch (e) {
+      if (relayAvailable()) {
+        peer = null; peerOpen = false;
+        connState = 'connecting';
+        statusMsg = 'WebRTC non disponibile: uso il canale di riserva…';
+        draw();
+        return;
+      }
       connState = 'failed';
       showLobby('Live non disponibile in questo browser: usa la modalità link.');
       return;
@@ -5600,8 +5832,10 @@ function screenLive(view, arg) {
       connectAttempts = 0;
       if (peerTimeoutTimer) { clearTimeout(peerTimeoutTimer); peerTimeoutTimer = null; }
       if (isHost) {
-        if (!everConnected) statusMsg = 'Stanza pronta: condividi il codice ' + code;
-        else statusMsg = 'Stanza riaperta: aspetto che l’amico si ricolleghi…';
+        if (!relayAlive()) {
+          if (!everConnected) statusMsg = 'Stanza pronta: condividi il codice ' + code;
+          else statusMsg = 'Stanza riaperta: aspetto che l’amico si ricolleghi…';
+        } else statusMsg = '';
         connState = connAlive() ? 'connected' : 'idle';
         draw();
       } else connectToHost();
@@ -5614,7 +5848,7 @@ function screenLive(view, arg) {
     peer.on('disconnected', function () {
       if (destroyed || gen !== peerGen) return;
       peerOpen = false;
-      statusMsg = 'Servizio di connessione perso: mi ricollego…';
+      if (!relayAlive()) statusMsg = 'Servizio di connessione perso: mi ricollego…';
       updateConnUI();
       try { peer.reconnect(); } catch (e) {}
       armPeerTimeout();
@@ -5634,6 +5868,7 @@ function screenLive(view, arg) {
           var dead = conn; conn = null;
           try { dead.close(); } catch (e) {}
         }
+        if (relayAlive()) { connState = 'connected'; statusMsg = ''; draw(); return; }
         joinAttempts++;
         if (everConnected || joinAttempts < 3) {
           connState = 'reconnecting';
@@ -5651,19 +5886,26 @@ function screenLive(view, arg) {
       }
       lobbyBusy = false;
       connState = connAlive() ? 'connected' : 'failed';
-      statusMsg = peerError(err);
+      statusMsg = relayAlive() ? '' : peerError(err);
       draw();
     });
+  }
+  function resetRelayState() {
+    stopRelay();
+    lastRelaySeenAt = 0; relayEverSeen = false; relayErrors = 0;
+    seenMids = []; seenMidSet = Object.create(null);
+    roomFull = false;
   }
   function createRoom(hostColor) {
     isHost = true; myColor = hostColor; code = liveCode();
     chess = newChess(); over = false; clocks = { w: 600000, b: 600000 };
     turnStartedAt = now(); gid = 'gm-' + uid(); historyId = 'live-' + uid();
     everConnected = false; oppGuestId = null; lastOppMoveText = '';
-    clearPending(); clearAwaitingSync();
+    clearPending(); clearAwaitingSync(); resetRelayState();
     connState = 'connecting'; statusMsg = 'Creo la stanza…';
     setLiveHash();
     draw();
+    startRelay();
     createPeer();
   }
   function joinRoom(c) {
@@ -5672,10 +5914,12 @@ function screenLive(view, arg) {
     turnStartedAt = now(); historyId = 'live-' + uid();
     everConnected = false; oppGuestId = null; lastOppMoveText = '';
     joinAttempts = 0; connectAttempts = 0;
-    clearPending();
+    clearPending(); resetRelayState();
     connState = 'connecting'; statusMsg = '';
     setLiveHash();
     draw();
+    startRelay();
+    sendHello(null); /* presentati subito sul relay, WebRTC in parallelo */
     createPeer();
   }
   showLobby('');
