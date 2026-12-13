@@ -1554,7 +1554,7 @@ function pvSanList(fen, pv, max) {
 function evalText(cp, mate) {
   if (mate != null) return (mate > 0 ? 'Matto in ' : 'Matto subito in ') + Math.abs(mate) + (mate > 0 ? ' per il Bianco' : ' per il Nero');
   if (cp == null) return '';
-  return (cp >= 0 ? '+' : '') + (cp / 100).toFixed(2) + ' (Bianco)';
+  return (cp >= 0 ? '+' : '−') + Math.abs(cp / 100).toFixed(2).replace('.', ',') + ' (Bianco)';
 }
 
 /* ---------- scacchiera ---------- */
@@ -6371,7 +6371,7 @@ function renderGame(view, game) {
       var wp = winPct(cpOfLine(line));
       var part = bar.querySelector('.white-part'), lab = $('#eval-label', view);
       if (part) part.style.height = wp + '%';
-      if (lab) lab.textContent = line.mate != null ? ((line.mate >= 0 ? '+M' : '\u2212M') + Math.abs(line.mate)) : ((line.cp >= 0 ? '+' : '') + (line.cp / 100).toFixed(1));
+      if (lab) lab.textContent = line.mate != null ? ((line.mate >= 0 ? '+M' : '\u2212M') + Math.abs(line.mate)) : ((line.cp >= 0 ? '+' : '−') + Math.abs(line.cp / 100).toFixed(1).replace('.', ','));
       var box = $('#eval-line', view);
       if (box) {
         if (evalMax) {
@@ -6983,11 +6983,16 @@ function evalText(cp, mate) {
 function pvSanLine(fen, pv, max) {
   var c = tryChess(fen); if (!c || !pv || !pv.length) return '';
   var out = [];
+  var fenParts = String(fen).trim().split(/\s+/);
+  var moveNum = parseInt(fenParts[5], 10);
+  if (!isFinite(moveNum) || moveNum < 1) moveNum = 1;
   try {
-    pv.slice(0, max || 8).forEach(function (u) {
-      var turn = c.turn(), num = Math.floor(c.history().length / 2) + 1;
+    pv.slice(0, max || 8).forEach(function (u, i) {
+      var turn = c.turn();
       var mv = applyUci(c, u);
-      out.push((turn === 'w' ? num + '. ' : '') + sanIt(mv.san));
+      var prefix = turn === 'w' ? moveNum + '. ' : (i === 0 ? moveNum + '… ' : '');
+      out.push(prefix + sanIt(mv.san));
+      if (turn === 'b') moveNum++;
     });
   } catch (e) {}
   return out.join(' ');
@@ -7698,8 +7703,8 @@ function mountReview(rootEl, ctx) {
     '<div class="board-wrap"><div class="rv-board"></div></div>' +
     '<div class="rv-status feedback" aria-live="polite"></div>' +
     '<div class="seg rv-beforeafter" role="group" aria-label="Posizione prima o dopo la mossa">' +
-    '<button type="button" data-v="before">Prima della mossa</button>' +
-    '<button type="button" data-v="after" class="on">Dopo la mossa</button></div>' +
+    '<button type="button" data-v="before" aria-pressed="false">Prima della mossa</button>' +
+    '<button type="button" data-v="after" class="on" aria-pressed="true">Dopo la mossa</button></div>' +
     '<div class="controls rv-nav">' +
     '<button class="btn" data-act="start" title="Inizio">⏮ Inizio</button>' +
     '<button class="btn" data-act="prev" title="Mossa precedente">‹ Prec</button>' +
@@ -7766,6 +7771,11 @@ function mountReview(rootEl, ctx) {
   }
   function setEvalBar(cp, mate) {
     var fill = $('.rv-eval-fill', rootEl), num = $('.rv-eval-num', rootEl);
+    if (cp == null && mate == null) {
+      if (fill) fill.style.width = '50%';
+      if (num) num.textContent = '…';
+      return;
+    }
     if (fill) fill.style.width = clamp(winPct(cp), 0, 100) + '%';
     if (num) num.textContent = evalText(cp, mate);
   }
@@ -7929,6 +7939,8 @@ function mountReview(rootEl, ctx) {
         cpAfter: cpAfter, wpLoss: loss, isBest: isBest,
         secondBestCp: secondBestCp, fenBefore: j.fenBefore, uci: j.uci,
         mateBest: mateBefore, mateAfter: mateAfter });
+      if (!isBest && cls && cls.key === 'migliore')
+        cls = { key: 'ottima', label: 'Quasi migliore', symbol: '!', wpLoss: loss };
       judgments[j.nodeId] = { san: j.san, cls: cls, loss: loss,
         cpBefore: cpBefore, cpAfter: cpAfter, mateAfter: mateAfter,
         bestUci: bestUci, fenBefore: j.fenBefore, isBest: isBest };
@@ -8092,7 +8104,7 @@ function mountReview(rootEl, ctx) {
       esc(sanIt(m.san)) + ' <span class="muted small">(' + esc(names[m.color]) + ')</span>';
     if (!a) {
       el.innerHTML = '<div class="fb-title">' + title + '</div>' +
-        '<p class="small muted">Posizione ' + (showBefore ? 'prima' : 'dopo') + ' la mossa · ' +
+        '<p class="small muted">Posizione ' + (showBefore ? 'prima della' : 'dopo la') + ' mossa · ' +
         (reviewPly + 1) + ' di ' + moves.length + ' semimosse. ' +
         'Muovi sulla scacchiera per esplorare cosa potevi fare, oppure analizza la partita per voto e giudizio su ogni mossa.</p>';
       return;
@@ -8195,8 +8207,18 @@ function mountReview(rootEl, ctx) {
       : Math.min(moves.length - 1, Math.max(0, RT.node().ply - 1));
     $$('.rv-mv', el).forEach(function (b) {
       var on = Number(b.dataset.ply) === curPly;
-      b.classList.toggle('cur', on);
-      if (on) b.scrollIntoView({ block: 'nearest' });
+      var branchPoint = on && mode === 'explore' && !RT.node().original;
+      b.classList.toggle('cur', on && !branchPoint);
+      b.classList.toggle('branch-point', branchPoint);
+      b.setAttribute('aria-current', on && !branchPoint ? 'true' : 'false');
+      if (branchPoint) b.title = 'Punto di diramazione: sei in variante da qui';
+      if (on) {
+        /* Scroll SOLO dentro la lista: mai la pagina (board fuori schermo). */
+        var top = b.offsetTop - el.offsetTop;
+        if (top < el.scrollTop) el.scrollTop = top;
+        else if (top + b.offsetHeight > el.scrollTop + el.clientHeight)
+          el.scrollTop = top + b.offsetHeight - el.clientHeight;
+      }
     });
     var marker = $('.rv-chart-marker', rootEl);
     if (marker && evals && evals.length > 1) {
@@ -8261,8 +8283,11 @@ function mountReview(rootEl, ctx) {
     board.setPosition(tryChess(fen), last);
     board.setArrows(arrows);
     $$('.rv-beforeafter button', rootEl).forEach(function (b) {
-      b.classList.toggle('on', (b.dataset.v === 'before') === showBefore);
+      var on = mode !== 'explore' && (b.dataset.v === 'before') === showBefore;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
       b.disabled = mode === 'explore';
+      b.title = mode === 'explore' ? 'In variante: usa Indietro/Avanti ramo' : '';
     });
     var exploreCard = $('.rv-explore', rootEl);
     if (exploreCard) exploreCard.hidden = mode !== 'explore';
@@ -8276,6 +8301,8 @@ function mountReview(rootEl, ctx) {
         showBefore ? aa.mateBest : aa.mateAfter);
     } else if (liveEval && liveEval.fen === fen && liveEval.lines.length) {
       setEvalBar(cpOfLine(liveEval.lines[0]), liveEval.lines[0].mate);
+    } else {
+      setEvalBar(null, null); /* niente eval stantia della variante */
     }
     renderStatus();
     if (mode === 'explore') renderBreadcrumb();
@@ -9231,7 +9258,7 @@ function screenPosizione(view, arg) {
       var lines = (r.lines || []).map(function (l, i) {
         var pvSan = [], c = tryChess(fenNow);
         try { (l.pv || []).slice(0, 6).forEach(function (u) { pvSan.push(sanIt(applyUci(c, u).san)); }); } catch (e) {}
-        var evalTxt = l.mate != null ? ('matto in ' + Math.abs(l.mate) + (l.mate > 0 ? ' per il Bianco' : ' per il Nero')) : ((l.cp >= 0 ? '+' : '') + (l.cp / 100).toFixed(2));
+        var evalTxt = l.mate != null ? ('matto in ' + Math.abs(l.mate) + (l.mate > 0 ? ' per il Bianco' : ' per il Nero')) : ((l.cp >= 0 ? '+' : '−') + Math.abs(l.cp / 100).toFixed(2).replace('.', ','));
         return '<p><strong>' + (i + 1) + '. ' + esc(pvSan[0] || '') + '</strong> <span class="muted">(' + evalTxt + ')</span><br><span class="small muted">' + esc(pvSan.join(' ')) + '</span></p>';
       }).join('');
       msg.innerHTML = '<div class="fb-title">Linee del motore</div>' + (lines || 'Nessuna linea disponibile.');

@@ -289,3 +289,6 @@ input[type="text"],input[type="number"],select,textarea{font-size:16px}
 .rv-opp .field{margin-top:8px}
 .rv-note{width:100%;box-sizing:border-box}
 @media(max-width:430px){.rv-nav{grid-template-columns:repeat(4,1fr)}.rv-branch-nav{grid-template-columns:repeat(2,1fr)}}
+.rv-mv.branch-point{background:transparent;color:inherit;font-weight:800;outline:2px dashed var(--accent2);outline-offset:-2px}
+.rv-mv.branch-point::after{content:' 🌿';font-size:.85em}
+.rv-beforeafter button:disabled{opacity:.45}
