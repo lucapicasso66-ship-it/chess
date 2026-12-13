@@ -1575,7 +1575,7 @@ function Board(container, opts) {
   this.el = container;
   this.chess = opts.chess || newChess(opts.fen);
   this.orientation = opts.orientation || 'w';
-  this.interactive = opts.interactive !== false;      /* bool o funzione() */
+  this.interactive = opts.interactive === undefined ? true : opts.interactive; /* bool o funzione(): NON collassare a true */
   this.movableColor = opts.movableColor || null;     /* 'w'|'b'|null=turno */
   this.onMove = opts.onMove || function () { return true; }; /* async(from,to,promo)->bool: true se applicata dall'esterno */
   this.arrows = []; this.selected = null; this.lastMove = opts.lastMove || null; this.hintSquare = null;
