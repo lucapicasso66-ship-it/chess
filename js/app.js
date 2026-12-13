@@ -142,7 +142,8 @@ function pgnOfGame(game) {
     chess.header('Event', 'Scacchi Coach');
     chess.header('Site', 'Offline');
     try { chess.header('Date', new Date(game.date || now()).toISOString().slice(0, 10).replace(/-/g, '.')); } catch (e) {}
-    var imported = game.mode === 'importata' || game.level === 'importata';
+    var imported = game.mode === 'importata' || game.level === 'importata' ||
+      ((game.mode === 'amico' || game.mode === 'live') && (game.white || game.black));
     var engineName = game.botName || ('Motore' + (typeof game.level === 'number' ? ' ' + game.level : ''));
     var white, black;
     if (imported) {
@@ -621,7 +622,7 @@ function confirmOverwriteCurrentGame() {
   var n = cur ? gameMovesUci(cur).length : 0;
   if (!cur || !n) return Promise.resolve(true);
   return confirmModal('Sovrascrivere la partita in corso?',
-    'Hai una partita in corso (' + Math.ceil(n / 2) +
+    'Hai una partita in corso (' + n +
     (n === 1 ? ' semimossa' : ' semimosse') +
     '): iniziandone una nuova verrà sostituita e non potrai riprenderla.',
     'Nuova partita');
@@ -2549,14 +2550,22 @@ function renderEndgame(container, eg, opts) {
     }
     return false;
   }
+  function egRetrySay() {
+    msg.className = 'feedback bad';
+    msg.innerHTML = '<div class="fb-title">⚠ Motore non disponibile per la difesa</div>' +
+      '<div style="margin-top:10px"><button class="btn primary" id="eg-engine-retry">↻ Riprova motore</button></div>';
+    var rb = $('#eg-engine-retry', container);
+    if (rb) rb.onclick = function () { if (!finished && ct.alive()) engineTurn(); };
+  }
   function engineTurn() {
     if (finished || !ct.alive() || chess.turn() === userColor) return;
     busy = true; msg.className = 'feedback'; msg.innerHTML = '<span class="spin"></span> Il motore difende…';
     bestMove(chess.fen(), 2000).then(function (uci) {
-      busy = false; if (finished || !uci || !ct.alive()) return;
-      try { var m = applyUci(chess, uci); board.setPosition(chess, m); feedback(m.captured ? 'capture' : 'move'); } catch (e) { return; }
+      busy = false; if (finished || !ct.alive()) return;
+      if (!uci) { egRetrySay(); return; }
+      try { var m = applyUci(chess, uci); board.setPosition(chess, m); feedback(m.captured ? 'capture' : 'move'); } catch (e) { egRetrySay(); return; }
       if (!checkEnd()) { msg.className = 'feedback'; msg.textContent = (engineFirst && userMoves === 0 ? 'Il motore ha mosso per primo: in zugzwang chi muove è in difficoltà. Ora tocca a te. ' : 'Tocca a te. ') + 'Ricorda l’idea: ' + (eg.idea || 'attiva il re e migliora il pezzo peggiore.'); }
-    }).catch(function () { busy = false; if (ct.alive() && !finished) msg.textContent = 'Motore non disponibile per la difesa.'; });
+    }).catch(function () { busy = false; if (ct.alive() && !finished) egRetrySay(); });
   }
   $('#eg-hint', container).onclick = function () {
     if (finished || busy || !ct.alive()) return;
@@ -3547,7 +3556,8 @@ function upsertFriendGame(fg) {
       /* Stesso id, storie diverse (link forkato/manomesso): non
          sovrascrivere la copia locale, salva il link come copia separata. */
       fg = JSON.parse(JSON.stringify(fg));
-      fg.id = (fg.id + '-copia-' + uid().replace(/[^A-Za-z0-9_-]/g, '')).slice(0, 64);
+      var copiaSuffix = '-copia-' + uid().replace(/[^A-Za-z0-9_-]/g, '');
+      fg.id = fg.id.slice(0, Math.max(1, 64 - copiaSuffix.length)) + copiaSuffix;
       fg.myColor = fg.myColor || null;
       fg.createdAt = fg.createdAt || now();
       toast('Questo link diverge dalla partita salvata con lo stesso codice: ' +
@@ -3869,12 +3879,16 @@ function renderFriendGame(view, fg) {
     if (iamB) iamB.onclick = function () { chooseColor('b'); };
 
     var sendBtn = $('#amico-send', view);
+    var sharingFriend = false;
     if (sendBtn) sendBtn.onclick = function () {
+      if (sharingFriend) return;
+      sharingFriend = true; sendBtn.disabled = true;
       var kind = fg.resigned && fg.resigned === fg.myColor ? 'resign'
         : fg.drawAgreed ? 'drawAccept'
         : (!fg.moves.length ? 'invite' : 'move');
       shareFriendLink(fg, friendShareText(fg, chess, hist, kind)).then(function (shared) {
-        if (!shared || !ct.alive()) return;
+        sharingFriend = false;
+        if (!shared || !ct.alive()) { if (sendBtn) sendBtn.disabled = false; return; }
         upsertFriendGame(fg);
         pending = false; pendingMove = false; sent = true;
         lastFriendHash = '#amico=' + friendPayload(fg);
@@ -4357,7 +4371,7 @@ function importSummary(games) {
     var a = phases[k].sum / phases[k].n;
     if (a < worstAcc) { worstAcc = a; worstPhase = k; }
   });
-  var openings = {};
+  var openings = Object.create(null);
   games.forEach(function (g) {
     var name = g.opening ? ((g.opening.eco || '') + ' ' + (g.opening.name || '')).trim() : 'Apertura non riconosciuta';
     openings[name] = openings[name] || { n: 0, w: 0, d: 0, l: 0 };
@@ -4366,7 +4380,7 @@ function importSummary(games) {
     var lost = (g.result === '0-1' && g.playerColor === 'w') || (g.result === '1-0' && g.playerColor === 'b');
     if (won) openings[name].w++; else if (lost) openings[name].l++; else openings[name].d++;
   });
-  var themes = {};
+  var themes = Object.create(null);
   analyzed.forEach(function (g) {
     Object.keys(gameErrorThemes(g)).forEach(function (t) { themes[t] = (themes[t] || 0) + gameErrorThemes(g)[t]; });
   });
@@ -4477,11 +4491,17 @@ function screenImporta(view) {
     $$('#imp-depth button', view).forEach(function (b) { b.disabled = true; });
     var analyzeBtn = $('#imp-analyze', view); if (analyzeBtn) analyzeBtn.disabled = true;
     var goBtn = $('#imp-go', view); if (goBtn) goBtn.disabled = true;
-    var wakeLock = null;
+    var wakeLock = null, wakeReleased = false;
     if (navigator.wakeLock && navigator.wakeLock.request) {
-      navigator.wakeLock.request('screen').then(function (wl) { wakeLock = wl; }).catch(function () {});
+      navigator.wakeLock.request('screen').then(function (wl) {
+        if (wakeReleased) { try { wl.release(); } catch (e) {} }
+        else wakeLock = wl;
+      }).catch(function () {});
     }
-    function releaseWake() { if (wakeLock) { try { wakeLock.release(); } catch (e) {} wakeLock = null; } }
+    function releaseWake() {
+      wakeReleased = true;
+      if (wakeLock) { try { wakeLock.release(); } catch (e) {} wakeLock = null; }
+    }
     var prog = $('#imp-progress', view);
     var idx = 0, done = 0, failed = 0;
     if (prog) prog.innerHTML = '<div class="progress"><i id="imp-bar" style="width:0%"></i></div>' +
@@ -4582,11 +4602,14 @@ function screenLive(view, arg) {
     var t = Number(v), n = now();
     return isFinite(t) ? clamp(t, n - 300000, n + 300000) : n;
   }
-  function rateOk() {
+  var chatMsgTimes = [];
+  function rateOk(isChat) {
     var n = now();
-    msgTimes = msgTimes.filter(function (t) { return n - t < 5000; });
-    if (msgTimes.length >= 30) return false;
-    msgTimes.push(n);
+    var bucket = isChat ? chatMsgTimes : msgTimes;
+    bucket = bucket.filter(function (t) { return n - t < 5000; });
+    if (isChat) chatMsgTimes = bucket; else msgTimes = bucket;
+    if (bucket.length >= 30) return false;
+    bucket.push(n);
     return true;
   }
   function cleanup() {
@@ -4714,9 +4737,12 @@ function screenLive(view, arg) {
           '<button class="btn primary" id="live-draw-yes">Accetta patta</button>' +
           '<button class="btn" id="live-draw-no">Rifiuta</button></div>'
         : '') + '</div>' +
-      '<div class="controls"><button class="btn" id="live-draw"' + (over ? ' disabled' : '') + '>½ Patta</button>' +
-      '<button class="btn danger" id="live-resign"' + (over ? ' disabled' : '') + '>🏳 Abbandona</button>' +
-      '<button class="btn" id="live-rematch"' + (over ? '' : ' disabled title="Disponibile a partita finita"') + '>↻ Rivincita</button>' +
+      '<div class="controls"><button class="btn" id="live-draw"' +
+      (over || !(conn && conn.open) || offerBy === myColor ? ' disabled' : '') + '>½ Patta</button>' +
+      '<button class="btn danger" id="live-resign"' +
+      (over || !(conn && conn.open) ? ' disabled' : '') + '>🏳 Abbandona</button>' +
+      '<button class="btn" id="live-rematch"' +
+      (over && conn && conn.open ? '' : ' disabled title="Disponibile a partita finita e connessi"') + '>↻ Rivincita</button>' +
       '<button class="btn" id="live-leave">Esci</button></div>' +
       '<div class="move-list" id="live-moves"></div>' +
       '<div class="chat-log" id="live-chat">' + (chat.length ? chat.map(function (m) {
@@ -4758,20 +4784,20 @@ function screenLive(view, arg) {
     };
     $('#live-copy', root).onclick = function () { copyText(code, 'Codice copiato: ' + code); };
     $('#live-draw', root).onclick = function () {
-      if (over) return;
+      if (over || !(conn && conn.open) || offerBy === myColor) return;
       offerBy = myColor; send({ t: 'draw-offer' }); toast('Proposta di patta inviata.'); draw();
     };
     var dy = $('#live-draw-yes', root), dn = $('#live-draw-no', root);
     if (dy) dy.onclick = function () { endGame('Patta concordata 🤝', '1/2-1/2'); send({ t: 'draw-accept' }); };
     if (dn) dn.onclick = function () { offerBy = null; send({ t: 'draw-decline' }); draw(); };
     $('#live-resign', root).onclick = function () {
-      if (over) return;
+      if (over || !(conn && conn.open)) return;
       confirmModal('Abbandonare?', 'La partita live verrà chiusa come sconfitta.', 'Abbandona').then(function (ok) {
         if (ok) { endGame('Hai abbandonato. Ha vinto ' + oppName + '.', myColor === 'w' ? '0-1' : '1-0'); send({ t: 'resign' }); }
       });
     };
     $('#live-rematch', root).onclick = function () {
-      if (!over) return;
+      if (!over || !(conn && conn.open)) return;
       send({ t: 'rematch' }); resetGame(myColor === 'w' ? 'b' : 'w');
       toast('Rivincita: colori invertiti.');
     };
@@ -4853,7 +4879,7 @@ function screenLive(view, arg) {
   }
   function onData(m) {
     if (!m || typeof m !== 'object' || Array.isArray(m)) return;
-    if (!rateOk()) return;
+    if (!rateOk(m.t === 'chat')) return;
     var oppColor = myColor === 'w' ? 'b' : 'w';
     if (m.t === 'hello') {
       oppName = cleanFriendName(m.name, 'Amico');
@@ -5186,7 +5212,13 @@ function screenGioca(view, arg) {
   $('#g-level', view).oninput = function (e) { sel.level = clamp(Number(e.target.value) || 1300, 600, 2800); $('#g-level-label').textContent = sel.level; settings().level = sel.level; save(); };
   if (state.currentGame) {
     $('#g-resume').onclick = function () { renderGame(view, state.currentGame); };
-    $('#g-discard').onclick = function () { state.currentGame = null; save(true); go('gioca'); };
+    $('#g-discard').onclick = function () {
+      confirmModal('Scartare la partita in corso?',
+        'La partita verrà eliminata e non potrai riprenderla.', 'Scarta')
+        .then(function (ok) {
+          if (ok) { state.currentGame = null; save(true); go('gioca'); }
+        });
+    };
   }
   seg('g-max-ms', 'maxMs', function () {
     sel.maxMs = validEngineMaxMs(Number(sel.maxMs));
@@ -5529,6 +5561,13 @@ function renderGame(view, game) {
     }
     return Promise.resolve(commit());
   }
+  function engineRetrySay(text) {
+    /* Motore muto/illegale: mai partita bloccata senza uscita. */
+    say('<div class="fb-title">⚠ ' + esc(text) + '</div>' +
+      '<div style="margin-top:10px"><button class="btn primary" id="engine-retry">↻ Riprova motore</button></div>', 'bad');
+    var rb = $('#engine-retry', view);
+    if (rb) rb.onclick = function () { if (!over && ct.alive()) engineTurn(); };
+  }
   function engineTurn() {
     if (over || chess.turn() === game.playerColor) return;
     busy = true; syncUndo(); statusText(); board.render();
@@ -5591,9 +5630,15 @@ function renderGame(view, game) {
       setTimeout(function () {
         busy = false; syncUndo();
         if (over || !ct.alive() || chess.fen() !== fenAtStart) return;
-        if (!uci) { checkGameEnd(); return; }
+        if (!uci) {
+          if (!checkGameEnd()) engineRetrySay('Il motore non ha risposto.');
+          return;
+        }
         var mv;
-        try { mv = applyUci(chess, uci); } catch (e) { toast('Il motore ha proposto una mossa non valida.'); return; }
+        try { mv = applyUci(chess, uci); } catch (e) {
+          engineRetrySay('Il motore ha proposto una mossa non valida.');
+          return;
+        }
         var opp = game.playerColor === 'w' ? 'b' : 'w';
         if (clocks && TIME_CONTROLS[game.tc]) clocks[opp] += TIME_CONTROLS[game.tc].inc;
         feedback(chess.inCheck() ? 'check' : mv.captured ? 'capture' : 'move');
@@ -5615,7 +5660,7 @@ function renderGame(view, game) {
         var rb = $('#maia-retry', view);
         if (rb) rb.onclick = function () { if (!over && ct.alive()) engineTurn(); };
       } else {
-        say('<div class="fb-title">Motore non disponibile</div>Riprova o annulla la mossa.', 'bad');
+        engineRetrySay('Motore non disponibile.');
       }
     });
   }
@@ -5890,14 +5935,14 @@ var CLS_LABEL = { brillante: 'Brillante', ottima: 'Ottima', migliore: 'Migliore'
 var ecoIndexCache = { list: null, byKey: null };
 function ecoMatch(movesUci) {
   var list = (CC.eco && Array.isArray(CC.eco)) ? CC.eco : null;
-  if (!list || !movesUci || movesUci.length < 2) return null;
+  if (!list || !movesUci || !movesUci.length) return null;
   if (ecoIndexCache.list !== list) {
     var byKey = {};
     list.forEach(function (e) {
       if (!Array.isArray(e) || typeof e[2] !== 'string') return;
       var seq = e[2].split(/\s+/).filter(Boolean);
-      if (seq.length < 2) return;
-      var key = seq[0] + ' ' + seq[1];
+      if (!seq.length) return;
+      var key = seq.length > 1 ? seq[0] + ' ' + seq[1] : seq[0];
       (byKey[key] = byKey[key] || []).push({ code: String(e[0] || ''), name: String(e[1] || ''), seq: seq });
     });
     Object.keys(byKey).forEach(function (k) {
@@ -5905,7 +5950,9 @@ function ecoMatch(movesUci) {
     });
     ecoIndexCache = { list: list, byKey: byKey };
   }
-  var candidates = ecoIndexCache.byKey[movesUci[0] + ' ' + movesUci[1]] || [];
+  var candidates = (movesUci.length > 1
+    ? ecoIndexCache.byKey[movesUci[0] + ' ' + movesUci[1]] : null) ||
+    ecoIndexCache.byKey[movesUci[0]] || [];
   for (var i = 0; i < candidates.length; i++) {
     var cand = candidates[i], seq = cand.seq;
     if (seq.length > movesUci.length) continue;
@@ -6060,7 +6107,11 @@ function shareText(title, text) {
   if (navigator.share) {
     return navigator.share({ title: title, text: text })
       .then(function () { return true; })
-      .catch(function () { return copyText(text, 'Testo copiato negli appunti.'); });
+      .catch(function (e) {
+        /* Annullare il foglio di condivisione non deve copiare. */
+        if (e && e.name === 'AbortError') return false;
+        return copyText(text, 'Testo copiato negli appunti.');
+      });
   }
   return copyText(text, 'Testo copiato negli appunti.');
 }
@@ -6119,12 +6170,14 @@ function screenAnalisi(view, arg) {
   var needsSetup = !!(arg && (arg.setup || arg.fromHistory)) || game.mode === 'importata' ||
     game.level === 'importata' || game.mode === 'amico' || game.mode === 'live';
   var analysisTimer = null, analysisStartedAt = 0, posStartedAt = 0, degradedCount = 0;
-  var skippedPositions = 0, consecutiveSkips = 0, analysisWakeLock = null;
+  var skippedPositions = 0, consecutiveSkips = 0, analysisWakeLock = null,
+    analysisWakeReleased = false;
   /* Tetto salti: oltre, il voto sul resto non e' piu' onesto.
      3 fallimenti consecutivi = motore morto: fermati subito
      invece di macinare retry+riavvii su ogni posizione. */
   var maxSkips = Math.max(2, Math.floor(positions.length / 4));
   function releaseAnalysisWakeLock() {
+    analysisWakeReleased = true;
     if (analysisWakeLock) {
       try { analysisWakeLock.release(); } catch (e) {}
       analysisWakeLock = null;
@@ -6155,8 +6208,10 @@ function screenAnalisi(view, arg) {
        strozza worker e timer, la ricerca sfora ogni deadline e la
        posizione risulta "incompleta". Come nel batch import. */
     if (navigator.wakeLock && navigator.wakeLock.request) {
+      analysisWakeReleased = false;
       navigator.wakeLock.request('screen').then(function (wl) {
-        analysisWakeLock = wl;
+        if (analysisWakeReleased) { try { wl.release(); } catch (e) {} }
+        else analysisWakeLock = wl;
       }).catch(function () {});
     }
     view.innerHTML = header('Analisi in corso', 'Il motore esamina ogni posizione (' +
@@ -6849,7 +6904,7 @@ function friendGameAsHistory(fg) {
     _friend: true, _inProgress: result === '*' };
 }
 function historyEntries() {
-  var seen = {}, out = [];
+  var seen = Object.create(null), out = [];
   (Array.isArray(state.games) ? state.games : []).filter(isObj).forEach(function (g) {
     if (g.id && seen[g.id]) return;
     if (g.id) seen[g.id] = g;
@@ -7063,7 +7118,7 @@ function screenProgressi(view, arg) {
   $('#io-export-pgn', view).onclick = function () {
     var pgn = (Array.isArray(state.games) ? state.games : []).filter(isObj).map(function (g) { return pgnOfGame(g); }).filter(Boolean).join('\n\n');
     if (!pgn) { toast('Nessuna partita da esportare.'); return; }
-    $('#io-text', view).value = pgn; download('scacchi-coach-partite.pgn', pgn);
+    download('scacchi-coach-partite.pgn', pgn);
   };
   $('#io-export-backup', view).onclick = function () {
     if (!isObj(state.stats)) state.stats = {};
@@ -7080,15 +7135,15 @@ function screenProgressi(view, arg) {
       json = JSON.stringify(parsed);
     } catch (e) {}
     var mb = json.length / (1024 * 1024);
-    if (json.length <= 512 * 1024) $('#io-text', view).value = json;
-    else $('#io-text', view).value = '';
     download('scacchi-coach-backup.json', json, 'application/json');
     save(true);
     var infoEl = $('#pg-storage-info', view);
     if (infoEl) infoEl.textContent = storageInfoText();
     toast('Backup esportato (' + mb.toFixed(1).replace('.', ',') + ' MB)' +
       (stripped ? ': cache analisi esclusa (' + stripped + '), si rigenera rianalizzando' : '') +
-      (mb > 3 ? '. Attenzione: file grande, conservalo con cura.' : '.'), 6000);
+      (json.length > 32 * 1024 * 1024
+        ? '. Attenzione: oltre 32 MB, questo backup non sarà reimportabile: riduci studi/partite.'
+        : mb > 3 ? '. Attenzione: file grande, conservalo con cura.' : '.'), 8000);
   };
   $('#io-import-pgn', view).onclick = function () {
     var text = $('#io-text', view).value.trim();
@@ -7169,11 +7224,23 @@ function screenProgressi(view, arg) {
       try {
         if (String(reader.result).length > 32 * 1024 * 1024) { toast('Backup troppo grande (oltre 32 MB): ripristino rifiutato.'); return; }
         var imported = CC.store && CC.store.importBackup ? CC.store.importBackup(String(reader.result)) : mergeState(JSON.parse(String(reader.result)));
-        confirmModal('Ripristinare il backup?', 'I dati attuali verranno sostituiti da quelli del file.', 'Ripristina').then(function (ok) {
+        var cnt = function (s, f) { return Array.isArray(s && s[f]) ? s[f].length : 0; };
+        var emptyFile = !cnt(imported, 'games') && !cnt(imported, 'studies') &&
+          !cnt(imported, 'mistakes') && !cnt(imported, 'friendGames');
+        confirmModal('Ripristinare il backup?',
+          'Nel file: ' + cnt(imported, 'games') + ' partite, ' +
+          cnt(imported, 'studies') + ' studi, ' + cnt(imported, 'mistakes') +
+          ' errori. Ora hai: ' + cnt(state, 'games') + ' partite, ' +
+          cnt(state, 'studies') + ' studi, ' + cnt(state, 'mistakes') +
+          ' errori. I dati attuali verranno sostituiti.' +
+          (emptyFile ? ' Attenzione: il file sembra vuoto.' : ''),
+          'Ripristina').then(function (ok) {
           if (ok) { state = mergeState(imported); save(true); applyTheme(); toast('Backup ripristinato ✓'); go('oggi'); }
         });
       } catch (err) { toast('Backup non valido: ' + (err.message || err)); }
+      e.target.value = '';
     };
+    reader.onerror = function () { e.target.value = ''; };
     reader.readAsText(file);
   };
   $('#pg-licenses', view).onclick = function () { go('licenze'); };
@@ -7195,8 +7262,9 @@ function renderSettings(el) {
       '<label class="switch"><input type="checkbox" id="set-' + key + '" aria-label="' + label + '" data-set="' + key + '"' + (s[key] ? ' checked' : '') + '><i></i></label></div>';
   }
   var boardThemes = [['verde','Verde','#eeeed2','#769656'],['marrone','Marrone','#f0d9b5','#946f51'],
-    ['blu','Blu','#dee3e6','#6f8fae'],['grigio','Grigio','#e8e8e8','#8a8f98'],
-    ['viola','Viola','#e6def2','#7d6ba8'],['notte','Notte','#9db4c8','#2e4055']];
+    ['legno','Legno','#f0d9b5','#b58863'],['blu','Blu','#dee3e6','#6f8fae'],
+    ['grigio','Grigio','#e8e8e8','#8a8f98'],['viola','Viola','#e6def2','#7d6ba8'],
+    ['notte','Notte','#9db4c8','#2e4055'],['contrasto','Contrasto','#ffffff','#3a3a3a']];
   var pieceSets = [['classico','Classico','♔♕♖♗♘♙ ♚♛♜♝♞♟'],
     ['contorno','Contorno','♔♕♖♗♘♙'],['pieno','Pieno','♚♛♜♝♞♟']];
   el.innerHTML =

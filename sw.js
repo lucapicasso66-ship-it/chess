@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+73709fac0aec';
+var APP_VERSION = '1.0.0+f98e1ec1c7b3';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -140,7 +140,9 @@ function verifyPrecache(cache) {
     /* Un solo ritento: rete ballerina al primo install non deve
      * lasciare l'app senza motore fino al prossimo aggiornamento. */
     return Promise.all(WASM_URLS.map(function (url) {
-      return cache.add(url).catch(function () { /* assente in questa
+      var req = url;
+      try { req = new Request(url, { cache: 'reload' }); } catch (e) {}
+      return cache.add(req).catch(function () { /* assente in questa
         distribuzione: è atteso per una delle due forme */ });
     })).then(function () { return wasmInCache(cache); });
   });
@@ -174,9 +176,20 @@ function verifyPrecache(cache) {
 self.addEventListener('install', function (event) {
   event.waitUntil(
     caches.open(CACHE).then(function (cache) {
-      return cache.addAll(PRECACHE).then(function () {
-        var jobs = PRECACHE_OPTIONAL.map(function (url) {
-          return cache.add(url).catch(function () { /* assente in
+      /* cache:'reload': la nuova generazione non deve inglobare
+         copie stantie dalla HTTP cache (URL senza hash, Pages
+         max-age ~600 s) restando 'aggiornata' a vuoto. */
+      var fresh = function (url) {
+        try { return new Request(url, { cache: 'reload' }); }
+        catch (e) { return url; }
+      };
+      return cache.addAll(PRECACHE.map(fresh)).then(function () {
+        var jobs = PRECACHE_OPTIONAL.filter(function (url) {
+          /* Icone da ICON_B64: niente race con cache.add 404/HTML. */
+          return !(Object.keys(ICON_B64).length &&
+            url.indexOf('./icons/') === 0);
+        }).map(function (url) {
+          return cache.add(fresh(url)).catch(function () { /* assente in
             questa distribuzione: ok, vedi commento sopra */ });
         });
         /* Icone PNG da base64 (solo GitHub Pages): in cache subito,

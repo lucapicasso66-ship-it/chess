@@ -529,7 +529,13 @@
     var self = clamp(isNum(selfElo) ? selfElo : 1500, 400, 3000);
     var oppo = clamp(isNum(oppoElo) ? oppoElo : self, 400, 3000);
     var encoded;
-    try { encoded = encodeFen(fen); }
+    try {
+      encoded = encodeFen(fen);
+      /* Validazione vera PRIMA di scaricare/caricare ~21 MB:
+         encodeFen accetta scacchiera vuota/pedone in ottava/turno x. */
+      if (!legalMoves(fen).length)
+        throw new Error('Maia: nessuna mossa legale in questa posizione');
+    }
     catch (e) { return Promise.reject(e); } /* mai throw sincrono */
     var idleMs = isNum(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs : PREDICT_IDLE_MS;
@@ -555,10 +561,15 @@
        la catena segue il lavoro vero, non il timeout del chiamante. */
     var work = predictChain.then(run, run);
     predictChain = work.then(function () {}, function () {});
-    /* Niente arm() qui: in coda dietro un altro predict (magari un
-       download lento da 21 MB) il timer scatterebbe a vuoto. Si arma
-       solo in run(), quando il lavoro e' davvero partito; i progressi
-       del download lo riarmanno via onProgress. */
+    /* In coda il timer di inattivita' non parte (un download lento
+       davanti e' legittimo), ma un watchdog lungo si': se il predict
+       precedente resta appeso per sempre in sess.run(), quelli in
+       coda devono comunque chiudersi con un errore, non restare
+       pending in eterno. run() riarma il timer corto normale. */
+    timer = setTimeout(function () {
+      if (rejectIdle) rejectIdle(new Error(
+        'Maia: in attesa da troppo tempo (inferenza precedente bloccata)'));
+    }, idleMs * 4);
     return Promise.race([work, new Promise(function (resolve, reject) {
       rejectIdle = reject;
     })]).then(function (r) {

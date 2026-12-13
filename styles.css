@@ -25,7 +25,7 @@ body{background:linear-gradient(180deg,var(--bg),var(--bg2));color:var(--text);
   min-height:100dvh}
 button,input,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer}
-#app{max-width:760px;margin:0 auto;padding:0 14px calc(132px + env(safe-area-inset-bottom))}
+#app{max-width:760px;margin:0 auto;padding:env(safe-area-inset-top) 14px calc(132px + env(safe-area-inset-bottom))}
 #topbar{display:flex;align-items:center;justify-content:space-between;padding:14px 2px 8px;position:sticky;top:0;
   background:linear-gradient(180deg,var(--bg) 82%,transparent);z-index:30}
 .brand{font-weight:800;font-size:1.22rem;letter-spacing:.2px;display:flex;gap:.45rem;align-items:center}

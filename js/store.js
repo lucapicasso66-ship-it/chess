@@ -127,6 +127,7 @@
           req.onsuccess = function () {
             var db = req.result;
             db.onversionchange = function () { try { db.close(); } catch (e) {} dbPromise = null; };
+            db.onclose = function () { dbPromise = null; };
             resolve(db);
           };
           req.onerror = function () { reject(req.error || new Error('IndexedDB non apribile')); };
@@ -217,16 +218,22 @@
         ':' + (g.gradeW ? g.gradeW.grade : '') +
         ':' + (g.gradeB ? g.gradeB.grade : '') +
         ':' + strSig(g.white) + ':' + strSig(g.black) +
+        ':' + (g.date || 0) + ':' + (g.playerColor || '') +
+        ':' + strSig(g.mode) +
+        ':' + strSig(g.opening && g.opening.name) +
         ':' + (g.hintsUsed || 0));
     });
     (Array.isArray(state.studies) ? state.studies : []).forEach(function (s) {
       if (s) parts.push('s' + s.id + ':' + (s.pgn ? s.pgn.length : 0) +
+        ':' + strSig(s.pgn) +
         ':' + (s.movesUci ? s.movesUci.length : 0) +
-        ':' + strSig(s.title));
+        ':' + strSig(s.title) + ':' + strSig(s.white) +
+        ':' + strSig(s.black) + ':' + strSig(s.event) +
+        ':' + (s.year || '') + ':' + (s.result || ''));
     });
     (Array.isArray(state.personalPuzzles) ? state.personalPuzzles : []).forEach(function (p) {
       if (p) parts.push('p' + p.id + ':' + (p.moves ? p.moves.length : 0) +
-        ':' + strSig(p.title));
+        ':' + strSig(p.fen) + ':' + strSig(p.title));
     });
     (Array.isArray(state.friendGames) ? state.friendGames : []).forEach(function (g) {
       if (g) parts.push('f' + g.id + ':' + (g.moves ? g.moves.length : 0) +
@@ -922,7 +929,7 @@
         .slice(-cap * 2)
         .map(function (e) { return e.rec; });
     }
-    var byId = {}, order = [];
+    var byId = Object.create(null), order = [];
     src.forEach(function (rec) {
       var clean = sanitizeFn(rec);
       if (!clean) return;
@@ -971,7 +978,7 @@
       if (typeof v === 'number' && isFinite(v)) return v;
       return isPlainObject(v) ? num(v.at, 0) : 0;
     }
-    var seen = {};
+    var seen = Object.create(null);
     if (isPlainObject(puzzles.seen)) {
       var seenKeys = Object.keys(puzzles.seen).filter(safeKey);
       seenKeys.sort(function (a, b) {
@@ -1231,7 +1238,7 @@
   function mergeHeavy(a, b) {
     var out = {};
     HEAVY_FIELDS.forEach(function (f) {
-      var byId = {}, order = [];
+      var byId = Object.create(null), order = [];
       [a, b].forEach(function (src) {
         (src && Array.isArray(src[f]) ? src[f] : []).forEach(function (rec) {
           if (!isPlainObject(rec) || !rec.id) return;
@@ -1259,8 +1266,12 @@
     if (!adapter) return Promise.reject(new Error('IndexedDB non disponibile'));
     var heavy = sanitizeHeavy(extractHeavy(state));
     var payload = { v: 1, savedAt: Date.now(), counts: heavyCounts(heavy), data: heavy };
+    var payloadSig = heavySignature(heavy);
     return adapter.put(IDB_HEAVY_KEY, payload).then(function () {
-      lastHeavySig = heavySignature(state);
+      /* Firma del payload fotografato, non dello stato (mutato nel
+         frattempo da mosse senza save): altrimenti risulta salvato
+         cio' che in IndexedDB non c'e'. */
+      lastHeavySig = payloadSig;
       return { ok: true, droppedCache: 0 };
     }).catch(function (e) {
       if (!isQuotaError(e)) throw e;
@@ -1273,7 +1284,7 @@
       return adapter.put(IDB_HEAVY_KEY, {
         v: 1, savedAt: Date.now(), counts: heavyCounts(retry), data: retry
       }).then(function () {
-        lastHeavySig = heavySignature(state);
+        lastHeavySig = heavySignature(retry);
         var info = Object.assign({ ok: true, trimmed: true }, noDropped(), {
           droppedCache: dropped, droppedAnalysisCaches: dropped,
           reason: 'quota-indexeddb', storage: 'indexeddb', at: Date.now()
@@ -1432,9 +1443,9 @@
         var mergedLate = false;
         if (!heavyIsEmpty(current)) {
           var union = mergeHeavy(finalHeavy, current);
-          mergedLate = HEAVY_FIELDS.some(function (f) {
-            return union[f].length !== finalHeavy[f].length;
-          });
+          /* Non solo lunghezze: una modifica a parita' di conteggio
+             (mossa amico esistente, voto) deve comunque riscrivere. */
+          mergedLate = heavySignature(union) !== heavySignature(finalHeavy);
           finalHeavy = union;
         }
         HEAVY_FIELDS.forEach(function (f) { state[f] = finalHeavy[f]; });
@@ -1557,6 +1568,9 @@
           puzzles.review = savedReview;
         }
         lastError = e;
+        /* Anche se il blob leggero non entra in localStorage, i
+           pesanti vanno comunque in IndexedDB: li' spazio c'e'. */
+        if (heavySignature(state) !== lastHeavySig) queueHeavyWrite(state, false);
         lastSaveInfo = Object.assign({ ok: false, trimmed: true },
           noDropped(), { reason: isQuotaError(e) ? 'quota' : 'error',
             storage: 'indexeddb', at: Date.now() });
@@ -1763,6 +1777,9 @@
           return adapter.del(IDB_HEAVY_KEY);
         }).then(function () {
           return adapter.del(IDB_BACKUP_KEY);
+        }).then(function () {
+          /* Anche la copia raw sconosciuta: azzera tutto = tutto. */
+          return adapter.del(IDB_UNKNOWN_BACKUP_KEY);
         }).catch(function (e) { lastError = e; });
       }
       return true;

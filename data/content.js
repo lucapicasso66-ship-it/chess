@@ -517,7 +517,7 @@
     blindSwineMate: { name: "Matto dei maiali ciechi", text: "Due torri raddoppiate sulla settima traversa travolgono il re: scacchi alternati e pedoni che cadono." },
     cornerMate: { name: "Matto in angolo", text: "Il re è intrappolato in angolo: un pezzo copre le fughe e l'altro dà il matto finale." },
     triangleMate: { name: "Matto a triangolo", text: "Donna e torre formano un triangolo intorno al re sul bordo, chiudendo ogni casa di fuga." },
-    swallowstailMate: { name: "Matto a coda di rondine", text: "La donna dà matto vicino al re, con le fughe diagonali bloccate dai suoi stessi pezzi: come il matto a coda di rondine classico." },
+    swallowstailMate: { name: "Matto a coda di rondine (diagonale)", text: "La donna dà matto vicino al re, con le fughe diagonali bloccate dai suoi stessi pezzi: come il matto a coda di rondine classico." },
     morphysMate: { name: "Matto di Morphy", text: "Alfiere e torre danno matto al re sul bordo: l'alfiere copre le fughe diagonali, la torre chiude la colonna." },
     collinearMove: { name: "Mossa collineare", text: "Un pezzo si muove lungo la stessa linea dell'attaccante avversario, restando sulla traiettoria per parare o contrattaccare." },
     vukovicMate: { name: "Matto di Vukovic", text: "Torre e cavallo danno matto al re sul bordo: il cavallo copre le case di fuga, la torre dà matto sulla traversa." },

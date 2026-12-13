@@ -1244,7 +1244,8 @@
          normale fallisce in handshake/fetch anche con app aggiornata.
          Un solo retry immediato bypassando la cache (solo online, o
          single-file embedded): asset freschi validati, worker Blob. */
-      if (canBypassCache()) {
+      if (canBypassCache() &&
+          !(firstErr && firstErr.engineKind === 'fetch-wasm-timeout')) {
         lastBypassAt = Date.now();
         try {
           var repaired = await attemptInit(gen, true);
@@ -1553,11 +1554,20 @@
         }
       }
       var search = {
+        stopped: false,
         onLine: function (line) {
           if (line.indexOf('bestmove') === 0) {
             var bm = line.split(/\s+/)[1];
             var res = collectLines(fen, linesByPv, boundByPv,
               bm && bm !== '(none)' ? bm : null, opts.multipv);
+            if (res.incomplete && search.stopped) {
+              /* Stop chiesto dall'utente prima di qualsiasi linea:
+                 non e' un guasto motore, non contarlo come failure
+                 (due annulli rapidi rendevano Stockfish sticky-fallback). */
+              finish({ bestmove: bm && bm !== '(none)' ? bm : null,
+                lines: [], engine: null, cancelled: true });
+              return;
+            }
             if (res.incomplete) {
               /* Bestmove senza nessuna linea con punteggio (stop a
                  freddo, worker svegliato male, (none) fuori posto):
@@ -2455,6 +2465,7 @@
    * ================================================================ */
   function stop() {
     generation++; /* annulla le richieste ancora in coda */
+    if (currentSearch) currentSearch.stopped = true;
     if (worker && currentSearch) {
       try { worker.postMessage('stop'); } catch (e) { /* ignora */ }
     }
@@ -2473,7 +2484,10 @@
     recoveryAttempts = 0;
     lastRecoveryAt = 0;
     lastBypassAt = 0;
-    if (search) search.fail(new Error('motore terminato'));
+    /* abort, non fail: fail calcolerebbe un fallback sincrono
+       (fino a 10 s per Max) per una posizione gia' scartata. */
+    if (search && search.abort) search.abort(new Error('motore terminato'));
+    else if (search) search.fail(new Error('motore terminato'));
   }
 
   /* Riparazione manuale (pulsante Progressi): ferma il motore,
