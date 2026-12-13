@@ -1184,7 +1184,7 @@
         "id": "torre-dietro-passato",
         "title": "La torre dietro il pedone passato",
         "category": "Finali",
-        "intro": "Regola d'oro di Tarrasch: la torre va dietro il pedone passato, proprio o avversario. Dietro il proprio lo spinge senza doverlo difendere a ogni passo; dietro quello avversario lo blocca e lo attacca man mano che avanza.",
+        "intro": "Regola d'oro di Tarrasch: la torre va dietro il pedone passato, proprio o avversario. Dietro il proprio lo spinge senza doverlo difendere a ogni passo; dietro quello avversario lo attacca man mano che avanza (davanti, invece, lo blocca ma resta inchiodata).",
         "sections": [
           {
             "heading": "Dietro il proprio passato",
@@ -1192,8 +1192,8 @@
             "fen": "8/8/8/8/8/1P6/8/1R2K2k w - - 0 1"
           },
           {
-            "heading": "Dietro il passato avversario",
-            "text": "Contro il pedone passato avversario la torre va dietro di lui: lo attacca e lo costringe a essere difeso dal re, che resta inchiodato.",
+            "heading": "Davanti al passato avversario: blocco",
+            "text": "Qui la torre in b1 sta DAVANTI al pedone nero in b2 (nella sua direzione di marcia): lo blocca, ma resta inchiodata a guardarlo. Dietro (sulla colonna dal lato opposto) lo attaccherebbe senza bloccarsi.",
             "fen": "8/8/8/8/8/8/1p6/1R2K2k w - - 0 1"
           },
           {
@@ -1209,7 +1209,7 @@
             {
               "uci": "h1a1",
               "label": "Ta1",
-              "why": "Dietro il pedone avversario: lo blocca sulla colonna a e lo cattura se avanza in a2."
+              "why": "Davanti al pedone, sulla casa di promozione: lo blocca e lo cattura se avanza in a2."
             },
             {
               "uci": "h1h3",
@@ -1223,7 +1223,7 @@
             }
           ],
           "correctUci": "h1a1",
-          "why": "Ta1! Torre dietro il passato avversario: il pedone è bloccato e la patta è sotto controllo."
+          "why": "Ta1! Torre davanti al passato avversario, sulla casa di promozione: il pedone è bloccato e la patta è sotto controllo."
         }
       },
       {
@@ -1290,7 +1290,7 @@
           },
           {
             "heading": "Il cavallo in d6",
-            "text": "Un cavallo in sesta traversa, sostenuto e inattaccabile, vale spesso più di una torre: attacca tutto e paralizza la difesa.",
+            "text": "Un cavallo in sesta traversa vale spesso più di una torre, ma solo se è sostenuto e non scacciabile: qui in d6 non è difeso da pedoni e la donna nera lo attacca lungo la colonna d, quindi va sostenuto prima di vantarlo.",
             "fen": "r2q1rk1/pp3ppp/2nNpn2/8/3P4/4PN2/PP3PPP/R1BQKB1R w KQ - 0 1"
           }
         ],

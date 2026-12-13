@@ -1594,7 +1594,7 @@
       }
       function fallbackResult(reason) {
         noteEngine('fallback', reason || engineError('worker', 'ricerca Stockfish fallita'));
-        try { return fallbackAnalyzeSync(fen, opts); }
+        try { return fallbackAnalyzeSync(fen, { multipv: opts.multipv, movetime: Math.min(opts.movetime||1000,1000), full:false }); } /* audit sera: mai freeze UI dopo timeout Max */
         catch (e) {
           return { bestmove: null, lines: [], engine: 'fallback',
                    error: String(e && e.message || e) };

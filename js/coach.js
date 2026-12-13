@@ -1555,6 +1555,7 @@
     var list = Array.isArray(moveAnalyses) ? moveAnalyses : [];
     var counts = graded.counts || {};
     var lessons = [];
+    if (!graded.significantMoves) return lessons; /* tutta teoria/saltata: niente 'partita pulita' */
 
     // Solo errori del GIOCATORE: quelli dell'avversario non sono lezioni.
     // Colore da argomento o da graded.playerColor (gradeGame lo espone);
@@ -1806,6 +1807,7 @@
      poche mosse significative. Non e' un rating ufficiale. */
   function estimateElo(accuracy, acpl, moves) {
     if (!isNum(accuracy)) return null;
+    if (isNum(moves) && moves < 15) return null; /* campione minuscolo: niente Elo da GM */
     var pts = [[30,600],[40,750],[50,900],[60,1100],[70,1300],[80,1550],
                [85,1750],[90,2000],[95,2300],[98,2600],[100,2850]];
     var acc = clamp(accuracy, 0, 100), elo = pts[pts.length-1][1];

@@ -364,14 +364,27 @@
     if (!Array.isArray(v)) return [];
     var out = [];
     for (var i = 0; i < v.length && out.length < MAX_MOVES; i++) {
-      if (isUci(v[i])) out.push(v[i]);
+      if (!isUci(v[i])) break; /* tronca: non ricucire una partita diversa */
+      out.push(v[i]);
     }
     return out;
   }
 
   function cleanFen(v) {
-    return (typeof v === 'string' && v.length <= 200 && FEN_RE.test(v.trim()))
-      ? v.trim() : null;
+    if (!(typeof v === 'string' && v.length <= 200 && FEN_RE.test(v.trim()))) return null;
+    var fen = v.trim(), rows = fen.split(' ')[0].split('/');
+    var wk = 0, bk = 0;
+    for (var i = 0; i < 8; i++) {
+      var sum = 0;
+      for (var j = 0; j < rows[i].length; j++) {
+        var ch = rows[i][j];
+        if (ch >= '1' && ch <= '8') sum += ch.charCodeAt(0) - 48;
+        else { sum++; if (ch === 'K') wk++; if (ch === 'k') bk++;
+          if ((ch === 'p' || ch === 'P') && (i === 0 || i === 7)) return null; }
+      }
+      if (sum !== 8) return null;
+    }
+    return (wk === 1 && bk === 1) ? fen : null;
   }
 
   function cleanColor(v) {
@@ -715,16 +728,21 @@
     raw.forEach(function (n) {
       if (!byId[n[0]]) byId[n[0]] = n;
     });
-    /* Validita': catena parent fino a radice senza cicli. */
+    /* Validita' catena parent fino a radice senza cicli, O(n) con
+       memoizzazione (prima O(n^2): backup grandi congelavano l'app). */
+    var chainMemo = Object.create(null);
     function chainOk(n) {
-      var seen = Object.create(null), cur = n, guard = 0;
-      while (cur && cur[1] !== -1 && guard++ <= raw.length + 1) {
-        if (seen[cur[0]]) return false;
-        seen[cur[0]] = true;
+      var path = [], seen = Object.create(null), cur = n, ok;
+      while (true) {
+        if (!cur) { ok = false; break; }
+        if (cur[1] === -1) { ok = true; break; }
+        if (chainMemo[cur[0]] !== undefined) { ok = chainMemo[cur[0]]; break; }
+        if (seen[cur[0]]) { ok = false; break; }
+        seen[cur[0]] = true; path.push(cur);
         cur = byId[cur[1]];
-        if (!cur) return false;
       }
-      return !!cur && cur[1] === -1;
+      path.forEach(function (x) { chainMemo[x[0]] = ok; });
+      return ok;
     }
     var valid = raw.filter(function (n) {
       return byId[n[0]] === n && chainOk(n);
@@ -733,11 +751,17 @@
     var roots = valid.filter(function (n) { return n[1] === -1; });
     if (!roots.length) return null;
     var rootId = roots[0][0];
+    var rootMemo = Object.create(null);
     valid = valid.filter(function (n) {
-      var cur = n, guard = 0;
-      while (cur && cur[1] !== -1 && guard++ <= valid.length + 1)
+      var path = [], cur = n, rid = null;
+      while (cur) {
+        if (rootMemo[cur[0]] !== undefined) { rid = rootMemo[cur[0]]; break; }
+        path.push(cur);
+        if (cur[1] === -1) { rid = cur[0]; break; }
         cur = byId[cur[1]];
-      return cur && cur[0] === rootId;
+      }
+      path.forEach(function (x) { rootMemo[x[0]] = rid; });
+      return rid === rootId;
     });
     var cursor = cleanNodeId(e.cursor);
     var validIds = Object.create(null);
@@ -2168,6 +2192,9 @@
     }
     state.games.push(g);
     if (state.games.length > MAX_GAMES) {
+      /* Sfratta le piu' vecchie per data, non per posizione: importare
+         una partita vecchia non deve cancellarne una recente. */
+      state.games.sort(function (a,b){ return heavyRecordTime('games',a)-heavyRecordTime('games',b); });
       state.games = state.games.slice(-MAX_GAMES);
     }
     if (!isPlainObject(state.stats)) state.stats = defaultState().stats;
@@ -2249,6 +2276,7 @@
     fresh.occurrences = 1;
     state.mistakes.push(fresh);
     if (state.mistakes.length > MAX_MISTAKES) {
+      state.mistakes.sort(function (a,b){ return heavyRecordTime('mistakes',a)-heavyRecordTime('mistakes',b); });
       state.mistakes = state.mistakes.slice(-MAX_MISTAKES);
     }
     return fresh;

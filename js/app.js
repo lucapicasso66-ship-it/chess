@@ -573,6 +573,7 @@ function toast(msg, ms) {
 var modalOnClose = null, modalPrevFocus = null;
 function modal(html, onClose) {
   var root = $('#modal-root');
+  if (modalOnClose) { var prev = modalOnClose; modalOnClose = null; try { prev(); } catch (e) {} } /* seconda modale: la prima si chiude risolta, mai orfana */
   modalPrevFocus = document.activeElement;
   modalOnClose = onClose || null;
   root.innerHTML = '<div class="modal-back"><div class="modal" role="dialog" aria-modal="true">' + html + '</div></div>';
@@ -588,7 +589,8 @@ function modal(html, onClose) {
         .filter(function (x) { return !x.disabled; });
       if (!f.length) return;
       var first = f[0], last = f[f.length - 1];
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      if (!box.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+      else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
       else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
     }
   });
@@ -1964,6 +1966,14 @@ function startSession(min) {
 function pickPuzzle() {
   var all = Array.isArray(CC.puzzles) ? CC.puzzles : [];
   if (!all.length) return null;
+  /* Ripasso scaduto prima di tutto: la coda review era scritta ma mai letta. */
+  var review = (state.puzzles && Array.isArray(state.puzzles.review)) ? state.puzzles.review : [];
+  var due = review.filter(function (r) { return isObj(r) && r.id != null && numOr(r.due, 0) <= now(); })
+    .sort(function (a, b) { return numOr(a.due,0) - numOr(b.due,0); });
+  for (var di = 0; di < due.length; di++) {
+    var hit = all.filter(function (p) { return String(p.id) === String(due[di].id); })[0];
+    if (hit) return hit;
+  }
   var rating = state.profile.puzzleRating || 1300;
   var seen = (state.puzzles && state.puzzles.seen) || {};
   var pool = all.filter(function (p) { return p && p.fen && Array.isArray(p.moves) && p.moves.length >= 2; });
@@ -2039,8 +2049,10 @@ function renderPuzzle(container, opts) {
       (line ? '<p class="small muted">Linea: ' + esc(line) + '</p>' : '') +
       (practice
         ? '<p class="small muted">Pratica libera: questo riprova non conta per tentativi e rating.</p>'
-        : '<p class="small muted">Nuovo rating puzzle: ' + Math.round(state.profile.puzzleRating) + '</p>'), solved ? 'good' : 'warn');
+        : '<p class="small muted">Il tuo nuovo rating: ' + Math.round(state.profile.puzzleRating) + '</p>'), solved ? 'good' : 'warn');
     feedback(solved ? 'good' : 'bad');
+    var hintB = $('#pz-hint', container), solB = $('#pz-solution', container);
+    if (hintB) hintB.disabled = true; if (solB) solB.disabled = true;
     var next = $('#pz-next', container); next.disabled = false;
     var nextClicked = false;
     next.onclick = function () {
@@ -2287,7 +2299,7 @@ function renderStrategy(container, item, opts) {
   if (chess) { var b = new Board($('#st-board', container), { chess: chess, orientation: chess.turn(), interactive: false }); onCleanup(function () { b.destroy(); }); }
   var answered = false;
   var optsEl = $('#st-opts', container);
-  (item.options || []).forEach(function (o, i) {
+  shuffledQuizOptions('strategy:' + item.id, item.options || []).forEach(function (o, i) {
     var btn = document.createElement('button'); btn.className = 'list-item'; btn.type = 'button';
     btn.innerHTML = '<span><span class="li-title">' + String.fromCharCode(65 + i) + '.</span> ' + esc(o.text) + (o.uci && chess ? ' <span class="muted">(' + esc(sanOfUci(item.fen, o.uci)) + ')</span>' : '') + '</span>';
     btn.onclick = function () {
@@ -3056,8 +3068,10 @@ function screenStudioPartita(view, arg) {
     var out = [];
     sans.forEach(function (san, i) {
       if (i % 2 === 0) out.push('<span class="num">' + (i / 2 + 1) + '.</span>');
+      var masked = guessMode && i >= ply; /* non rivelare risposte quiz */
       out.push('<button type="button" class="mv mv-btn' + (i === ply - 1 ? ' cur' : '') +
-        '" data-ply="' + (i + 1) + '">' + esc(san) + '</button>');
+        '" data-ply="' + (i + 1) + '"' + (masked ? ' disabled aria-label="Mossa da indovinare"' : '') + '>' +
+        (masked ? '•••' : esc(san)) + '</button>');
     });
     return out.join(' ');
   }
@@ -4087,7 +4101,17 @@ function fetchTextLimited(url, opts, maxChars) {
     if (!r.ok) throw new Error('Il sito ha risposto con errore ' + r.status + '. Riprova tra poco.');
     var len = Number(r.headers && r.headers.get ? r.headers.get('content-length') : 0);
     if (len && len > maxChars) throw new Error('Risposta del sito troppo grande: import rifiutato.');
-    return r.text();
+    if (!r.body || !r.body.getReader) return r.text();
+    var reader = r.body.getReader(), chunks = [], total = 0, decoder = new TextDecoder();
+    return (function pump() {
+      return reader.read().then(function (step) {
+        if (step.done) return chunks.join('') + decoder.decode();
+        total += step.value.byteLength;
+        if (total > maxChars) { try { reader.cancel(); } catch (e) {} throw new Error('Risposta del sito troppo grande: import rifiutato.'); }
+        chunks.push(decoder.decode(step.value, { stream: true }));
+        return pump();
+      });
+    })();
   }).then(function (text) {
     if (timer) clearTimeout(timer);
     if (String(text).length > maxChars) throw new Error('Risposta del sito troppo grande: import rifiutato.');
@@ -4952,6 +4976,9 @@ function screenLive(view, arg) {
     return true;
   }
   function applyState(m) {
+    /* Stato di una partita precedente (pre-rivincita) ritardato dal relay:
+       non deve resuscitare. Eccezione: sync iniziale senza mosse locali. */
+    if (m.gid && gid && m.gid !== gid && plyOf() > 0 && everConnected) return;
     var c = validateStateMoves(m);
     if (!c) { requestSync('bad-state'); return; }
     var theirPly = m.moves.length, myPly = plyOf(), mine = movesUci();
@@ -5339,24 +5366,25 @@ function screenLive(view, arg) {
       '<div class="controls"><button class="btn" id="live-draw"' +
       (over || !connected || offerBy === myColor ? ' disabled' : '') + '>½ Patta</button>' +
       '<button class="btn danger" id="live-resign"' +
-      (over ? ' disabled' : '') + '>🏳 Abbandona</button>' +
+      (over || !everConnected ? ' disabled' : '') + '>🏳 Abbandona</button>' +
       '<button class="btn" id="live-rematch"' +
       (over && connected ? '' : ' disabled title="Disponibile a partita finita e connessi"') + '>↻ Rivincita</button>' +
       '<button class="btn" id="live-leave">Esci</button></div>' +
       '<div class="move-list" id="live-moves"></div>' +
       '<div class="chat-log" id="live-chat">' + (chat.length ? chat.map(function (m) {
         return '<p><strong>' + esc(m.who) + ':</strong> ' + esc(m.text) + '</p>';
-      }).join('') : '<p class="muted">Chat della partita (solo tra voi due).</p>') + '</div>' +
+      }).join('') : '<p class="muted">Chat della partita (passa anche dal relay pubblico ntfy.sh, come le mosse).</p>') + '</div>' +
       '<div class="row"><input type="text" id="live-chat-in" maxlength="200" placeholder="Scrivi un messaggio…" style="flex:1">' +
       '<button class="btn" id="live-chat-send">Invia</button></div>';
     if (board) board.destroy();
     board = new Board($('#live-board', root), {
       chess: chess, orientation: myColor, movableColor: myColor,
       interactive: function () {
-        return !over && !pendingMove && chess.turn() === myColor;
+        return !over && everConnected && !pendingMove && chess.turn() === myColor;
       },
       onMove: function (from, to, promo) {
         /* Rivalidazione completa: la board può essere stale. */
+        if (!everConnected) { toast('Aspetta che l\'amico entri in stanza.'); return Promise.resolve(false); }
         if (over) { toast('Partita finita.'); return Promise.resolve(false); }
         if (pendingMove) { toast('Aspetta la conferma della mossa precedente.'); return Promise.resolve(false); }
         if (chess.turn() !== myColor) { toast('Non è il tuo turno.'); return Promise.resolve(false); }
@@ -7676,6 +7704,19 @@ function mountReview(rootEl, ctx) {
   var pendingJudge = null;
   var opponent = { kind: 'off', level: validMaiaElo(settings().maiaElo || settings().level || 1500), busy: false };
   var saveTimer = null, destroyed = false;
+  function flushPersist() {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    try {
+      Object.keys(notes).forEach(function (id) {
+        if (RT.nodes[id]) RT.extCall('setComment', [RT.nodes[id].extId, notes[id]]);
+      });
+      var extSer = RT.extCall('serialize');
+      localStorage.setItem(storageKey, JSON.stringify({
+        notes: notes, tree: RT.serializeShadow(),
+        ext: extSer === undefined ? null : extSer, at: now()
+      }));
+    } catch (e) {}
+  }
   function persist() {
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(function () {
@@ -7753,11 +7794,14 @@ function mountReview(rootEl, ctx) {
     movableColor: null, interactive: function () { return !opponent.busy; },
     onMove: function (from, to, promo) { return userPlay(from, to, promo); }
   });
+  function onPageHideFlush() { flushPersist(); }
+  window.addEventListener('pagehide', onPageHideFlush);
   onCleanup(function () {
     destroyed = true;
+    window.removeEventListener('pagehide', onPageHideFlush);
+    flushPersist(); /* note/varianti degli ultimi 350ms non si perdono */
     if (autoplayTimer) clearInterval(autoplayTimer);
     if (evalTimer) clearTimeout(evalTimer);
-    if (saveTimer) clearTimeout(saveTimer);
     board.destroy();
   });
   function currentFen() {
@@ -7802,6 +7846,7 @@ function mountReview(rootEl, ctx) {
     renderAll();
   }
   function userPlay(from, to, promo) {
+    if (opponent.busy) return Promise.resolve(false);
     stopAutoplay();
     var baseId = currentNodeId();
     var baseFen = currentFen();
@@ -8701,7 +8746,10 @@ function renderReport(view, game, moves, analyses, graded, evals, opts) {
     critEl.appendChild(b);
   });
   $('#an-retry', view).onclick = function () {
-    var mine = criticalIdx.filter(function (i) { return analyses[i].color === side; });
+    var mine = criticalIdx.filter(function (i) {
+      var k = analyses[i].classification && analyses[i].classification.key;
+      return analyses[i].color === side && k !== 'brillante' && k !== 'ottima' && k !== 'migliore';
+    });
     if (!mine.length) { toast('Nessun errore grave da riprovare in questa partita.'); return; }
     var queue = mine.slice(), qi = 0;
     (function step() {
@@ -8737,10 +8785,8 @@ function renderReport(view, game, moves, analyses, graded, evals, opts) {
   $('#an-share', view).onclick = function () {
     var text = '♟️ Scacchi Coach — Pagella\n' + names.w + ' ♔ vs ♚ ' + names.b +
       ' · ' + (game.result || '') + (eco ? '\n' + eco.code + ' ' + eco.name : '') +
-      '\n♔ ' + names.w + ': voto ' + Number(gradedW.grade).toFixed(1).replace('.', ',') +
-      ', accuracy ' + Math.round(gradedW.accuracy) + '%, Elo stimato ' + eloTxt(gradedW) +
-      '\n♚ ' + names.b + ': voto ' + Number(gradedB.grade).toFixed(1).replace('.', ',') +
-      ', accuracy ' + Math.round(gradedB.accuracy) + '%, Elo stimato ' + eloTxt(gradedB) +
+      '\n♔ ' + names.w + ': ' + (gradedW.significantMoves ? 'voto ' + Number(gradedW.grade).toFixed(1).replace('.', ',') + ', accuracy ' + Math.round(gradedW.accuracy) + '%, Elo stimato ' + eloTxt(gradedW) : 'voto non assegnato (solo teoria)') +
+      '\n♚ ' + names.b + ': ' + (gradedB.significantMoves ? 'voto ' + Number(gradedB.grade).toFixed(1).replace('.', ',') + ', accuracy ' + Math.round(gradedB.accuracy) + '%, Elo stimato ' + eloTxt(gradedB) : 'voto non assegnato (solo teoria)') +
       '\n(Elo stimato da una sola partita, non ufficiale)';
     shareText('Pagella Scacchi Coach', text);
   };
@@ -8946,7 +8992,7 @@ function screenProgressi(view, arg) {
     '<button class="btn" id="io-export-pgn">Esporta partite (PGN)</button><button class="btn" id="io-export-backup">Esporta backup</button></div>' +
     '<label class="field"><span>Ripristina backup (file JSON)</span><input type="file" id="io-backup-file" accept=".json,application/json"></label>' +
     '<p class="small muted" id="pg-storage-info"></p>' +
-    '<p class="small muted">Partite, progressi e analisi restano sul telefono. Fanno eccezione solo le funzioni online che avvii tu: import (username inviato a Chess.com/Lichess) e partita live (broker PeerJS e avversario vedono dati di connessione/IP). Il backup è l’unico modo per non perdere i progressi se cambi telefono.</p></div>' +
+    '<p class="small muted">Partite, progressi e analisi restano sul telefono. Fanno eccezione solo le funzioni online che avvii tu: import (username inviato a Chess.com/Lichess) e partita live (broker PeerJS, relay pubblico ntfy.sh e avversario vedono mosse, chat e dati di connessione/IP). Il backup è l’unico modo per non perdere i progressi se cambi telefono.</p></div>' +
     '<button class="list-item" id="pg-licenses"><span><span class="li-title">Licenze open source</span><br><span class="li-sub">Stockfish, chess.js, puzzle Lichess, PeerJS, Maia, ONNX Runtime</span></span><span>›</span></button>';
   var gamesEl = $('#pg-games', view);
   bindRecoveredBanner(view);

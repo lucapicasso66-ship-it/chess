@@ -284,8 +284,9 @@
             return out.buffer;
           }
           arm(); /* progresso: il timer di inattivita' riparte */
-          chunks.push(step.value);
           received += step.value.byteLength;
+          if (received > asset.bytes) { try { reader.cancel(); } catch(e){} throw new Error('Maia: download oltre dimensione attesa per '+asset.key); }
+          chunks.push(step.value);
           report(step.value.byteLength);
           return pump();
         });
@@ -575,7 +576,16 @@
     })]).then(function (r) {
       settled = true; if (timer) clearTimeout(timer); return r;
     }, function (e) {
-      settled = true; if (timer) clearTimeout(timer); throw e;
+      settled = true; if (timer) clearTimeout(timer);
+      /* Timeout: sessione/catena possono essere appese (sess.run zombie).
+         Reset, cosi' il retry ricrea la sessione invece di accodarsi. */
+      if (e && /Maia: (nessuna risposta|in attesa)/.test(String(e.message||e))) {
+        predictChain = Promise.resolve();
+        loadPromise = null;
+        if (session && session.release) { try { session.release(); } catch (e2) {} }
+        session = null; state.loaded = false; state.phase = 'error';
+      }
+      throw e;
     });
   }
 

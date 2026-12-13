@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+29eadc35ea69';
+var APP_VERSION = '1.0.0+54b83a19a5f5';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -292,7 +292,7 @@ self.addEventListener('fetch', function (event) {
      * chiave che la navigazione cache-first cerca per prima
      * (la richiesta può essere su '/' o su un percorso con query). */
     if (response && response.ok && response.type === 'basic' &&
-        (!isNavigation || isHtml(response))) {
+        (isNavigation ? isHtml(response) : !isHtml(response))) {
       var copy = response.clone();
       var indexCopy = isNavigation ? response.clone() : null;
       caches.open(CACHE).then(function (cache) {

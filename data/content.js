@@ -436,11 +436,11 @@
         { uci: "b2b4", text: "b4 — guadagno spazio sul lato di donna", correct: false, why: "b4 Cxb4 perde un pedone gratis: il cavallo che volevi tenere lontano cattura proprio il pedone che hai spinto." }
       ] },
     { id: "diagonale", title: "Apri la diagonale", fen: "r2q1rk1/bpp2pp1/p1npbn1p/4p3/4P3/2PP1N1P/PPBN1PP1/R1BQR1K1 b - - 3 11",
-      question: "Il tuo alfiere in a7 guarda lungo la diagonale a7-g1 verso il pedone f2, ma il pedone d6 gli chiude la strada. Come la apri?",
+      question: "Il tuo alfiere in a7 già preme su f2 lungo la diagonale a7-g1, ma il centro è chiuso e i pezzi sono passivi. Quale rottura centrale libera la posizione?",
       options: [
-        { uci: "d8e7", text: "De7 — collego le torri", correct: false, why: "De7 è giocabile ma lenta: il Bianco gioca Cf1 e d4 e consolida il centro, mentre la tua diagonale resta chiusa." },
-        { uci: "b7b5", text: "b5 — guadagno spazio sul lato di donna", correct: false, why: "b5 non tocca il centro e lascia il Bianco libero di giocare d4 per primo: la diagonale dell'alfiere a7 resta un binario morto." },
-        { uci: "d6d5", text: "d5 — rottura centrale, apro la diagonale", correct: true, why: "d5 fa tre cose insieme: attacca il pedone e4, apre la diagonale a7-g1 dell'alfiere verso f2 e libera i tuoi pezzi. Se il Bianco prende exd5, riprendi con la donna al centro e la pressione su f2 diventa reale." },
+        { uci: "d8e7", text: "De7 — collego le torri", correct: false, why: "De7 è giocabile ma lenta: il Bianco gioca Cf1 e d4 e consolida il centro, mentre tu resti passivo." },
+        { uci: "b7b5", text: "b5 — guadagno spazio sul lato di donna", correct: false, why: "b5 non tocca il centro e lascia il Bianco libero di giocare d4 per primo: l'alfiere a7 resta senza sostegno centrale." },
+        { uci: "d6d5", text: "d5 — rottura centrale", correct: true, why: "d5 fa tre cose insieme: attacca il pedone e4, dà sostegno centrale alla pressione dell'alfiere a7 su f2 e libera i tuoi pezzi. Se il Bianco prende exd5, riprendi con la donna al centro e la pressione su f2 diventa reale." },
         { uci: "c6d4", text: "Cd4 — cavallo centrale con minaccia", correct: false, why: "Cd4 cxd4 perde un pezzo per un pedone: il cavallo centrale senza sostegno è solo materiale regalato." }
       ] },
     { id: "scambio-favorevole", title: "Scambio favorevole: prima del tempo avversario", fen: "rnbqk2r/ppp1bppp/4pn2/6B1/3PN3/8/PPP2PPP/R2QKBNR w KQkq - 1 6",
