@@ -82,6 +82,23 @@
   var FETCH_IDLE_MS = 30000;   /* download appeso: abort dopo 30 s senza chunk */
   var PREDICT_IDLE_MS = 45000; /* predict appeso: reject dopo 45 s senza progresso */
   var memoryAssets = {}; /* fallback senza Cache Storage */
+  /* Generazione: incrementata a ogni reset post-timeout. Predict e
+     ensureSession catturano la generazione di partenza: un watchdog
+     vecchio non deve resettare la sessione nuova creata dal retry, e
+     una creazione zombie tardiva non deve sovrascrivere la sessione. */
+  var generation = 0;
+  var wasmPathsCache = null; /* blob URL ORT creati una volta sola */
+
+  /* Timeout per operazioni Cache Storage: se si appendono, il
+     download non deve restare pending per sempre. */
+  function withCacheTimeout(promise, ms, fallback) {
+    return Promise.race([
+      Promise.resolve(promise),
+      new Promise(function (resolve) {
+        setTimeout(function () { resolve(fallback); }, ms);
+      })
+    ]);
+  }
 
   function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }
   function isNum(x) { return typeof x === 'number' && isFinite(x); }
@@ -168,8 +185,14 @@
 
   function softmax(values) {
     var max = -Infinity;
-    for (var i = 0; i < values.length; i++)
+    for (var i = 0; i < values.length; i++) {
+      if (typeof values[i] !== 'number' || isNaN(values[i]) ||
+          values[i] === Infinity)
+        throw new Error('Maia: output non finito dal modello');
       if (values[i] > max) max = values[i];
+    }
+    if (!isFinite(max))
+      throw new Error('Maia: output non finito dal modello');
     var out = new Array(values.length);
     var sum = 0;
     for (var j = 0; j < values.length; j++) {
@@ -264,6 +287,10 @@
         throw new Error('Maia: download fallito (' + response.status +
           ') per ' + asset.key);
       if (!response.body || !response.body.getReader) {
+        var declared = response.headers && response.headers.get
+          ? Number(response.headers.get('content-length')) : NaN;
+        if (isFinite(declared) && declared > asset.bytes)
+          throw new Error('Maia: download oltre dimensione attesa per ' + asset.key);
         return response.arrayBuffer().then(function (buffer) {
           report(buffer.byteLength);
           return buffer;
@@ -342,9 +369,10 @@
       });
     }
     var cachePromise = cacheAvailable()
-      ? caches.open(CACHE_NAME).catch(function () { return null; })
+      ? withCacheTimeout(caches.open(CACHE_NAME), 15000, null)
+          .catch(function () { return null; })
       : Promise.resolve(null);
-    downloadPromise = cachePromise.then(function (cache) {
+    var myDownload = cachePromise.then(function (cache) {
       var chain = Promise.resolve();
       ASSETS.forEach(function (asset) {
         chain = chain.then(function () {
@@ -353,19 +381,23 @@
             return null;
           }
           var fromCache = cache
-            ? cache.match(assetRequest(asset)).catch(function () { return null; })
+            ? withCacheTimeout(cache.match(assetRequest(asset)), 15000, null)
+                .catch(function () { return null; })
             : Promise.resolve(null);
           return fromCache.then(function (hit) {
             function store(buffer) {
               memoryAssets[asset.key] = buffer;
               if (!cache) return null;
-              return cache.put(assetRequest(asset), new Response(buffer, {
-                headers: { 'Content-Type': asset.type,
-                  'Content-Length': String(buffer.byteLength) }
-              })).catch(function () { /* quota: resta in memoria */ });
+              return withCacheTimeout(cache.put(assetRequest(asset),
+                new Response(buffer, {
+                  headers: { 'Content-Type': asset.type,
+                    'Content-Length': String(buffer.byteLength) }
+                })), 30000, null).catch(function () { /* quota: resta in memoria */ });
             }
             if (!hit) return fetchAsset(asset, report).then(store);
-            return hit.arrayBuffer().then(function (buffer) {
+            return withCacheTimeout(hit.arrayBuffer(), 30000, null)
+              .then(function (buffer) {
+              if (!buffer) return fetchAsset(asset, report).then(store);
               if (buffer.byteLength !== asset.bytes)
                 return fetchAsset(asset, report).then(store);
               /* Cache hit: la sola dimensione non basta (entry
@@ -387,7 +419,7 @@
                   return fetchAsset(asset, report).then(store);
                 });
               });
-            });
+              });
           });
         });
       });
@@ -397,25 +429,32 @@
            memoria e non deve spacciarsi per offline. */
         if (!cache) return false;
         return Promise.all(ASSETS.map(function (asset) {
-          return cache.match(assetRequest(asset)).then(function (hit) {
-            return !!hit;
-          }, function () { return false; });
+          return withCacheTimeout(cache.match(assetRequest(asset)), 15000, null)
+            .then(function (hit) { return !!hit; },
+              function () { return false; });
         })).then(function (hits) { return hits.every(Boolean); });
       });
     }).then(function (cached) {
-      state.cached = cached;
-      state.progress = 1;
-      if (state.phase === 'downloading') state.phase = 'idle';
-      downloadPromise = null;
-      downloadListeners = [];
+      /* Solo se siamo ancora il download corrente: un reset puo'
+         averci sostituito mentre eravamo appesi. */
+      if (downloadPromise === myDownload) {
+        state.cached = cached;
+        state.progress = 1;
+        if (state.phase === 'downloading') state.phase = 'idle';
+        downloadPromise = null;
+        downloadListeners = [];
+      }
       return status();
     }).catch(function (err) {
-      state.phase = 'error';
-      state.error = String(err && err.message || err);
-      downloadPromise = null;
-      downloadListeners = [];
+      if (downloadPromise === myDownload) {
+        state.phase = 'error';
+        state.error = String(err && err.message || err);
+        downloadPromise = null;
+        downloadListeners = [];
+      }
       throw err;
     });
+    downloadPromise = myDownload;
     return downloadPromise;
   }
 
@@ -454,6 +493,7 @@
 
   function ensureSession(onProgress) {
     if (session) return Promise.resolve(session);
+    var gen = generation;
     if (loadPromise) {
       /* Caricamento gia' in corso: aggancia comunque onProgress al
          download sottostante, o il timer del chiamante scatta a vuoto. */
@@ -471,12 +511,17 @@
         ort.env.wasm.numThreads = 1;
         ort.env.wasm.proxy = false;
         if (typeof document !== 'undefined') {
-          ort.env.wasm.wasmPaths = {
-            mjs: URL.createObjectURL(new Blob([memoryAssets.ortMjs],
-              { type: 'text/javascript' })),
-            wasm: URL.createObjectURL(new Blob([memoryAssets.ortWasm],
-              { type: 'application/wasm' }))
-          };
+          /* Blob URL creati una volta sola: ricrearli a ogni sessione
+             copiava ~11 MB di WASM e perdeva gli URL vecchi. */
+          if (!wasmPathsCache) {
+            wasmPathsCache = {
+              mjs: URL.createObjectURL(new Blob([memoryAssets.ortMjs],
+                { type: 'text/javascript' })),
+              wasm: URL.createObjectURL(new Blob([memoryAssets.ortWasm],
+                { type: 'application/wasm' }))
+            };
+          }
+          ort.env.wasm.wasmPaths = wasmPathsCache;
         }
       }
       return ort.InferenceSession.create(memoryAssets.model, {
@@ -486,6 +531,12 @@
         graphOptimizationLevel: 'all'
       });
     }).then(function (created) {
+      if (gen !== generation) {
+        /* Reset mentre creavamo: questa sessione e' zombie, non deve
+           sovrascrivere quella del retry. */
+        if (created && created.release) { try { created.release(); } catch (e) {} }
+        throw new Error('Maia: caricamento annullato da un reset');
+      }
       session = created;
       state.loaded = true;
       state.phase = 'ready';
@@ -494,9 +545,11 @@
       loadPromise = null;
       return session;
     }).catch(function (err) {
-      state.phase = 'error';
-      state.error = String(err && err.message || err);
-      loadPromise = null;
+      if (gen === generation) {
+        state.phase = 'error';
+        state.error = String(err && err.message || err);
+        loadPromise = null;
+      }
       throw err;
     });
     return loadPromise;
@@ -540,6 +593,7 @@
     catch (e) { return Promise.reject(e); } /* mai throw sincrono */
     var idleMs = isNum(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs : PREDICT_IDLE_MS;
+    var gen = generation;
     var timer = null, rejectIdle = null, settled = false;
     function arm() {
       if (settled) return;
@@ -579,9 +633,16 @@
       settled = true; if (timer) clearTimeout(timer);
       /* Timeout: sessione/catena possono essere appese (sess.run zombie).
          Reset, cosi' il retry ricrea la sessione invece di accodarsi. */
-      if (e && /Maia: (nessuna risposta|in attesa)/.test(String(e.message||e))) {
+      if (e && /Maia: (nessuna risposta|in attesa)/.test(String(e.message||e)) &&
+          gen === generation) {
+        /* Solo il timeout della generazione corrente resetta: il
+           watchdog di un predict in coda di prima del reset non deve
+           uccidere la sessione nuova creata dal retry. */
+        generation++;
         predictChain = Promise.resolve();
         loadPromise = null;
+        downloadPromise = null;
+        downloadListeners = [];
         if (session && session.release) { try { session.release(); } catch (e2) {} }
         session = null; state.loaded = false; state.phase = 'error';
       }

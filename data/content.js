@@ -342,7 +342,7 @@
     { id: "semplifica-in-vantaggio", title: "Semplifica quando sei in vantaggio", fen: "3q1rk1/pp3ppp/8/8/8/2P5/PP3PPP/3QR1K1 w - - 0 1",
       question: "Sei in vantaggio di un pedone con donne e torri in campo. Qual è la strada più sicura verso la vittoria?",
       options: [
-        { uci: "d1d7", text: "Dd7 — attacco i pedoni neri", correct: false, why: "Dd7?? Dxd7: perdi la donna per la torre e la partita si ribalta. In vantaggio non serve attaccare i pedoni, serve togliere controgioco." },
+        { uci: "d1d7", text: "Dd7 — attacco i pedoni neri", correct: false, why: "Dd7?? Dxd7: perdi la donna gratis (la torre e1 non copre d7) e la partita si ribalta. In vantaggio non serve attaccare i pedoni, serve togliere controgioco." },
         { uci: "d1d8", text: "Dxd8 — cambio le donne e gioco il finale di torri", correct: true, why: "Il meccanismo è questo: dopo Dxd8 Txd8 resta un finale di torri con un pedone in più, senza scacchi perpetui né attacchi ai tuoi pedoni. Centralizzi il re, crei un pedone passato con c4-c5 sostenuto dalla torre e vinci con tecnica. Ogni cambio in vantaggio avvicina la vittoria." },
         { uci: "d1b3", text: "Db3 — pressione su b7 e f7", correct: false, why: "Db3 lascia la donna nera attiva: ...Dd2 attacca b2 e f2 e il controgioco ti costringe a difendere. Con un pedone in più, la donna avversaria è la fonte di tutti i rischi." },
         { uci: "c3c4", text: "c4 — creo subito un pedone passato", correct: false, why: "c4 è giocabile, ma la donna nera resta in campo con scacchi e attacchi ai pedoni: il pedone passato si crea dopo i cambi, quando nessuno può più disturbarti." }

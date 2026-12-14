@@ -215,7 +215,7 @@
               {
                 "uci": "f3f6",
                 "label": "Df6+",
-                "why": "Sacrificio di donna: dopo ...Cxf6 l'alfiere dà matto in e7, sostenuto dal cavallo g7."
+                "why": "Sacrificio di donna: dopo ...Cxf6 l'alfiere dà matto in e7, sostenuto dal cavallo d5."
               },
               {
                 "uci": "f3g3",
@@ -295,7 +295,7 @@
           "11": "d4! Il centro si apre mentre il Nero è ancora indietro nello sviluppo.",
           "13": "0-0: re al sicuro e torre pronta per la colonna e.",
           "15": "Db3 attacca f7 e b7 insieme: il Nero deve difendersi con precisione.",
-          "17": "e5! La spinta centrale scaccia il cavallo e apre la diagonale all'alfiere c1.",
+          "17": "e5! La spinta centrale scaccia la donna f6 e apre la diagonale all'alfiere c1.",
           "21": "Aa3! L'alfiere impedisce l'arrocco nero controllando la diagonale a3-f8.",
           "25": "Da4: la donna resta attiva e il Nero non riesce a mettere il re al sicuro.",
           "29": "Ce4: il cavallo entra al centro e minaccia Cf6+ e Cd6.",
@@ -695,7 +695,7 @@
           "32": "...Tfe8+ scacco sulla colonna e: il re bianco non può arroccare.",
           "34": "...Ae6!! La mossa immortale: la donna in b6 resta in presa, ma catturarla apre una valanga di scacchi.",
           "35": "Axb6: Byrne cattura la donna, quasi obbligato, e inizia la sequenza forzata.",
-          "36": "...Axc4+ scacco scoperto in arrivo: l'alfiere si sposta e la torre e8 dà scacco.",
+          "36": "...Axc4+ scacco diretto dell'alfiere sulla diagonale c4-f1: il re non può arroccare via.",
           "38": "...Ce2+ e ...Cxd4+: il cavallo raccoglie pezzi a ogni scacco.",
           "46": "...axb6: il Nero ha recuperato alfiere e pedoni; per la donna ha torre, due alfieri e iniziativa totale.",
           "52": "...Txa2: le torri nere invadono la seconda traversa.",
@@ -1107,7 +1107,7 @@
           {
             "heading": "Re davanti al pedone",
             "text": "Un re davanti al proprio pedone, con l'opposizione, vince quasi sempre: il re avversario viene spinto indietro e il pedone avanza alle sue spalle. Re dietro al pedone, invece, spesso è solo patta.",
-            "fen": "8/8/3k4/8/3K4/8/3P4/8 w - - 0 1"
+            "fen": "4k3/8/4K3/4P3/8/8/8/8 w - - 0 1"
           }
         ],
         "exercise": {
@@ -1131,7 +1131,7 @@
             }
           ],
           "correctUci": "h2h4",
-          "why": "h4! Con il doppio passo il quadrato si allarga e il re nero in c3 ne resta fuori: il pedone promuove senza aiuto."
+          "why": "h4! Con il doppio passo il quadrato si allarga e il re nero in b3 ne resta fuori: il pedone promuove senza aiuto."
         }
       },
       {
@@ -1377,7 +1377,7 @@
           },
           {
             "heading": "La rottura b5",
-            "text": "Dopo b4-b5, se il Nero prende cxb5 resta con il pedone d5 isolato; se lascia prendere bxc6 resta il pedone c6 arretrato sulla colonna aperta. In entrambi i casi il Bianco ha un bersaglio.",
+            "text": "Dopo b4-b5, se il Nero prende cxb5 la colonna c si apre e il pedone d5 resta un bersaglio da difendere (sostenuto solo da e6); se lascia prendere bxc6 resta il pedone c6 arretrato sulla colonna aperta. In entrambi i casi il Bianco ha un bersaglio.",
             "fen": "2r1k3/p4ppp/2p1p3/1P1p4/3P4/2P1P3/P4PPP/2R1K3 w - - 0 1"
           },
           {
@@ -1393,7 +1393,7 @@
             {
               "uci": "b2b4",
               "label": "b4",
-              "why": "Prepara b5: la rottura che crea la debolezza in c6 o lascia il pedone d5 isolato."
+              "why": "Prepara b5: la rottura che crea la debolezza in c6 o apre la colonna c contro d5."
             },
             {
               "uci": "a2a4",
@@ -1424,7 +1424,7 @@
           {
             "heading": "Il blocco",
             "text": "La casa davanti al pedone isolato è un avamposto perfetto: un cavallo lì lo blocca, non può essere scacciato dal pedone e domina il centro.",
-            "fen": "2r1k3/pp3ppp/8/8/3n4/8/PP3PPP/4K2R b K - 0 1"
+            "fen": "2r1k3/pp3ppp/8/3p4/3N4/8/PP3PPP/4K2R b K - 0 1"
           },
           {
             "heading": "Cambiare i pezzi",

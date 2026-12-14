@@ -674,7 +674,7 @@
       v: 2,
       version: 2,
       ms: clampInt(c.ms, 50, 30000, 300),
-      at: clampNum(c.at, 0, 4102444800000, Date.now()),
+      at: clampNum(c.at, 0, Date.now() + DAY, Date.now()),
       engine: cleanEngineName(c.engine),
       degraded: cleanBool(c.degraded,
         moves.some(function (m) { return m.degraded || m.skip; })),
@@ -809,7 +809,7 @@
     }
     return {
       v: 1,
-      updatedAt: clampNum(e.updatedAt, 0, 4102444800000, Date.now()),
+      updatedAt: clampNum(e.updatedAt, 0, Date.now() + DAY, Date.now()),
       hash: (cleanStr(e.hash, 64, '') || '')
         .replace(/[^A-Za-z0-9_-]/g, '') || null,
       cursor: cursor,
@@ -837,7 +837,7 @@
       (engineMax ? 'Stockfish 19 Max' : null);
     return {
       id: (cleanStr(g.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('game'),
-      date: clampNum(g.date, 0, 4102444800000, Date.now()),
+      date: clampNum(g.date, 0, Date.now() + DAY, Date.now()),
       playerColor: cleanColor(g.playerColor),
       level: cleanLevel(g.level),
       mode: cleanMode(g.mode),
@@ -894,9 +894,9 @@
       pgn: cleanStr(cg.pgn, MAX_PGN_CHARS, ''),
       movesUci: cleanUciList(cg.movesUci),
       clocks: clocks,
-      clockSavedAt: clampNum(cg.clockSavedAt, 0, 4102444800000, 0) || null,
+      clockSavedAt: clampNum(cg.clockSavedAt, 0, Date.now() + DAY, 0) || null,
       hintsUsed: clampInt(cg.hintsUsed, 0, 10000, 0),
-      startedAt: clampNum(cg.startedAt, 0, 4102444800000, Date.now()),
+      startedAt: clampNum(cg.startedAt, 0, Date.now() + DAY, Date.now()),
       orientation: cleanColor(cg.orientation || cg.playerColor),
       startFen: cleanFen(cg.startFen),
       fromFenStart: cleanFen(cg.fromFenStart),
@@ -929,14 +929,14 @@
       sanBest: (cleanStr(m.sanBest, 20) || '').replace(/[^a-zA-Z0-9+#=x-]/g, '') || null,
       theme: (cleanStr(m.theme, 60) || '').replace(/[^a-zA-Z0-9_-]/g, '') || null,
       explanation: (cleanStr(m.explanation, 2000) || '').replace(/[<>]/g, '') || null,
-      due: clampNum(m.due, 0, 4102444800000, now + INTERVALS[0] * DAY),
+      due: clampNum(m.due, 0, Date.now() + 365 * DAY, now + INTERVALS[0] * DAY),
       intervalDays: clampNum(m.intervalDays, 0, 365, INTERVALS[0]),
       reps: clampInt(m.reps, 0, 10000, 0),
       lapses: clampInt(m.lapses, 0, 10000, 0),
       occurrences: clampInt(m.occurrences, 1, 10000, 1),
-      createdAt: clampNum(m.createdAt, 0, 4102444800000, now),
-      lastSeenAt: clampNum(m.lastSeenAt, 0, 4102444800000, null),
-      lastReviewedAt: clampNum(m.lastReviewedAt, 0, 4102444800000, null)
+      createdAt: clampNum(m.createdAt, 0, Date.now() + DAY, now),
+      lastSeenAt: clampNum(m.lastSeenAt, 0, Date.now() + DAY, null),
+      lastReviewedAt: clampNum(m.lastReviewedAt, 0, Date.now() + DAY, null)
     };
   }
 
@@ -995,7 +995,7 @@
       startFen: cleanFen(s.startFen),
       pgn: pgn,
       movesUci: movesUci,
-      createdAt: clampNum(s.createdAt, 0, 4102444800000, Date.now())
+      createdAt: clampNum(s.createdAt, 0, Date.now() + DAY, Date.now())
     };
   }
 
@@ -1010,7 +1010,7 @@
       title: cleanTitle(p.title, 200) || 'Puzzle personale',
       fen: fen,
       moves: moves,
-      createdAt: clampNum(p.createdAt, 0, 4102444800000, Date.now())
+      createdAt: clampNum(p.createdAt, 0, Date.now() + DAY, Date.now())
     };
   }
 
@@ -1037,8 +1037,8 @@
       offerBy: (g.offerBy === 'w' || g.offerBy === 'b') ? g.offerBy : null,
       drawAgreed: cleanBool(g.drawAgreed, false),
       resigned: (g.resigned === 'w' || g.resigned === 'b') ? g.resigned : null,
-      createdAt: clampNum(g.createdAt, 0, 4102444800000, Date.now()),
-      updatedAt: clampNum(g.updatedAt, 0, 4102444800000, Date.now())
+      createdAt: clampNum(g.createdAt, 0, Date.now() + DAY, Date.now()),
+      updatedAt: clampNum(g.updatedAt, 0, Date.now() + DAY, Date.now())
     };
   }
 
@@ -1215,12 +1215,12 @@
       seenKeys.slice(-MAX_SEEN).forEach(function (k) {
         var v = puzzles.seen[k];
         if (typeof v === 'number' && isFinite(v)) {
-          seen[k] = { at: clampNum(v, 0, 4102444800000, 0), success: false, hints: 0 };
+          seen[k] = { at: clampNum(v, 0, Date.now() + DAY, 0), success: false, hints: 0 };
           return;
         }
         if (!isPlainObject(v)) return;
         seen[k] = {
-          at: clampNum(v.at, 0, 4102444800000, 0),
+          at: clampNum(v.at, 0, Date.now() + DAY, 0),
           success: cleanBool(v.success, false),
           hints: clampInt(v.hints, 0, 10, 0)
         };
@@ -1248,7 +1248,7 @@
             .slice(0, 10)
             .map(function (t) { return t.slice(0, 60).replace(/[^a-zA-Z0-9_-]/g, ''); })
             .filter(Boolean),
-          due: clampNum(r.due, 0, 4102444800000, Date.now() + DAY),
+          due: clampNum(r.due, 0, Date.now() + 365 * DAY, Date.now() + DAY),
           intervalDays: clampNum(r.intervalDays, 0, 365, 1)
         };
         var key = id !== null ? 'id:' + id : 'fen:' + fen;
@@ -1322,7 +1322,7 @@
         seen: seen
       },
       openings: { progress: cleanNumMap(openings.progress, 0, 1000000, 1000) },
-      endgames: { done: cleanNumMap(endgames.done, 0, 4102444800000, 1000) },
+      endgames: { done: cleanNumMap(endgames.done, 0, Date.now() + DAY, 1000) },
       mistakes: cleanCollection(src.mistakes, 'mistakes', MAX_MISTAKES,
         sanitizeMistake),
       studyProgress: sanitizeStudyProgress(src.studyProgress),
@@ -1343,8 +1343,8 @@
         errors: clampInt(stats.errors, 0, 1000000, 0),
         accuracySum: clampNum(stats.accuracySum, 0, 100000000, 0),
         accuracyCount: clampInt(stats.accuracyCount, 0, 1000000, 0),
-        lastBackupAt: clampNum(stats.lastBackupAt, 0, 4102444800000, null),
-        createdAt: clampNum(stats.createdAt, 0, 4102444800000, d.stats.createdAt)
+        lastBackupAt: clampNum(stats.lastBackupAt, 0, Date.now() + DAY, null),
+        createdAt: clampNum(stats.createdAt, 0, Date.now() + DAY, d.stats.createdAt)
       }
     };
   }
@@ -1944,23 +1944,32 @@
               dropped.droppedSeenReview += trimmed.puzzles.review.length;
             }
           }
+          /* Tieni i record piu' recenti per tempo, non la coda
+             posizionale: friendGames sono ordinate decrescenti e
+             slice(-cap) teneva le piu' vecchie scartando le attive. */
+          function keepRecent(arr, field, cap) {
+            if (cap === 0) return [];
+            if (arr.length <= cap) return arr;
+            return arr.slice().sort(function (x, y) {
+              return heavyRecordTime(field, y) - heavyRecordTime(field, x);
+            }).slice(0, cap);
+          }
           if (Array.isArray(trimmed.games)) {
-            trimmed.games = trimmed.games.slice(-a.games || undefined);
-            if (a.games === 0) trimmed.games = [];
+            trimmed.games = keepRecent(trimmed.games, 'games', a.games);
           }
           if (Array.isArray(trimmed.mistakes)) {
-            trimmed.mistakes = a.mistakes === 0 ? [] : trimmed.mistakes.slice(-a.mistakes);
+            trimmed.mistakes = keepRecent(trimmed.mistakes, 'mistakes', a.mistakes);
           }
           if (trimmed.puzzles && isPlainObject(trimmed.puzzles)) {
             if (!a.seen) trimmed.puzzles.seen = {};
             if (!a.review) trimmed.puzzles.review = [];
           }
           if (Array.isArray(trimmed.studies)) {
-            trimmed.studies = a.studies === 0 ? [] : trimmed.studies.slice(-a.studies);
+            trimmed.studies = keepRecent(trimmed.studies, 'studies', a.studies);
           }
           if (Array.isArray(trimmed.personalPuzzles)) {
-            trimmed.personalPuzzles = a.personalPuzzles === 0 ? []
-              : trimmed.personalPuzzles.slice(-a.personalPuzzles);
+            trimmed.personalPuzzles =
+              keepRecent(trimmed.personalPuzzles, 'personalPuzzles', a.personalPuzzles);
           }
           if (a.stripCache !== false && Array.isArray(trimmed.games)) {
             dropped.droppedExplorations = trimmed.games.filter(function (g) {
@@ -1977,8 +1986,8 @@
             });
           }
           if (Array.isArray(trimmed.friendGames)) {
-            trimmed.friendGames = a.friendGames === 0 ? []
-              : trimmed.friendGames.slice(-a.friendGames);
+            trimmed.friendGames =
+              keepRecent(trimmed.friendGames, 'friendGames', a.friendGames);
           }
           storageSet(serialize(trimmed));
           // Allinea la memoria a ciò che è davvero su disco.
@@ -2058,6 +2067,20 @@
     try {
       storageRemove();
       storageRemove(CORRUPT_KEY); // azzeramento esplicito: via anche il backup corrotto
+      /* Azzera tutto = tutto: note/varianti revisione (cc-review-*) e
+         nome live non devono sopravvivere al reset. */
+      try {
+        if (backend) {
+          var extraKeys = [];
+          for (var ki = 0; ki < backend.length; ki++) {
+            var kk = backend.key(ki);
+            if (kk && (kk.indexOf('cc-review-') === 0 ||
+                kk === 'scacchi-coach-live-name' ||
+                kk === 'scacchi-coach-live-guest-id')) extraKeys.push(kk);
+          }
+          extraKeys.forEach(function (k) { backend.removeItem(k); });
+        }
+      } catch (e) { /* best effort */ }
       recoveredFlag = false;
       lastSaveInfo = null;
       lastHeavySig = null;

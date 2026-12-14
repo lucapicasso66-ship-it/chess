@@ -973,8 +973,10 @@
     /* b64ToBlob valida magic \0asm, decodifica e dimensione: una
        copia troncata in cache fallisce qui, non in handshake muto. */
     var wasmUrl = URL.createObjectURL(b64ToBlob(b64, 'application/wasm'));
-    return { worker: new Worker(SF_JS_URL + '#' +
-                      encodeURIComponent(wasmUrl)), blobs: [wasmUrl] };
+    try {
+      return { worker: new Worker(SF_JS_URL + '#' +
+                        encodeURIComponent(wasmUrl)), blobs: [wasmUrl] };
+    } catch (e) { try { URL.revokeObjectURL(wasmUrl); } catch (e2) {} throw e; }
   }
 
   function createEmbeddedWorker() {
@@ -983,8 +985,15 @@
       b64ToBlob(root.__SF_WASM_B64, 'application/wasm'));
     var jsUrl = URL.createObjectURL(
       new Blob([root.__SF_JS_SRC], { type: 'text/javascript' }));
-    return { worker: new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl)),
-             blobs: [wasmUrl, jsUrl] };
+    try {
+      return { worker: new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl)),
+               blobs: [wasmUrl, jsUrl] };
+    } catch (e) {
+      [wasmUrl, jsUrl].forEach(function (u) {
+        try { URL.revokeObjectURL(u); } catch (e2) {}
+      });
+      throw e;
+    }
   }
 
   async function createWorker() {
@@ -1085,8 +1094,15 @@
       new Blob([parts[1]], { type: 'application/wasm' }));
     var jsUrl = URL.createObjectURL(
       new Blob([parts[0]], { type: 'text/javascript' }));
-    return { worker: new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl)),
-             blobs: [wasmUrl, jsUrl] };
+    try {
+      return { worker: new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl)),
+               blobs: [wasmUrl, jsUrl] };
+    } catch (e) {
+      [wasmUrl, jsUrl].forEach(function (u) {
+        try { URL.revokeObjectURL(u); } catch (e2) {}
+      });
+      throw e;
+    }
   }
 
   function canBypassCache() {
@@ -1724,12 +1740,13 @@
   var queueChain = Promise.resolve();
   var generation = 0;
   var activeOp = null; /* operazione in esecuzione (per l'abort) */
+  var pendingOps = []; /* ctx in coda: stop() li chiude subito */
 
   /* Uccide worker/init/search dell'operazione corrente: nessuna
      ricerca zombie deve tenere occupata la coda o rispondere per
      una posizione vecchia. initGen++ invalida handshake/fetch in
      corso (i loro catch vedono gen cambiata e non toccano stato). */
-  function abortCurrentOperation(reason) {
+  function abortCurrentOperation(reason, callerDeadline) {
     initGen++;
     var search = currentSearch;
     currentSearch = null;
@@ -1738,7 +1755,10 @@
     else if (search) search.fail(reason);
     engineMode = null;
     initPromise = null;
-    failures = Math.min(failures + 1, 2);
+    /* Deadline esplicita del chiamante (es. anti-blunder 6 s durante
+       compilazione WASM lenta): il motore puo' essere sano, non
+       contarla come guasto o due abort UI buttano in fallback sticky. */
+    if (!callerDeadline) failures = Math.min(failures + 1, 2);
     noteEngine('fallback', reason, 'timeout');
   }
 
@@ -1751,7 +1771,7 @@
          Promise interna (fetch/handshake zombie) si chiude dopo.
      timeoutValue: valore o funzione che lo produce (fallback
      sincrono breve, cosi' bot/Max hanno sempre una mossa legale). */
-  function enqueue(fn, cancelledValue, deadlineMs, timeoutValue) {
+  function enqueue(fn, cancelledValue, deadlineMs, timeoutValue, callerDeadline) {
     var gen = generation;
     var ctx = {
       gen: gen,
@@ -1767,8 +1787,12 @@
       settled = true;
       if (timer) clearTimeout(timer);
       if (activeOp === ctx) activeOp = null;
+      var pi = pendingOps.indexOf(ctx);
+      if (pi >= 0) pendingOps.splice(pi, 1);
       resolveOuter(value);
     }
+    ctx.cancelQueued = function () { settle(cancelledValue); };
+    pendingOps.push(ctx);
     function timeoutResult() {
       try {
         return typeof timeoutValue === 'function'
@@ -1787,7 +1811,7 @@
       /* Prima la risposta alla UI, poi la pulizia: un eventuale
          fallback sincrono nel valore di timeout e' breve/budgetato. */
       settle(timeoutResult());
-      if (wasActive) abortCurrentOperation(reason);
+      if (wasActive) abortCurrentOperation(reason, callerDeadline);
     }, deadlineMs || 12000);
     function run() {
       if (settled || ctx.aborted) return;
@@ -1918,7 +1942,7 @@
           return { bestmove: null, lines: [], engine: 'fallback',
                    timeout: true, error: String(e && e.message || e) };
         }
-      });
+      }, !!o.deadlineMs);
   }
 
   /* ================================================================
@@ -2527,8 +2551,17 @@
   /* ================================================================
    * stop / terminate
    * ================================================================ */
+  function cancelQueuedOps() {
+    /* Chiude subito le richieste in coda (non quella attiva): prima
+       si chiudevano solo quando la catena le raggiungeva, cioe' dopo
+       la fine dell'operazione attiva anche se appesa. */
+    pendingOps.slice().forEach(function (ctx) {
+      if (ctx !== activeOp && ctx.cancelQueued) ctx.cancelQueued();
+    });
+  }
   function stop() {
     generation++; /* annulla le richieste ancora in coda */
+    cancelQueuedOps();
     if (currentSearch) currentSearch.stopped = true;
     if (worker && currentSearch) {
       try { worker.postMessage('stop'); } catch (e) { /* ignora */ }
@@ -2537,6 +2570,7 @@
 
   function terminate() {
     generation++;
+    cancelQueuedOps();
     initGen++; /* un handshake in corso si chiude su 'fallback'
                   senza sovrascrivere questo reset */
     var search = currentSearch;
@@ -2561,6 +2595,7 @@
      al riavvio asset e WASM arrivano freschi dalla rete. */
   async function repairStockfish() {
     generation++;
+    cancelQueuedOps();
     initGen++;
     var search = currentSearch;
     currentSearch = null;

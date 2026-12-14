@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+2fd2a187b845';
+var APP_VERSION = '1.0.0+078006c70c8a';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -60,8 +60,7 @@ var PRECACHE = [
   './vendor/peerjs.min.js',
   './vendor/stockfish-19-lite-single.js',
   './manifest.webmanifest',
-  './icons/icon.svg',
-  './LICENSES.txt'
+  './icons/icon.svg'
 ];
 
 /* Risorse che esistono solo in UNA delle due distribuzioni, quindi
@@ -76,7 +75,10 @@ var PRECACHE_OPTIONAL = [
   './vendor/stockfish-19-lite-single.wasm',
   './vendor/stockfish-19-lite-single.wasm.b64.txt',
   './icons/icon-192.png',
-  './icons/icon-512.png'
+  './icons/icon-512.png',
+  /* Non critico per l'offline: un publish parziale senza LICENSES
+     non deve far fallire l'installazione intera. */
+  './LICENSES.txt'
 ];
 
 function iconResponse(name) {
@@ -185,10 +187,18 @@ self.addEventListener('install', function (event) {
         catch (e) { return url; }
       };
       return cache.addAll(PRECACHE.map(fresh)).then(function () {
+        var onPages = Object.keys(ICON_B64).length > 0;
         var jobs = PRECACHE_OPTIONAL.filter(function (url) {
           /* Icone da ICON_B64: niente race con cache.add 404/HTML. */
-          return !(Object.keys(ICON_B64).length &&
-            url.indexOf('./icons/') === 0);
+          if (onPages && url.indexOf('./icons/') === 0) return false;
+          /* Solo la forma WASM di questa distribuzione: l'altra e'
+             un 404 garantito a ogni install/aggiornamento. */
+          if (onPages && url === './vendor/stockfish-19-lite-single.wasm')
+            return false;
+          if (!onPages &&
+              url === './vendor/stockfish-19-lite-single.wasm.b64.txt')
+            return false;
+          return true;
         }).map(function (url) {
           return cache.add(fresh(url)).catch(function () { /* assente in
             questa distribuzione: ok, vedi commento sopra */ });
@@ -344,7 +354,21 @@ self.addEventListener('fetch', function (event) {
               cacheWriteDone();
               return response;
             }
-            return putInCache(response, true);
+            /* Anti captive-portal vero: un portale e' HTML 200 come
+               l'app. Cacha solo se il body contiene il marker
+               dell'app; altrimenti servi senza cachare, cosi' la
+               prossima navigazione riprova la rete vera. */
+            return response.clone().text().then(function (body) {
+              if (body.indexOf('Scacchi Coach') < 0 &&
+                  body.indexOf('js/app.js') < 0) {
+                cacheWriteDone();
+                return response;
+              }
+              return putInCache(response, true);
+            }).catch(function () {
+              cacheWriteDone();
+              return response;
+            });
           }).catch(function () {
             cacheWriteDone();
             return offlineFallback().then(function (fallback) {
