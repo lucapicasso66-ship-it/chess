@@ -327,8 +327,8 @@
       question: "Il pedone d4 sostiene la casa e5 e nessun pedone nero può cacciarne un pezzo. Come la sfrutti?",
       options: [
         { uci: "f3e5", text: "Ce5 — cavallo in avamposto al centro", correct: true, why: "e5 è un avamposto perfetto: sostenuto dal pedone d4, nessun pedone nero lo attacca, e il cavallo irradia su c6, d7, f7 e g6. Se il Nero lo scambia, dxe5 apre il centro a tuo favore." },
-        { uci: "c1g5", text: "Ag5 — inchiodo il cavallo f6", correct: false, why: "Ag5 è giocabile, ma ...Axc3 bxc3 ti lascia i pedoni doppiati e l'inchiodatura non crea minacce: hai ignorato la casa forte e5." },
-        { uci: "a2a3", text: "a3 — caccio l'alfiere b4", correct: false, why: "a3 Axc3 bxc3: hai perso un tempo per farti doppiare i pedoni. L'alfiere b4 non minacciava nulla, la casa e5 sì che andava occupata." },
+        { uci: "c1g5", text: "Ag5 — inchiodo il cavallo f6", correct: false, why: "Ag5 è giocabile, ma ...Axc3 bxc3 ti lascia un pedone debole in c3, senza difensori, e l'inchiodatura non crea minacce: hai ignorato la casa forte e5." },
+        { uci: "a2a3", text: "a3 — caccio l'alfiere b4", correct: false, why: "a3 Axc3 bxc3: hai perso un tempo per restare con un pedone debole in c3, senza difensori. L'alfiere b4 non minacciava nulla, la casa e5 sì che andava occupata." },
         { uci: "e2c2", text: "Dc2 — preparo l'attacco su h7", correct: false, why: "Dc2 è lenta e senza l'alfiere sulla diagonale è una minaccia vuota: il Nero gioca ...Tc8 e ...Cd5 e si libera. Prima occupa l'avamposto, poi pensa all'attacco." }
       ] },
     { id: "base-catena", title: "Attacca la base della catena", fen: "r1bq1rk1/pppn2bp/3p2p1/3Ppn2/PPP1N3/B4N2/4BPPP/R2Q1RK1 w - - 1 13",
@@ -372,12 +372,12 @@
         { uci: "c2c4", text: "c4 — attacco l'isolato alla base", correct: true, why: "Contro il pedone isolato la ricetta è blocca, attacca, scambia: c4 lo colpisce subito. Se prende dxc4, riprendi con l'alfiere e le diagonali si aprono per i tuoi alfieri; se tiene, i suoi pezzi restano passivi a difenderlo." }
       ] },
     { id: "coppia-alfieri", title: "Apri la posizione per gli alfieri", fen: "2r2rk1/pbqn1ppp/1p2pn2/6B1/3P4/2PB1N2/P3QPPP/2R2RK1 w - - 1 15",
-      question: "Hai la coppia degli alfieri contro alfiere e cavallo. Di cosa hanno bisogno i tuoi alfieri?",
+      question: "Hai la coppia degli alfieri contro l'alfiere b7 e due cavalli. Il centro è ancora chiuso dai pedoni d4 ed e6 e la casa d5 è vuota: come prepari l'apertura senza regalare il pedone centrale?",
       options: [
-        { uci: "d4d5", text: "d5 — spingo il pedone centrale", correct: false, why: "d5 Cxd5 perde il pedone centrale e chiude le diagonali: hai regalato materiale e soffocato i tuoi stessi alfieri." },
-        { uci: "g5f6", text: "Axf6 — scambio l'alfiere col cavallo", correct: false, why: "Axf6 Cxf6 è giocabile ma rinunciataria: cedi metà della coppia degli alfieri, il tuo vantaggio strutturale, senza ottenere nulla in cambio. Con c4 invece apri la posizione e gli alfieri restano entrambi." },
-        { uci: "c3c4", text: "c4 — apro il centro e le diagonali", correct: true, why: "La coppia degli alfieri vale di più a posizione aperta: c4 sfida il pedone d5 e apre le diagonali. Se il Nero prende dxc4, riprendi con l'alfiere e i due alfieri dominano il centro; se tiene, la tensione lo paralizza." },
-        { uci: "e2d2", text: "Dd2 — mossa d'attesa", correct: false, why: "Dd2 è passiva e permette ...Ce4 con tempo: aspettare lascia al Nero il tempo di chiudere la posizione e neutralizzare gli alfieri. La rottura va fatta subito." }
+        { uci: "d4d5", text: "d5 — spingo il pedone centrale", correct: false, why: "d5 viene catturato dall'alfiere b7, dal pedone e6 o dal cavallo f6, e non hai nessuna ricattura: perdi il pedone centrale senza aprire le diagonali. La rottura va preparata." },
+        { uci: "g5f6", text: "Axf6 — scambio l'alfiere col cavallo", correct: false, why: "Axf6 Cxf6 (o gxf6) è giocabile ma rinunciataria: cedi metà della coppia degli alfieri, il tuo vantaggio strutturale, senza ottenere nulla in cambio. Con c4 invece prepari la rottura e gli alfieri restano entrambi." },
+        { uci: "c3c4", text: "c4 — controllo d5 e preparo la rottura", correct: true, why: "La coppia degli alfieri vale di più a posizione aperta, ma d5 va preparata: c4 controlla d5 e sostiene la futura spinta d5, che aprirebbe il centro e le diagonali. Se il Nero cattura con Dxc4, riprendi Axc4 e resti con entrambi gli alfieri; se gioca ...b5, cxb5 apre la colonna c e la diagonale dell'alfiere d3." },
+        { uci: "e2d2", text: "Dd2 — mossa d'attesa", correct: false, why: "Dd2 è passiva e permette ...Ce4 con tempo, attaccando donna e alfiere g5: aspettare lascia al Nero il tempo di consolidarsi e neutralizzare gli alfieri. La rottura va preparata subito con c4." }
       ] },
     { id: "re-attivo-finale", title: "Re attivo nel finale", fen: "5k2/pp3ppp/8/8/8/PP6/5PPP/2K5 w - - 0 1",
       question: "Finale di pedoni a materiale pari: il re è un pezzo da combattimento. Dove lo porti?",

@@ -242,16 +242,22 @@
     if (Object.keys(memoryAssets).length === ASSETS.length)
       return Promise.resolve(true);
     if (!cacheAvailable()) return Promise.resolve(false);
-    return caches.open(CACHE_NAME).then(function (cache) {
-      return Promise.all(ASSETS.map(function (asset) {
-        return cache.match(assetRequest(asset)).then(function (hit) {
-          return !!hit;
-        }, function () { return false; });
-      }));
-    }).then(function (hits) {
-      state.cached = hits.every(Boolean);
-      return state.cached;
-    }).catch(function () { return false; });
+    /* Stessi timeout di download(): una Cache Storage appesa non
+       deve lasciare isCached() pending per sempre (open/match
+       scaduti = non in cache, false onesto). */
+    return withCacheTimeout(caches.open(CACHE_NAME), 15000, null)
+      .then(function (cache) {
+        if (!cache) return [false];
+        return Promise.all(ASSETS.map(function (asset) {
+          return withCacheTimeout(cache.match(assetRequest(asset)),
+            15000, null).then(function (hit) {
+            return !!hit;
+          }, function () { return false; });
+        }));
+      }).then(function (hits) {
+        state.cached = hits.every(Boolean);
+        return state.cached;
+      }).catch(function () { return false; });
   }
 
   function sha256Hex(buffer) {

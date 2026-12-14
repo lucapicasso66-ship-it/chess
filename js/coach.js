@@ -1264,10 +1264,9 @@
     if (fenAfterPlayed && !playedIsBest && (wpLoss === null || wpLoss >= 5)) {
       var hang = bestHangingCapture(fenAfterPlayed, color);
       if (hang && hang.net >= 100 && (wpLoss === null || wpLoss >= 5 || hang.net >= 300)) {
-        var what = hang.net >= 800 ? 'perdi la donna'
-          : hang.net >= 450 ? 'perdi la torre'
-          : hang.net >= 250 ? 'perdi un pezzo'
-          : 'perdi materiale';
+        // L'etichetta nomina il pezzo catturato, non il netto SEE:
+        // il netto puo' includere seguiti e non coincide col pezzo perso.
+        var what = 'perdi ' + PIECE_IT[hang.capturedType];
         return result('pezzo-in-presa', 'Pezzo in presa',
           prefix + PIECE_IT_CAP[hang.capturedType] + ' in ' + hang.capturedSq +
           ' resta in presa: l\'avversario puo\' giocare ' + hang.san + ' e ' + what +
@@ -1306,9 +1305,13 @@
         : pinByMovedPiece(fenAfterBest, bestTo, color, deltaBestEarly);
       if (pin && (pin.absolute || pin.pinned.value >= 300)) {
         var pinBody = bestPrefix +
-          PIECE_IT[pin.pinned.type] + ' in ' + pin.pinned.square + ' resta inchiodato' +
+          PIECE_IT[pin.pinned.type] + ' in ' + pin.pinned.square + ' resta ' +
+          ((pin.pinned.type === 'r' || pin.pinned.type === 'q')
+            ? 'inchiodata' : 'inchiodato') +
           (pin.absolute
-            ? ': dietro c\'e\' il re, quindi non puo\' muoversi.'
+            ? ': dietro c\'e\' il re, quindi non puo\' abbandonare la linea ' +
+              'dell\'inchiodatura; al massimo puo\' spostarsi lungo di essa ' +
+              'o catturare il pezzo inchiodante.'
             : ': dietro c\'e\' ' + PIECE_IT[pin.behind.type] + ' in ' + pin.behind.square + '.');
         return result('inchiodatura', playedIsBest ? 'Inchiodatura' : 'Inchiodatura mancata', pinBody);
       }
@@ -1413,12 +1416,26 @@
           if (pcAhead && ((color === 'w' && rr <= seventhRank) ||
               (color === 'b' && rr >= seventhRank))) pathToSeventhClear = false;
         }
+        // "Preme sui pezzi" solo se il primo pezzo in linea sulla
+        // colonna (in una delle due direzioni) e' avversario.
+        var pressesEnemy = false;
+        [1, -1].forEach(function (step) {
+          for (var r2 = rookRank + step; r2 >= 1 && r2 <= 8; r2 += step) {
+            var pcLine = bMap2.map[file + r2];
+            if (pcLine) {
+              if (pcLine.color !== color) pressesEnemy = true;
+              break;
+            }
+          }
+        });
         if (ownPawns === 0 && !blockedByOwn) {
           return result('colonna-aperta', enemyPawns === 0 ? 'Colonna aperta' : 'Colonna semiaperta',
             bestPrefix +
             'la torre occupa la colonna ' + file +
             (enemyPawns === 0 ? ', completamente aperta' : ', senza pedoni tuoi davanti') +
-            ': da li\' preme sui pezzi avversari' +
+            (pressesEnemy
+              ? ': da li\' preme sui pezzi avversari'
+              : ': da li\' controlla la colonna') +
             (pathToSeventhClear && rookRank !== seventhRank
               ? ' e puo\' entrare in ' + (color === 'w' ? 'settima' : 'seconda') + ' traversa.'
               : '.') + pvCostNote);
@@ -1436,12 +1453,17 @@
     if (bestRes && (bestRes.move.piece === 'n' || bestRes.move.piece === 'b')) {
       var fromRank = bestUci[1];
       if ((color === 'w' && fromRank === '1') || (color === 'b' && fromRank === '8')) {
-        // "Prepara l'arrocco" solo se l'arrocco e' ancora possibile e il
+        // "Prepara l'arrocco" solo se resta il diritto del lato del
+        // pezzo sviluppato (b/c = lato di donna, f/g = lato di re) e il
         // re non e' gia' arroccato (es. re in g1/g8 o c1/c8).
         var castling = parsedBefore ? parsedBefore.castling : '-';
-        var hasCastlingRights = color === 'w'
-          ? (castling.indexOf('K') !== -1 || castling.indexOf('Q') !== -1)
-          : (castling.indexOf('k') !== -1 || castling.indexOf('q') !== -1);
+        var fromFile = bestUci[0];
+        var relevantRight = (fromFile === 'f' || fromFile === 'g')
+          ? (color === 'w' ? 'K' : 'k')
+          : (fromFile === 'b' || fromFile === 'c')
+            ? (color === 'w' ? 'Q' : 'q') : null;
+        var hasCastlingRights = !!relevantRight &&
+          castling.indexOf(relevantRight) !== -1;
         var kSqBefore = parsedBefore ? kingSqOf(parsedBefore.map, color) : null;
         var alreadyCastled = color === 'w'
           ? (kSqBefore === 'g1' || kSqBefore === 'c1')
@@ -1691,7 +1713,7 @@
     'pezzo-in-presa': 'C\'e\' un pezzo indifeso da catturare.',
     mate: 'Il re avversario è in pericolo: cerca gli scacchi.',
     mateIn1: 'C\'e\' un matto in una mossa: prova tutti gli scacchi.',
-    mateIn2: 'C\'e\' un matto in due: il primo scacco forza la risposta.',
+    mateIn2: 'C\'e\' un matto in due: la prima mossa puo\' anche essere tranquilla, non per forza uno scacco.',
     matto: 'Il re avversario è in pericolo: cerca gli scacchi.',
     discoveredAttack: 'Muovendo un pezzo puoi scoprire l\'attacco di quello dietro.',
     discoveredCheck: 'Muovendo un pezzo puoi dare scacco scoperto.',

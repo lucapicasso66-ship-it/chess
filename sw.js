@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+078006c70c8a';
+var APP_VERSION = '1.0.0+e1aebae3b7e5';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -179,11 +179,12 @@ function verifyPrecache(cache) {
 self.addEventListener('install', function (event) {
   event.waitUntil(
     caches.open(CACHE).then(function (cache) {
-      /* cache:'reload': la nuova generazione non deve inglobare
-         copie stantie dalla HTTP cache (URL senza hash, Pages
-         max-age ~600 s) restando 'aggiornata' a vuoto. */
+      /* cache:'no-cache': rivalida con il server (ETag/Last-Modified)
+         invece di riscaricare tutto come 'reload': niente copie
+         stantie dalla HTTP cache (URL senza hash, Pages max-age
+         ~600 s), ma 304 economici per gli asset invariati. */
       var fresh = function (url) {
-        try { return new Request(url, { cache: 'reload' }); }
+        try { return new Request(url, { cache: 'no-cache' }); }
         catch (e) { return url; }
       };
       return cache.addAll(PRECACHE.map(fresh)).then(function () {

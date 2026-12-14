@@ -110,6 +110,22 @@
   var heavyWriteChain = Promise.resolve();
   var heavyErrorHandler = null;
   var migrationInfo = null;
+  /* Epoch anti-resurrezione: clear() e importBackup() lo incrementano.
+   * Una hydrate() ancora pendente (IndexedDB lento, timeout UI già
+   * scaduto) cattura l'epoch all'avvio e abortisce senza toccare
+   * stato/storage se nel frattempo l'utente ha azzerato o ripristinato
+   * un backup: altrimenti riscriverebbe i vecchi pesanti sopra il
+   * reset/import. Le scritture IDB di hydrate passano inoltre dalla
+   * stessa heavyWriteChain delle delete di clear()/save pesanti, così
+   * l'ordine put->delete (o put->put dell'import) è garantito anche
+   * se il clear arriva mentre il put di hydrate è già in coda. */
+  var storeEpoch = 0;
+
+  function enqueueIdbWrite(fn) {
+    var p = heavyWriteChain.then(fn);
+    heavyWriteChain = p.catch(function () { /* l'errore va al chiamante */ });
+    return p;
+  }
 
   function realIdbAdapter() {
     if (typeof indexedDB === 'undefined' || !indexedDB) return null;
@@ -207,12 +223,21 @@
     return v.length + '.' + h;
   }
 
+  /* Hash del contenuto di una lista di mosse UCI: la sola lunghezza
+   * non vedeva una mossa sostituita a parità di conteggio (import
+   * sopra una partita con stesso id/lunghezza, correzione amico). */
+  function listSig(v) {
+    return Array.isArray(v) && v.length ? strSig(v.join(',')) : '';
+  }
+
   function heavySignature(state) {
     var parts = [];
     (Array.isArray(state.games) ? state.games : []).forEach(function (g) {
       if (!g) return;
       parts.push('g' + g.id + ':' + (g.movesUci ? g.movesUci.length : 0) +
-        ':' + (g.pgn ? g.pgn.length : 0) + ':' + g.result +
+        ':' + listSig(g.movesUci) +
+        ':' + (g.pgn ? g.pgn.length : 0) + ':' + strSig(g.pgn) +
+        ':' + g.result +
         ':' + (g.analysisCache ? g.analysisCache.at : 0) +
         ':' + (g.exploration ? (g.exploration.updatedAt || 0) + '.' +
           (g.exploration.nodes ? g.exploration.nodes.length : 0) + '.' +
@@ -231,16 +256,19 @@
       if (s) parts.push('s' + s.id + ':' + (s.pgn ? s.pgn.length : 0) +
         ':' + strSig(s.pgn) +
         ':' + (s.movesUci ? s.movesUci.length : 0) +
+        ':' + listSig(s.movesUci) +
         ':' + strSig(s.title) + ':' + strSig(s.white) +
         ':' + strSig(s.black) + ':' + strSig(s.event) +
         ':' + (s.year || '') + ':' + (s.result || ''));
     });
     (Array.isArray(state.personalPuzzles) ? state.personalPuzzles : []).forEach(function (p) {
       if (p) parts.push('p' + p.id + ':' + (p.moves ? p.moves.length : 0) +
+        ':' + listSig(p.moves) +
         ':' + strSig(p.fen) + ':' + strSig(p.title));
     });
     (Array.isArray(state.friendGames) ? state.friendGames : []).forEach(function (g) {
       if (g) parts.push('f' + g.id + ':' + (g.moves ? g.moves.length : 0) +
+        ':' + listSig(g.moves) +
         ':' + (g.updatedAt || 0) + ':' + (g.resigned || '') +
         ':' + (g.drawAgreed ? 1 : 0) +
         ':' + (g.offerDraw ? 1 : 0) + ':' + (g.offerBy || '') +
@@ -251,6 +279,9 @@
       if (m) parts.push('m' + m.id + ':' + (m.due || 0) + ':' + (m.reps || 0) +
         ':' + (m.occurrences || 0) + ':' + (m.lapses || 0) +
         ':' + (m.lastReviewedAt || 0) + ':' + (m.lastSeenAt || 0) +
+        ':' + strSig(m.fen) + ':' + strSig(m.playedUci) +
+        ':' + strSig(m.bestUci) + ':' + strSig(m.sanPlayed) +
+        ':' + strSig(m.sanBest) + ':' + strSig(m.theme) +
         ':' + strSig(m.explanation));
     });
     return parts.join('|');
@@ -819,6 +850,13 @@
 
   function sanitizeGame(g) {
     if (!isPlainObject(g)) return null;
+    /* Partita fantasma ({} o solo metadati): senza mosse né PGN non è
+     * una partita in cronologia. Prima veniva datata "ora" e nel cap
+     * 500 sfrattava partite vere più vecchie. Una partita legittima
+     * ha sempre movesUci o pgn (anche solo PGN importato). */
+    var movesUci = cleanUciList(g.movesUci);
+    var pgn = cleanStr(g.pgn, MAX_PGN_CHARS, '');
+    if (!movesUci.length && !(pgn && pgn.trim())) return null;
     var opening = null;
     if (typeof g.opening === 'string') opening = cleanStr(g.opening, 120).replace(/[<>]/g, '');
     else if (isPlainObject(g.opening)) {
@@ -842,8 +880,8 @@
       level: cleanLevel(g.level),
       mode: cleanMode(g.mode),
       result: ['1-0', '0-1', '1/2-1/2', '*'].indexOf(g.result) >= 0 ? g.result : '*',
-      pgn: cleanStr(g.pgn, MAX_PGN_CHARS, ''),
-      movesUci: cleanUciList(g.movesUci),
+      pgn: pgn,
+      movesUci: movesUci,
       grade: sanitizeGrade(g.grade),
       gradeSide: cleanGradeSide(g.gradeSide),
       gradeW: sanitizeGrade(g.gradeW),
@@ -874,6 +912,24 @@
 
   function sanitizeCurrentGame(cg) {
     if (!isPlainObject(cg)) return null;
+    /* {} (o record senza contenuto) non è una partita in corso: prima
+     * diventava una partita fantasma datata "ora" da riprendere.
+     * Richiede mosse, FEN valida (fen/startFen/fromFenStart) o PGN.
+     * Eccezione legittima: partita appena iniziata dall'app, che ha
+     * fen:null e movesUci:[] ma id, startedAt e playerColor espliciti
+     * (vedi startBotGame/#g-start in app.js) — quella va conservata,
+     * altrimenti "Riprendi" sparisce al reload prima della 1ª mossa. */
+    var cgMoves = cleanUciList(cg.movesUci);
+    var cgFen = cleanFen(cg.fen);
+    var cgStartFen = cleanFen(cg.startFen);
+    var cgFromFen = cleanFen(cg.fromFenStart);
+    var cgPgn = cleanStr(cg.pgn, MAX_PGN_CHARS, '');
+    var cgId = (cleanStr(cg.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    var justStarted = !!cgId &&
+      typeof cg.startedAt === 'number' && isFinite(cg.startedAt) &&
+      cg.startedAt > 0 && (cg.playerColor === 'w' || cg.playerColor === 'b');
+    if (!cgMoves.length && !cgFen && !cgStartFen && !cgFromFen &&
+        !(cgPgn && cgPgn.trim()) && !justStarted) return null;
     var clocks = null;
     if (isPlainObject(cg.clocks)) {
       clocks = {
@@ -885,21 +941,21 @@
     var cgMaiaElo = cgMaia ? cleanMaiaElo(cg.maiaElo) : null;
     var cgEngineMax = cleanBool(cg.engineMax, false);
     return {
-      id: (cleanStr(cg.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('game'),
+      id: cgId || makeId('game'),
       playerColor: cleanColor(cg.playerColor),
       level: clampInt(cg.level, 600, 2800, 1300),
       mode: cleanMode(cg.mode),
       tc: ['nessuno', '10+5', '5+3', '3+2'].indexOf(cg.tc) >= 0 ? cg.tc : 'nessuno',
-      fen: cleanFen(cg.fen),
-      pgn: cleanStr(cg.pgn, MAX_PGN_CHARS, ''),
-      movesUci: cleanUciList(cg.movesUci),
+      fen: cgFen,
+      pgn: cgPgn,
+      movesUci: cgMoves,
       clocks: clocks,
       clockSavedAt: clampNum(cg.clockSavedAt, 0, Date.now() + DAY, 0) || null,
       hintsUsed: clampInt(cg.hintsUsed, 0, 10000, 0),
       startedAt: clampNum(cg.startedAt, 0, Date.now() + DAY, Date.now()),
       orientation: cleanColor(cg.orientation || cg.playerColor),
-      startFen: cleanFen(cg.startFen),
-      fromFenStart: cleanFen(cg.fromFenStart),
+      startFen: cgStartFen,
+      fromFenStart: cgFromFen,
       botId: cleanBotId(cg.botId),
       botName: cleanBotName(cg.botName) ||
         (cgMaia && cgMaiaElo ? 'Maia ' + cgMaiaElo : null) ||
@@ -1133,7 +1189,19 @@
   function cleanCollection(raw, field, cap, sanitizeFn) {
     if (!Array.isArray(raw)) return [];
     var src = raw;
+    /* Pre-cap anti-freeze su import enormi: oltre 4x cap non si fa
+     * dedup/sort sull'intero array (100k+ record con regex id e
+     * confronti congelavano l'app). Si tengono testa+coda (2x cap
+     * ciascuna): copre sia l'ordine cronologico crescente (games,
+     * studies, mistakes: i recenti sono in coda) sia quello
+     * decrescente (friendGames: i recenti sono in testa). Nel cap
+     * finale restano comunque i più recenti per data tra i tenuti;
+     * record centrali di un import >4x cap possono cadere, ma il
+     * cap ne conserverebbe solo una frazione in ogni caso. */
     if (src.length > cap * 4) {
+      src = src.slice(0, cap * 2).concat(src.slice(-cap * 2));
+    }
+    if (src.length >= cap * 4) {
       var rawByKey = {}, rawKeys = [];
       src.forEach(function (rec, i) {
         var cleanId = isPlainObject(rec)
@@ -1209,6 +1277,16 @@
     var seen = Object.create(null);
     if (isPlainObject(puzzles.seen)) {
       var seenKeys = Object.keys(puzzles.seen).filter(safeKey);
+      /* Pre-cap anti-freeze: un backup ostile con ~1M chiavi seen
+       * faceva sortare tutto (comparatore con seenAt a ogni confronto).
+       * Oltre 4x MAX_SEEN si tengono testa+coda (l'ordine di inserzione
+       * è cronologico in uso normale: i recenti sono in coda; la testa
+       * copre eventuali ordini inversi) e si ordina solo quello.
+       * seen è rigenerabile: perdere voci centrali è accettabile. */
+      if (seenKeys.length > MAX_SEEN * 4) {
+        seenKeys = seenKeys.slice(0, MAX_SEEN * 2)
+          .concat(seenKeys.slice(-MAX_SEEN * 2));
+      }
       seenKeys.sort(function (a, b) {
         return seenAt(puzzles.seen[a]) - seenAt(puzzles.seen[b]);
       });
@@ -1489,9 +1567,11 @@
   }
 
   /* Scrittura pesanti in IndexedDB, serializzata e coalescente.
-   * Su quota piena: sfratta TUTTE le cache analisi (rigenerabili) e
-   * riprova una volta; se fallisce ancora avvisa via handler e
-   * lastSaveInfo, senza mai cancellare partite in silenzio. */
+   * Su quota piena: sfratta TUTTE le cache analisi (rigenerabili),
+   * poi se serve le esplorazioni più vecchie a batch crescenti.
+   * Sfratto sul clone sanitizzato e commit in memoria solo dopo un
+   * put riuscito; avviso via handler e lastSaveInfo, senza mai
+   * cancellare partite in silenzio. */
   function writeHeavyNow(state) {
     var adapter = getIdbAdapter();
     if (!adapter) return Promise.reject(new Error('IndexedDB non disponibile'));
@@ -1506,55 +1586,87 @@
       return { ok: true, droppedCache: 0 };
     }).catch(function (e) {
       if (!isQuotaError(e)) throw e;
+      /* Clone/commit: si sfratta sul payload sanitizzato (già copia
+       * distaccata dallo stato), NON in memoria. Le cancellazioni in
+       * memoria avvengono solo dopo un put riuscito: se anche i retry
+       * falliscono, memoria e IndexedDB restano coerenti col payload
+       * precedente invece di perdere cache/esplorazioni in silenzio
+       * (e la firma diversa le avrebbe poi cancellate anche da IDB). */
+      var work = heavy;
       var dropped = 0, droppedExpl = 0;
-      (state.games || []).forEach(function (g) {
-        if (g && g.analysisCache) { delete g.analysisCache; dropped++; }
+      var droppedCacheAt = Object.create(null);
+      var droppedExplAt = Object.create(null);
+      work.games.forEach(function (g) {
+        if (g && g.analysisCache) {
+          droppedCacheAt[g.id] = num(g.analysisCache.at, 0);
+          delete g.analysisCache; dropped++;
+        }
       });
-      function putRetry() {
-        var retry = sanitizeHeavy(extractHeavy(state));
+      function attempt() {
         return adapter.put(IDB_HEAVY_KEY, {
-          v: 1, savedAt: Date.now(), counts: heavyCounts(retry), data: retry
-        }).then(function () {
-          lastHeavySig = heavySignature(retry);
-          var info = Object.assign({ ok: true, trimmed: true }, noDropped(), {
-            droppedCache: dropped, droppedAnalysisCaches: dropped,
-            droppedExplorations: droppedExpl,
-            reason: 'quota-indexeddb', storage: 'indexeddb', at: Date.now()
-          });
-          lastSaveInfo = info;
-          if (heavyErrorHandler) {
-            try { heavyErrorHandler(info); } catch (e2) {}
+          v: 1, savedAt: Date.now(), counts: heavyCounts(work), data: work
+        });
+      }
+      function commit() {
+        /* Allinea la memoria a ciò che è davvero in IndexedDB, ma
+         * solo per le copie sacrificate (stesso id + timestamp): una
+         * cache/esplorazione più nuova arrivata in memoria durante i
+         * retry non va cancellata; la sua firma differirà da
+         * lastHeavySig e verrà riscritta al prossimo save. */
+        (Array.isArray(state.games) ? state.games : []).forEach(function (g) {
+          if (!g) return;
+          if (g.analysisCache &&
+              droppedCacheAt[g.id] !== undefined &&
+              num(g.analysisCache.at, 0) === droppedCacheAt[g.id]) {
+            delete g.analysisCache;
           }
-          return { ok: true, droppedCache: dropped,
-                   droppedExplorations: droppedExpl };
+          if (g.exploration &&
+              droppedExplAt[g.id] !== undefined &&
+              num(g.exploration.updatedAt, 0) === droppedExplAt[g.id]) {
+            delete g.exploration;
+          }
+        });
+        lastHeavySig = heavySignature(work);
+        var info = Object.assign({ ok: true, trimmed: true }, noDropped(), {
+          droppedCache: dropped, droppedAnalysisCaches: dropped,
+          droppedExplorations: droppedExpl,
+          reason: 'quota-indexeddb', storage: 'indexeddb', at: Date.now()
+        });
+        lastSaveInfo = info;
+        if (heavyErrorHandler) {
+          try { heavyErrorHandler(info); } catch (e2) {}
+        }
+        return { ok: true, droppedCache: dropped,
+                 droppedExplorations: droppedExpl };
+      }
+      /* Esplorazioni (lavoro utente, dopo le cache rigenerabili):
+       * sfratto incrementale delle più vecchie, batch 1,2,4,...:
+       * si sacrifica circa il minimo necessario con O(log n) put,
+       * invece di cancellarle tutte al primo retry. */
+      function tryExplorations(batch, lastErr) {
+        var candidates = work.games.filter(function (g) {
+          return g && g.exploration;
+        }).sort(function (a, b) {
+          return num(a.exploration.updatedAt, 0) -
+            num(b.exploration.updatedAt, 0);
+        });
+        if (!candidates.length) throw lastErr;
+        candidates.slice(0, batch).forEach(function (g) {
+          droppedExplAt[g.id] = num(g.exploration.updatedAt, 0);
+          delete g.exploration; droppedExpl++;
+        });
+        return attempt().then(commit).catch(function (e2) {
+          if (!isQuotaError(e2)) throw e2;
+          return tryExplorations(batch * 2, e2);
         });
       }
       if (dropped) {
-        return putRetry().catch(function (e2) {
+        return attempt().then(commit).catch(function (e2) {
           if (!isQuotaError(e2)) throw e2;
-          /* Cache gia' sacrificate e quota ancora piena: ora le
-             esplorazioni piu' vecchie (lavoro utente, ma dopo le
-             cache rigenerabili), poi ultimo tentativo. */
-          (state.games || []).filter(function (g) {
-            return g && g.exploration;
-          }).sort(function (a, b) {
-            return num(a.exploration.updatedAt, 0) -
-              num(b.exploration.updatedAt, 0);
-          }).forEach(function (g) {
-            delete g.exploration; droppedExpl++;
-          });
-          if (!droppedExpl) throw e2;
-          return putRetry();
+          return tryExplorations(1, e2);
         });
       }
-      (state.games || []).filter(function (g) {
-        return g && g.exploration;
-      }).sort(function (a, b) {
-        return num(a.exploration.updatedAt, 0) -
-          num(b.exploration.updatedAt, 0);
-      }).forEach(function (g) { delete g.exploration; droppedExpl++; });
-      if (!droppedExpl) throw e;
-      return putRetry();
+      return tryExplorations(1, e);
     });
   }
 
@@ -1611,6 +1723,29 @@
     var adapter = getIdbAdapter();
     var legacy = extractHeavy(state);
     var hasLegacy = legacyHeavyInLs && !heavyIsEmpty(legacy);
+    /* Epoch catturato ora: se clear()/importBackup() lo incrementano
+     * mentre hydrate è pendente, questa hydrate è stantia e abortisce
+     * senza toccare stato, localStorage o IndexedDB (niente vecchi
+     * pesanti riscritti sopra reset/backup ripristinato). */
+    var epoch = storeEpoch;
+    function epochChanged() { return epoch !== storeEpoch; }
+    function abortedInfo() {
+      migrationInfo = {
+        mode: idbMode === 'idb' ? 'indexeddb' : 'localstorage',
+        migrated: false, aborted: true,
+        counts: heavyCounts(extractHeavy(state)),
+        expectedCounts: expectedHeavyCounts,
+        error: 'hydrate-annullata-reset-o-import'
+      };
+      return migrationInfo;
+    }
+    function checkEpoch() {
+      if (epochChanged()) {
+        var err = new Error('Hydrate annullata: reset o import nel frattempo');
+        err.hydrateAborted = true;
+        throw err;
+      }
+    }
     if (!adapter) {
       idbMode = 'unavailable';
       migrationInfo = { mode: 'localstorage', migrated: false,
@@ -1618,6 +1753,7 @@
       return Promise.resolve(migrationInfo);
     }
     return adapter.get(IDB_HEAVY_KEY).then(function (stored) {
+      checkEpoch();
       /* Payload presente ma di forma ignota o versione non supportata
        * (es. scritto da una versione più nuova dell'app): NON va
        * distrutto. Niente put sopra heavy-v1, niente alleggerimento
@@ -1637,9 +1773,16 @@
           error: 'indexeddb-formato-non-supportato' };
         var backupDone = function () { return migrationInfo; };
         try {
-          return adapter.put(IDB_UNKNOWN_BACKUP_KEY, {
-            at: Date.now(), raw: stored
-          }).then(backupDone, backupDone);
+          /* In coda con le delete di clear(): un reset successivo
+           * cancella anche questa copia, non la precede. */
+          return enqueueIdbWrite(function () {
+            checkEpoch();
+            return adapter.put(IDB_UNKNOWN_BACKUP_KEY, {
+              at: Date.now(), raw: stored
+            });
+          }).then(backupDone, function (e) {
+            return (e && e.hydrateAborted) ? abortedInfo() : backupDone();
+          });
         } catch (e) {
           return migrationInfo; // backup best effort, heavy-v1 intatto
         }
@@ -1671,20 +1814,33 @@
          * sempre; localStorage resta intatto finché la scrittura
          * pesanti non è verificata rileggendola. */
         chain = chain.then(function () {
-          var raw = null;
-          try { raw = storageGet(); } catch (e) {}
-          return adapter.put(IDB_BACKUP_KEY, {
-            at: Date.now(), counts: heavyCounts(finalHeavy), raw: raw
-          }).catch(function () { /* backup best effort */ });
+          return enqueueIdbWrite(function () {
+            checkEpoch();
+            var raw = null;
+            try { raw = storageGet(); } catch (e) {}
+            return adapter.put(IDB_BACKUP_KEY, {
+              at: Date.now(), counts: heavyCounts(finalHeavy), raw: raw
+            });
+          }).catch(function (e) {
+            if (e && e.hydrateAborted) throw e;
+            /* backup best effort */
+          });
         });
       }
       if (needsWrite) {
         chain = chain.then(function () {
-          return adapter.put(IDB_HEAVY_KEY, {
-            v: 1, savedAt: Date.now(),
-            counts: heavyCounts(finalHeavy), data: finalHeavy
+          /* Stessa catena di delete clear()/save pesanti: se il reset
+           * arriva mentre questo put è in coda, checkEpoch lo blocca;
+           * se arriva dopo, la sua delete è in coda dopo il put. */
+          return enqueueIdbWrite(function () {
+            checkEpoch();
+            return adapter.put(IDB_HEAVY_KEY, {
+              v: 1, savedAt: Date.now(),
+              counts: heavyCounts(finalHeavy), data: finalHeavy
+            });
           });
         }).then(function () {
+          checkEpoch();
           return adapter.get(IDB_HEAVY_KEY);
         }).then(function (verify) {
           var ok = verify && isPlainObject(verify.data) &&
@@ -1696,6 +1852,7 @@
         });
       }
       return chain.then(function () {
+        checkEpoch();
         /* Se hydrate è arrivato tardi (timeout UI) e nel frattempo
          * l'utente ha già salvato partite nuove sul fallback, unisci
          * invece di sovrascrivere: niente si perde in nessuna corsa. */
@@ -1724,6 +1881,9 @@
         return migrationInfo;
       });
     }).catch(function (e) {
+      /* Reset/import durante hydrate: abort pulito, nessun cambio di
+       * modo/stato/storage da parte di questa hydrate stantia. */
+      if ((e && e.hydrateAborted) || epochChanged()) return abortedInfo();
       /* IndexedDB bloccato/guasto/quota: fallback onesto. Lo stato in
        * memoria conserva i dati di load(); i save tornano al blob
        * pieno localStorage con sfratto LRU cache. */
@@ -2060,6 +2220,7 @@
   }
 
   function clear() {
+    storeEpoch++; // invalida una hydrate() ancora pendente
     if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
     pendingState = null;
     heavyPendingState = null;
@@ -2081,6 +2242,19 @@
           extraKeys.forEach(function (k) { backend.removeItem(k); });
         }
       } catch (e) { /* best effort */ }
+      /* ID ospite live per-stanza in sessionStorage (cc-live-guest-*):
+       * azzera tutto = via anche quelli, altrimenti il reset conserva
+       * l'identità guest nelle stanze già aperte in questa sessione. */
+      try {
+        if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+          var guestKeys = [];
+          for (var gi = 0; gi < sessionStorage.length; gi++) {
+            var gk = sessionStorage.key(gi);
+            if (gk && gk.indexOf('cc-live-guest-') === 0) guestKeys.push(gk);
+          }
+          guestKeys.forEach(function (k) { sessionStorage.removeItem(k); });
+        }
+      } catch (e) { /* sessionStorage negato: best effort */ }
       recoveredFlag = false;
       lastSaveInfo = null;
       lastHeavySig = null;
@@ -2194,6 +2368,11 @@
      * tenendo i più recenti). */
     var state = sanitize(raw);
     state.recovered = false;
+    /* Restore in arrivo: invalida una hydrate() ancora pendente, che
+     * altrimenti riscriverebbe i vecchi pesanti sopra il backup appena
+     * ripristinato (l'app sostituisce lo stato e salva subito dopo).
+     * Solo a import riuscito: un file rifiutato non tocca nulla. */
+    storeEpoch++;
     return state;
   }
 

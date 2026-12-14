@@ -1372,6 +1372,10 @@
        tentativi per sessione; un reset esplicito UI li riabilita. */
   async function ensureStockfish(kind, ctx) {
     var mode = await init();
+    /* Operazione annullata (stop/terminate) mentre l'init era in
+       corso: niente retry/recovery, o lo zombie resusciterebbe
+       worker e handshake appena uccisi dallo stop. */
+    if (opCancelled(ctx)) return mode;
     /* Deadline dell'operazione quasi scaduta: niente nuovi retry
        init in serie (era la catena >100 s dell'anti-blunder). */
     if (ctx && (ctx.aborted || Date.now() > ctx.deadlineAt - 1500))
@@ -1379,6 +1383,7 @@
     if (mode === 'stockfish') return mode;
     if (engineMode !== 'fallback' && failures > 0 && failures < 2) {
       mode = await init();
+      if (opCancelled(ctx)) return mode;
       if (mode === 'stockfish') return mode;
     }
     if (engineMode === 'fallback' && recoveryAttempts < MAX_RECOVERY_ATTEMPTS) {
@@ -1605,6 +1610,7 @@
         settled = true;
         clearTimeout(stopTimer);
         clearTimeout(hardTimer);
+        if (search) clearTimeout(search.stopGraceTimer);
         if (currentSearch === search) currentSearch = null;
         resolve(result);
       }
@@ -1618,6 +1624,7 @@
       }
       var search = {
         stopped: false,
+        stopGraceTimer: null, /* grace stop utente: vedi stop() */
         onLine: function (line) {
           if (line.indexOf('bestmove') === 0) {
             var bm = line.split(/\s+/)[1];
@@ -1682,6 +1689,13 @@
                    timeout: true,
                    error: String(reason && reason.message || reason ||
                                  'timeout totale motore') });
+        },
+        /* Stop utente con worker appeso (grace scaduta senza
+           bestmove): chiusura cancelled, mai timeout/fallback e
+           nessun conteggio guasti: l'annullo non e' un guasto. */
+        cancel: function () {
+          finish({ bestmove: null, lines: [], engine: null,
+                   cancelled: true });
         }
       };
       currentSearch = search;
@@ -1746,15 +1760,21 @@
      ricerca zombie deve tenere occupata la coda o rispondere per
      una posizione vecchia. initGen++ invalida handshake/fetch in
      corso (i loro catch vedono gen cambiata e non toccano stato). */
-  function abortCurrentOperation(reason, callerDeadline) {
+  function abortCurrentOperation(reason, callerDeadline, userStop) {
     initGen++;
     var search = currentSearch;
     currentSearch = null;
     killWorker(reason);
-    if (search && search.abort) search.abort(reason);
+    if (userStop && search && search.cancel) search.cancel();
+    else if (search && search.abort) search.abort(reason);
     else if (search) search.fail(reason);
     engineMode = null;
     initPromise = null;
+    /* Stop utente: worker/init uccisi per liberare subito la coda,
+       ma NON e' un guasto motore: niente failures++ (niente
+       fallback sticky) e niente nota 'fallback' in UI. La prossima
+       operazione riavvia l'handshake da zero. */
+    if (userStop) return;
     /* Deadline esplicita del chiamante (es. anti-blunder 6 s durante
        compilazione WASM lenta): il motore puo' essere sano, non
        contarla come guasto o due abort UI buttano in fallback sticky. */
@@ -1792,6 +1812,13 @@
       resolveOuter(value);
     }
     ctx.cancelQueued = function () { settle(cancelledValue); };
+    /* Stop utente sull'operazione ATTIVA (init appeso o ricerca che
+       ignora lo stop UCI): chiude subito la Promise esterna col
+       valore cancelled e libera la coda, anche se la Promise
+       interna zombie (fetch/handshake) si chiude dopo; i suoi
+       controlli di generazione le impediscono di toccare lo stato.
+       Stesso schema della deadline dura qui sotto. */
+    ctx.cancelActive = function () { settle(cancelledValue); };
     pendingOps.push(ctx);
     function timeoutResult() {
       try {
@@ -2559,13 +2586,45 @@
       if (ctx !== activeOp && ctx.cancelQueued) ctx.cancelQueued();
     });
   }
+  /* Grace per la bestmove dopo uno stop UCI: Stockfish sano
+     risponde in pochi ms e il worker resta vivo (niente
+     ricompilazione WASM a ogni cambio schermata); oltre, il worker
+     e' appeso e va ucciso o la Promise si chiuderebbe solo alla
+     deadline dura (12 s+) tenendo bloccata la coda. */
+  var STOP_GRACE_MS = 800;
   function stop() {
     generation++; /* annulla le richieste ancora in coda */
     cancelQueuedOps();
-    if (currentSearch) currentSearch.stopped = true;
-    if (worker && currentSearch) {
+    var ctx = activeOp;
+    if (!ctx) return; /* nessuna operazione attiva: worker a riposo
+                         (o init di preload) non si tocca */
+    var reason = engineError('cancelled',
+      'operazione annullata dall\'utente');
+    if (!currentSearch) {
+      /* Operazione attiva senza ricerca: e' in init/handshake (o in
+         attesa dell'init). Lo stop UCI non esiste in questa fase e
+         un handshake muto chiuderebbe solo a timeout: abort subito
+         (initGen++ invalida handshake/fetch, killWorker rifiuta le
+         attese), Promise chiusa cancelled, coda libera. Non conta
+         come guasto: vedi abortCurrentOperation(userStop). */
+      abortCurrentOperation(reason, false, true);
+      if (ctx.cancelActive) ctx.cancelActive();
+      return;
+    }
+    var search = currentSearch;
+    search.stopped = true;
+    if (worker) {
       try { worker.postMessage('stop'); } catch (e) { /* ignora */ }
     }
+    if (search.stopGraceTimer) return; /* stop ripetuto: la grace
+                                          originale non si allunga */
+    search.stopGraceTimer = setTimeout(function () {
+      search.stopGraceTimer = null;
+      if (currentSearch !== search) return; /* bestmove arrivata:
+                                               finish() ha gia' pulito */
+      abortCurrentOperation(reason, false, true);
+      if (ctx.cancelActive) ctx.cancelActive();
+    }, STOP_GRACE_MS);
   }
 
   function terminate() {

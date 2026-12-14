@@ -580,7 +580,7 @@
               {
                 "uci": "d1e1",
                 "label": "Te1",
-                "why": "Attacca la donna ma lascia scappare il matto: il Nero si difende."
+                "why": "Attacca il cavallo in e4, non la donna in e5 che è schermata dal cavallo stesso; ma lascia scappare il matto e il Nero salva il cavallo."
               },
               {
                 "uci": "d3e4",
@@ -744,7 +744,7 @@
               {
                 "uci": "b6b2",
                 "label": "Db2",
-                "why": "La donna si infila ma viene intrappolata da Tb1 e il Nero perde materiale."
+                "why": "Non è intrappolata da Tb1 — avrebbe Dxb1+ e altre fughe — ma la donna bianca in a3 la cattura subito con Dxb2, senza ricattura: perdi la donna."
               }
             ],
             "correctUci": "g4e6"
@@ -1510,7 +1510,7 @@
         "sections": [
           {
             "heading": "Distruggere il difensore",
-            "text": "Nella Siciliana il cavallo c3 difende e4 e sostiene il centro: ...Txc3 lo elimina e dopo bxc3 la struttura bianca è piena di debolezze.",
+            "text": "Nella Siciliana il cavallo c3 è un difensore di e4 e sostiene il centro: ...Txc3 lo elimina e dopo bxc3 il pedone e4 resta difeso solo dal pedone f3, mentre la struttura bianca è piena di debolezze.",
             "fen": "2rq1rk1/pp2ppbp/3p1np1/8/3NP3/2N1BP2/PPP3PP/R2QKB1R b KQ - 0 1"
           },
           {
@@ -1531,7 +1531,7 @@
             {
               "uci": "c8c3",
               "label": "Txc3",
-              "why": "Sacrificio di qualità classico: dopo bxc3 il Bianco ha pedoni doppiati e deboli, e il pedone e4 resta senza difensore."
+              "why": "Sacrificio di qualità classico: dopo bxc3 il Bianco ha pedoni doppiati e deboli, e il pedone e4 resta difeso solo dal pedone f3."
             },
             {
               "uci": "d6d5",
