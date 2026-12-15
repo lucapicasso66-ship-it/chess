@@ -294,6 +294,18 @@ function fallbackDefault() {
 }
 var state = fallbackDefault();
 var storeRecovered = false;
+var hydratePending = false; /* archivio grande non ancora caricato: export/reset/ripristino bloccati */
+function heavyMismatchFlag() {
+  return !!((state && state.heavyMismatch) ||
+    (typeof window !== 'undefined' && window.__heavyMismatch) ||
+    (CC.store && CC.store.heavyMismatch));
+}
+function hydrateGuard() {
+  if (!hydratePending) return false;
+  toast('Sto ancora caricando partite e progressi dall’archivio del telefono: ' +
+    'aspetta qualche secondo, così export/reset/ripristino non usano dati incompleti.', 7000);
+  return true;
+}
 function loadState() {
   try {
     if (CC.store && CC.store.load) { var s = CC.store.load(); storeRecovered = !!(s && s.recovered) || !!(CC.store.recovered && CC.store.recovered()); if (s && typeof s === 'object') state = mergeState(s); return; }
@@ -562,10 +574,18 @@ function feedback(kind) {
 }
 /* Annunci screen reader (aria-live polite): mossa avversario,
    scacco, risultato. Il toast resta assertive per gli avvisi. */
+var announceTimer = null;
 function announce(msg) {
   var el = $('#sr-live'); if (!el || !msg) return;
+  if (announceTimer) clearTimeout(announceTimer);
   el.textContent = '';
-  setTimeout(function () { el.textContent = msg; }, 40);
+  announceTimer = setTimeout(function () {
+    announceTimer = null; el.textContent = msg;
+  }, 40);
+}
+function clearAnnounce() {
+  if (announceTimer) { clearTimeout(announceTimer); announceTimer = null; }
+  var el = $('#sr-live'); if (el) el.textContent = '';
 }
 function toast(msg, ms) {
   var root = $('#toast-root'); if (!root) return;
@@ -788,6 +808,11 @@ function createServiceWorkerUpdateManager(deps) {
     try { onStatus(snapshot()); } catch (e) {}
   }
   function supported() {
+    /* Build a file singolo: niente SW da registrare (il flag e'
+       iniettato da build_single), gli aggiornamenti non esistono. */
+    var win = deps.windowObj ||
+      (typeof window !== 'undefined' ? window : null);
+    if (win && win.__CC_SINGLE_FILE) return false;
     return !!(nav && nav.serviceWorker && loc &&
       (loc.protocol === 'http:' || loc.protocol === 'https:'));
   }
@@ -1012,8 +1037,10 @@ function createServiceWorkerUpdateManager(deps) {
       if (!waitingWorker && !pendingReload)
         setStatus('install-failed-backoff',
           'Ultimo aggiornamento non installato (versione ' +
-          (backoff.version || 'sconosciuta') + '): riprovo in automatico ' +
-          'tra circa 24 ore, oppure controlla ora da Progressi.');
+          (backoff.version || 'sconosciuta') + '): non forzo nuovi ' +
+          'tentativi automatici per circa 24 ore (il browser può ' +
+          'comunque riprovare da solo alla riapertura); controlla ora ' +
+          'da Progressi per riprovare subito.');
       return Promise.resolve(snapshot());
     }
     var t = nowFn();
@@ -1033,6 +1060,7 @@ function createServiceWorkerUpdateManager(deps) {
       return refreshVersions().then(function () { return snapshot(); });
     }).catch(function () {
       checkPromise = null;
+      lastCheckAt = 0; /* fallito (offline): il ritorno online riprova subito, niente throttle 1h */
       if (!waitingWorker && !pendingReload)
         setStatus('check-failed',
           'Controllo aggiornamenti non riuscito (rete assente?): riprovo alla prossima apertura.');
@@ -1042,6 +1070,7 @@ function createServiceWorkerUpdateManager(deps) {
   }
   function onControllerChange() {
     if (reloading) return;
+    storageRemove(localStore, INSTALL_FAIL_KEY); /* un SW nuovo e' attivo: il backoff non serve piu' */
     var wasApplying = applying;
     /* Prima installazione: la pagina non era controllata e il claim
        iniziale scatena controllerchange. Non e' un aggiornamento:
@@ -1677,6 +1706,7 @@ Board.prototype.render = function () {
     }
   } catch (e) {}
   var hadFocus = this.squaresEl.contains(document.activeElement);
+  var boardInteractive = this.isInteractive();
   var html = '';
   for (var ri = 0; ri < 8; ri++) for (var fi = 0; fi < 8; fi++) {
     var sq = files[fi] + ranks[ri];
@@ -1687,7 +1717,9 @@ Board.prototype.render = function () {
     if (this.selected === sq) cls += ' selected';
     if (checkSq === sq) cls += ' check';
     if (this.hintSquare === sq) cls += ' hint-from';
-    html += '<div class="' + cls + '" data-sq="' + sq + '" role="button" tabindex="' + (sq === this.focusSq ? '0' : '-1') +
+    html += '<div class="' + cls + '" data-sq="' + sq + '"' +
+      (boardInteractive ? ' role="button"' : '') +
+      ' tabindex="' + (boardInteractive && sq === this.focusSq ? '0' : '-1') +
       '" aria-label="' + sq + (piece ? ' ' + PIECE_IT[piece.type] + (piece.color === 'w' ? ' bianco' : ' nero') : ' vuota') +
       (this.selected === sq ? ', selezionata' : '') + '">';
     if (settings().coords) {
@@ -1837,7 +1869,26 @@ function syncAriaPressed(root) {
     b.setAttribute('aria-pressed', b.classList.contains('on') ? 'true' : 'false');
   });
 }
+var liveExitGuard = null; /* screenLive lo registra: conferma uscita riusata da nav/back/Esci */
 function go(screen, arg) {
+  /* Partita live in corso: bottom-nav/back non la abbandonano in
+     silenzio, stessa conferma del pulsante Esci. */
+  if (currentScreen === 'live' && screen !== 'live' && liveExitGuard &&
+      !(arg && arg.skipLiveGuard)) {
+    var guardPromise = liveExitGuard();
+    if (guardPromise) {
+      guardPromise.then(function (ok) {
+        if (ok) {
+          var arg2 = {};
+          if (isObj(arg)) for (var k in arg) arg2[k] = arg[k];
+          arg2.skipLiveGuard = true;
+          go(screen, arg2);
+        }
+      });
+      return;
+    }
+  }
+  clearAnnounce(); /* annuncio SR della schermata vecchia mai stantio sulla nuova */
   flushSave(); /* orologio partita: scala il tempo prima di lasciare la schermata */
   bumpGen(); runCleanups(); closeModal();
   currentScreen = screen;
@@ -1858,6 +1909,13 @@ function go(screen, arg) {
   var fn = SCREENS[screen] || SCREENS.oggi;
   try {
     fn(view, arg); syncAriaPressed(view);
+    /* Focus sul titolo: chi usa screen reader/tastiera riparte da
+       inizio schermata, non dal pulsante nav appena premuto. */
+    var titleEl = view.querySelector('h1');
+    if (titleEl) {
+      titleEl.setAttribute('tabindex', '-1');
+      try { titleEl.focus({ preventScroll: true }); } catch (e) { titleEl.focus(); }
+    }
     /* Usciti dalla partita: se un aggiornamento era rimandato, ora si
        può applicare senza interrompere il gioco. Analisi e nuova
        partita invece lo rimandano ancora, senza ricariche a sorpresa. */
@@ -2031,10 +2089,13 @@ function pickPuzzle() {
   var top = pool.slice(0, Math.min(60, pool.length));
   return top[Math.floor(Math.random() * top.length)];
 }
-function updatePuzzleRating(puzzle, solved, hints) {
+function updatePuzzleRating(puzzle, solved, hints, errors) {
   var r = state.profile.puzzleRating || 1300, pr = puzzle.rating || 1300;
   var expected = 1 / (1 + Math.pow(10, (pr - r) / 400));
-  var score = solved ? Math.max(0.4, 1 - hints * 0.2) : 0;
+  /* Indizi ed errori abbassano il punteggio: un successo assistito
+     o dopo tentativi sbagliati non gonfia il rating come uno pulito. */
+  var score = solved
+    ? Math.max(0.2, 1 - (hints || 0) * 0.2 - (errors || 0) * 0.2) : 0;
   state.profile.puzzleRating = clamp(Math.round(r + 32 * (score - expected)), 400, 3200);
   if (!isObj(state.puzzles.byTheme)) state.puzzles.byTheme = {};
   (puzzle.themes || []).forEach(function (t) {
@@ -2050,13 +2111,15 @@ function renderPuzzle(container, opts) {
   var chess = tryChess(puzzle.fen);
   if (!chess) { container.innerHTML = '<div class="feedback bad">Puzzle con posizione non valida, saltato.</div>'; return; }
   var userColor = chess.turn() === 'w' ? 'b' : 'w'; /* prima mossa = avversario */
-  var idx = 0, hints = 0, errors = 0, finished = false, busy = true, outcome = null;
+  var idx = 0, hints = Math.max(0, Math.floor(numOr(opts.carryHints, 0))),
+    errors = Math.max(0, Math.floor(numOr(opts.carryErrors, 0))),
+    finished = false, busy = true, outcome = null;
   var practice = !!opts.practice;
   var ct = compToken(container);
   container.innerHTML = (opts.compact ? '' : header('Puzzle tattico', 'Trova la mossa migliore. Il tema si scopre dopo.')) +
     '<div class="row spread"><span class="chip">Rating puzzle ' + esc(puzzle.rating || '—') + '</span><span class="chip" id="pz-my-rating">Tu: ' + Math.round(state.profile.puzzleRating || 1300) + '</span></div>' +
     '<div class="board-wrap"><div id="pz-board"></div></div>' +
-    '<div id="pz-msg" class="feedback">Osserva la mossa dell’avversario…</div>' +
+    '<div id="pz-msg" class="feedback" aria-live="polite">Osserva la mossa dell’avversario…</div>' +
     '<div class="controls"><button class="btn" id="pz-hint">💡 Indizio</button><button class="btn" id="pz-solution">Soluzione</button>' +
     '<button class="btn" id="pz-retry">↺ Riprova</button><button class="btn primary" id="pz-next" disabled>Avanti</button></div>';
   var msg = $('#pz-msg', container);
@@ -2076,12 +2139,14 @@ function renderPuzzle(container, opts) {
       if (solved) state.puzzles.solved = (state.puzzles.solved || 0) + 1;
       if (!isObj(state.puzzles.seen)) state.puzzles.seen = {};
       state.puzzles.seen[puzzle.id] = { at: now(), success: !!solved, hints: hints };
-      updatePuzzleRating(puzzle, solved, hints);
+      updatePuzzleRating(puzzle, solved, hints, errors);
       if (!Array.isArray(state.puzzles.review)) state.puzzles.review = [];
       state.puzzles.review = state.puzzles.review.filter(function (r) {
         return !(isObj(r) && String(r.id) === String(puzzle.id));
       });
-      if (!solved) {
+      if (!solved || hints >= 3 || errors > 0) {
+        /* Assistito/sbagliato prima: non e' un ricordo perfetto,
+           il puzzle torna nel ripasso anche se alla fine risolto. */
         state.puzzles.review.push({
           id: puzzle.id, fen: puzzle.fen, moves: (puzzle.moves || []).slice(),
           rating: puzzle.rating || 1300, themes: (puzzle.themes || []).slice(),
@@ -2108,11 +2173,14 @@ function renderPuzzle(container, opts) {
     next.onclick = function () {
       if (nextClicked) return; nextClicked = true; next.disabled = true;
       if (opts.onDone) {
-        /* In sessione conta l'esito del primo tentativo, non della pratica. */
-        opts.onDone(practice && opts.practiceOutcome != null ? opts.practiceOutcome : solved);
+        /* In sessione conta l'esito del primo tentativo, non della pratica;
+           con errori o mossa rivelata dall'indizio non e' perfetto. */
+        opts.onDone(practice && opts.practiceOutcome != null ? opts.practiceOutcome
+          : (solved && errors === 0 && hints < 3));
       } else {
         var o2 = {}; for (var k in opts) o2[k] = opts[k];
         delete o2.puzzle; delete o2.practice; delete o2.practiceOutcome;
+        delete o2.carryHints; delete o2.carryErrors;
         renderPuzzle(container, o2);
       }
     };
@@ -2204,6 +2272,12 @@ function renderPuzzle(container, opts) {
     if (finished || practice) {
       o2.practice = true;
       if (o2.practiceOutcome == null) o2.practiceOutcome = outcome;
+      delete o2.carryHints; delete o2.carryErrors;
+    } else if (hints > 0 || errors > 0 || idx > 1) {
+      /* Riprova a meta' tentativo: indizi/errori/progresso non si
+         azzerano, altrimenti rating e ripasso si aggirano gratis. */
+      o2.carryHints = hints; o2.carryErrors = errors;
+      toast('Riprova con gli stessi indizi ed errori contati: niente azzeramento.');
     }
     renderPuzzle(container, o2);
   };
@@ -2261,7 +2335,7 @@ function renderMistake(container, mistake, opts) {
     '<div class="row"><span class="chip warn">' + esc(themeName(mistake.theme || 'errore')) + '</span>' +
     (mistake.sanPlayed ? '<span class="chip">Avevi giocato ' + esc(sanIt(mistake.sanPlayed)) + '</span>' : '') + '</div>' +
     '<div class="board-wrap"><div id="mk-board"></div></div>' +
-    '<div id="mk-msg" class="feedback">Tocca a te col ' + (userColor === 'w' ? 'Bianco' : 'Nero') + ': trova la mossa che hai mancato.</div>' +
+    '<div id="mk-msg" class="feedback" aria-live="polite">Tocca a te col ' + (userColor === 'w' ? 'Bianco' : 'Nero') + ': trova la mossa che hai mancato.</div>' +
     '<div class="controls"><button class="btn" id="mk-hint">💡 Indizio</button><button class="btn" id="mk-show">Mostra</button>' +
     '<button class="btn primary" id="mk-next" disabled>Avanti</button></div>';
   var msg = $('#mk-msg', container);
@@ -2300,14 +2374,20 @@ function renderMistake(container, mistake, opts) {
   function complete(ok) {
     if (finished || !ct.alive()) return;
     finished = true; busy = false;
+    /* Indizio che rivela pezzo/mossa: successo assistito, la SRS
+       NON avanza (reps fermi, ricontrollo domani) e in sessione
+       non conta come ricordo perfetto. */
+    var assisted = ok && hints > 0;
+    var cleanOk = ok && !assisted;
     var intervals = [1, 3, 7, 16, 35];
-    mistake.reps = ok ? (mistake.reps || 0) + 1 : 0;
+    mistake.reps = cleanOk ? (mistake.reps || 0) + 1 : (ok ? (mistake.reps || 0) : 0);
     mistake.intervalDays = intervals[clamp(mistake.reps - 1, 0, intervals.length - 1)] || 1;
-    if (!ok) mistake.intervalDays = 1;
+    if (!cleanOk) mistake.intervalDays = 1;
     mistake.due = now() + mistake.intervalDays * 86400000;
     save();
     msg.className = 'feedback ' + (ok ? 'good' : 'warn');
-    msg.innerHTML = '<div class="fb-title">' + (ok ? 'Esatto ✓' : 'La mossa era ' + esc(sanIt(mistake.sanBest || sanOfUci(mistake.fen, mistake.bestUci)))) + '</div>' +
+    msg.innerHTML = '<div class="fb-title">' + (assisted ? 'Esatto, ma con indizio' : ok ? 'Esatto ✓' : 'La mossa era ' + esc(sanIt(mistake.sanBest || sanOfUci(mistake.fen, mistake.bestUci)))) + '</div>' +
+      (assisted ? '<p>Con l’indizio non conta come ricordo perfetto: la posizione torna presto, senza avanzare nel ripasso.</p>' : '') +
       (mistake.explanation ? '<p>' + esc(mistake.explanation) + '</p>' : '') +
       '<p class="small muted">Questa posizione tornerà tra ' + mistake.intervalDays + (mistake.intervalDays === 1 ? ' giorno' : ' giorni') + '.</p>';
     feedback(ok ? 'good' : 'bad');
@@ -2315,7 +2395,7 @@ function renderMistake(container, mistake, opts) {
     var mkNextClicked = false;
     next.onclick = function () {
       if (mkNextClicked) return; mkNextClicked = true; next.disabled = true;
-      if (opts.onDone) opts.onDone(ok);
+      if (opts.onDone) opts.onDone(cleanOk);
       else { var due = dueMistakes(); if (due.length) renderMistake(container, due[0], opts); else go('allenati'); }
     };
     board.render();
@@ -2437,11 +2517,11 @@ function renderOpeningTrainer(container, arg, mode, opts) {
   opts = opts || {};
   if (!arg || !arg.opening || !arg.line) { container.innerHTML = '<div class="feedback warn">Apertura non disponibile.</div>'; if (opts.onDone) { var ct0 = compToken(container); ct0.later(function () { if (ct0.alive()) opts.onDone(false); }, 600); } return; }
   var op = arg.opening, line = arg.line, moves = line.movesUci || [], notes = line.notes || {};
-  var chess = newChess(), ply = 0, errors = 0, finished = false;
+  var chess = newChess(), ply = 0, errors = 0, finished = false, progressCounted = false;
   var ct = compToken(container), oppTimer = null;
   container.innerHTML = '<p class="muted small">' + esc(op.name) + ' — ' + esc(line.name) + ' · ' + (mode === 'impara' ? 'segui le mosse e il perché' : 'trova tu le mosse del repertorio') + '</p>' +
     '<div class="board-wrap"><div id="op-board"></div></div>' +
-    '<div id="op-msg" class="feedback"></div>' +
+    '<div id="op-msg" class="feedback" aria-live="polite"></div>' +
     '<div class="controls">' +
     (mode === 'impara' ? '<button class="btn" id="op-prev">‹ Indietro</button><button class="btn primary" id="op-next">Avanti ›</button><button class="btn" id="op-restart">↺ Da capo</button>' : '<button class="btn" id="op-hint">💡 Indizio</button><button class="btn" id="op-restart">↺ Da capo</button>') +
     (opts.onDone ? '<button class="btn primary" id="op-done" disabled>Avanti</button>' : '') + '</div>' +
@@ -2485,7 +2565,13 @@ function renderOpeningTrainer(container, arg, mode, opts) {
     if (ply >= moves.length) {
       finished = true;
       var key = op.id + ':' + line.name;
-      if (mode === 'ricorda') { if (!isObj(state.openings.progress)) state.openings.progress = {}; state.openings.progress[key] = numOr(state.openings.progress[key], 0) + 1; save(); }
+      if (mode === 'ricorda' && errors === 0 && !progressCounted) {
+        /* Solo ricordo pulito (niente errori/indizi), una volta sola:
+           Da capo + ricompleta non gonfia il contatore. */
+        progressCounted = true;
+        if (!isObj(state.openings.progress)) state.openings.progress = {};
+        state.openings.progress[key] = numOr(state.openings.progress[key], 0) + 1; save();
+      }
       msg.className = 'feedback good';
       msg.innerHTML = '<div class="fb-title">Linea completata ✓</div>' + esc(op.plan || 'Ora conosci il piano: sviluppo, sicurezza del re e rottura centrale.');
       var doneBtn = $('#op-done', container);
@@ -2533,11 +2619,17 @@ function renderOpeningTrainer(container, arg, mode, opts) {
   var hint = $('#op-hint', container);
   if (hint) hint.onclick = function () {
     var expected = moves[ply]; if (!expected) return;
+    errors++; /* indizio che rivela la mossa = non ricordata da solo */
     board.hintSquare = expected.slice(0, 2);
     board.setArrows([{ from: expected.slice(0, 2), to: expected.slice(2, 4) }]); board.render();
     msg.className = 'feedback warn'; msg.textContent = 'La mossa è ' + sanOfUci(chess.fen(), expected) + '.';
   };
-  $('#op-restart', container).onclick = function () { errors = 0; if (oppTimer) { clearTimeout(oppTimer); oppTimer = null; } board.setArrows([]); rebuild(0); maybeOpponent(); };
+  $('#op-restart', container).onclick = function () {
+    /* Da capo in Ricorda NON azzera errori/indizi gia' fatti. */
+    if (mode !== 'ricorda') errors = 0;
+    if (oppTimer) { clearTimeout(oppTimer); oppTimer = null; }
+    board.setArrows([]); rebuild(0); maybeOpponent();
+  };
   update(); maybeOpponent();
 }
 
@@ -2569,7 +2661,7 @@ function renderEndgame(container, eg, opts) {
     '<div class="row"><span class="chip ' + (eg.goal === 'patta' ? 'warn' : 'good') + '">Obiettivo: ' + (eg.goal === 'patta' ? 'patta' : 'vittoria') + ' col ' + (userColor === 'w' ? 'Bianco' : 'Nero') + '</span></div>' +
     '<p>' + esc(eg.idea || '') + '</p>' +
     '<div class="board-wrap"><div id="eg-board"></div></div>' +
-    '<div id="eg-msg" class="feedback">' + (engineFirst ? 'Tocca al motore per primo: osserva la sua mossa' + (eg.id === 'zugzwang' ? ' (in zugzwang chi muove è in difficoltà)' : '') + ', poi tocca a te.' : 'Tocca a te. Gioca contro il motore, che difende sul serio.') + '</div>' +
+    '<div id="eg-msg" class="feedback" aria-live="polite">' + (engineFirst ? 'Tocca al motore per primo: osserva la sua mossa' + (eg.id === 'zugzwang' ? ' (in zugzwang chi muove è in difficoltà)' : '') + ', poi tocca a te.' : 'Tocca a te. Gioca contro il motore, che difende sul serio.') + '</div>' +
     '<div class="controls"><button class="btn" id="eg-hint">💡 Indizio</button><button class="btn" id="eg-check">Verifica obiettivo</button>' +
     '<button class="btn" id="eg-retry">↺ Riprova</button><button class="btn primary" id="eg-next" disabled>Avanti</button></div>';
   var msg = $('#eg-msg', container);
@@ -2783,7 +2875,13 @@ function importStudies(text) {
   if (!Array.isArray(state.studies)) state.studies = [];
   var chunks = splitPgnGames(text);
   if (!chunks.length) chunks = [text];
-  chunks.forEach(function (chunk) {
+  var studyKeys = new Set();
+  state.studies.forEach(function (st) {
+    if (isObj(st)) studyKeys.add((st.startFen || '') + '\n' +
+      (st.movesUci || []).join(' '));
+  });
+  chunks.forEach(function (chunk, chunkIdx) {
+    if (chunkIdx >= 200) { out.skipped++; return; } /* cap come Progressi */
     if (state.studies.length >= 100) { out.skipped++; return; }
     var headers = parsePgnHeaders(chunk);
     var c = newChess();
@@ -2794,11 +2892,9 @@ function importStudies(text) {
     var startFen = null;
     if (headers.FEN && tryChess(headers.FEN) && headers.FEN !== START_FEN) startFen = headers.FEN;
     else if (hist[0] && hist[0].before !== START_FEN) startFen = hist[0].before;
-    var isDup = state.studies.some(function (s) {
-      return isObj(s) && (s.movesUci || []).join(' ') === movesUci.join(' ') &&
-        (s.startFen || null) === (startFen || null);
-    });
-    if (isDup) { out.duplicates++; return; }
+    var studyKey = (startFen || '') + '\n' + movesUci.join(' ');
+    if (studyKeys.has(studyKey)) { out.duplicates++; return; }
+    studyKeys.add(studyKey);
     state.studies.push({
       id: uid(), title: pgnTitle(headers),
       white: cleanImportedTitle(headers.White), black: cleanImportedTitle(headers.Black),
@@ -2820,14 +2916,17 @@ function importStudies(text) {
 function importPersonalPuzzles(text) {
   var out = { added: 0, duplicates: 0, skipped: 0, invalid: 0 };
   if (!Array.isArray(state.personalPuzzles)) state.personalPuzzles = [];
+  var puzzleKeys = new Set();
+  state.personalPuzzles.forEach(function (pp) {
+    if (isObj(pp)) puzzleKeys.add(pp.fen + '\n' + (pp.moves || []).join(' '));
+  });
   function addPuzzle(title, fen, moves) {
     if (state.personalPuzzles.length >= 500) { out.skipped++; return; }
     if (!fen || validateFenStrict(fen) || !moves.length || moves.length > 60 ||
         !validUciSequence(fen, moves)) { out.invalid++; return; }
-    var isDup = state.personalPuzzles.some(function (p) {
-      return isObj(p) && p.fen === fen && (p.moves || []).join(' ') === moves.join(' ');
-    });
-    if (isDup) { out.duplicates++; return; }
+    var puzzleKey = fen + '\n' + moves.join(' ');
+    if (puzzleKeys.has(puzzleKey)) { out.duplicates++; return; }
+    puzzleKeys.add(puzzleKey);
     state.personalPuzzles.push({
       id: uid(), title: cleanImportedTitle(title) || 'Puzzle personale',
       fen: fen, moves: moves.slice(), createdAt: now()
@@ -2837,7 +2936,8 @@ function importPersonalPuzzles(text) {
   var lines = String(text).split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
   var fenLines = lines.filter(function (l) { return l.indexOf('|') >= 0; });
   if (fenLines.length) {
-    fenLines.forEach(function (line) {
+    fenLines.forEach(function (line, lineIdx) {
+      if (lineIdx >= 200) { out.skipped++; return; } /* cap come Progressi */
       var parts = line.split('|');
       var fen = (parts[0] || '').trim();
       var moves = (parts.slice(1).join(' ') || '').trim().split(/[\s,]+/).filter(Boolean);
@@ -2850,7 +2950,8 @@ function importPersonalPuzzles(text) {
   }
   var chunks = splitPgnGames(text);
   if (!chunks.length) chunks = [text];
-  chunks.forEach(function (chunk) {
+  chunks.forEach(function (chunk, chunkIdx) {
+    if (chunkIdx >= 200) { out.skipped++; return; } /* cap come Progressi */
     var headers = parsePgnHeaders(chunk);
     if (!headers.FEN || !tryChess(headers.FEN)) { out.invalid++; return; }
     var c = newChess();
@@ -3355,7 +3456,7 @@ function renderPersonalPuzzle(container, puzzle) {
       direct ? 'Trova la mossa vincente.' : 'L’avversario muove per primo: poi trova la combinazione.') +
     '<div class="row"><span class="chip">Tu: ' + (userColor === 'w' ? 'Bianco' : 'Nero') + '</span></div>' +
     '<div class="board-wrap"><div id="pp-board"></div></div>' +
-    '<div id="pp-msg" class="feedback">' + (direct ? 'Tocca a te.' : 'Osserva la mossa dell’avversario…') + '</div>' +
+    '<div id="pp-msg" class="feedback" aria-live="polite">' + (direct ? 'Tocca a te.' : 'Osserva la mossa dell’avversario…') + '</div>' +
     '<div class="controls"><button class="btn" id="pp-hint">💡 Indizio</button>' +
     '<button class="btn" id="pp-solution">Soluzione</button>' +
     '<button class="btn" id="pp-retry">↺ Riprova</button>' +
@@ -3630,6 +3731,12 @@ function upsertFriendGame(fg) {
       idx = -1;
     } else {
       if (!fg.myColor && old.myColor) fg.myColor = old.myColor;
+      if (isMovePrefix(fg.moves, old.moves)) {
+        /* Link vecchio o a parita' di mosse: nomi e proposta patta
+           locali non regrediscono a quelli del link. */
+        fg.names = old.names;
+        fg.offerDraw = old.offerDraw; fg.offerBy = old.offerBy;
+      }
       if (fg.moves.length < old.moves.length) {
         fg.moves = old.moves; fg.offerDraw = old.offerDraw; fg.offerBy = old.offerBy;
         fg.drawAgreed = old.drawAgreed; fg.resigned = old.resigned;
@@ -3663,13 +3770,23 @@ function copyText(text, okMsg) {
       ta.remove();
       if (ok) return done();
     } catch (e) {}
-    var m = modal('<h2 style="margin-top:0">Copia il link</h2>' +
-      '<p class="muted">Copia tutto il testo qui sotto e mandalo all’amico.</p>' +
-      '<textarea id="copy-fallback" readonly>' + esc(text) + '</textarea>' +
-      '<button class="btn primary block" id="copy-fallback-ok" style="margin-top:12px">Fatto</button>');
-    var ta2 = $('#copy-fallback', m); if (ta2) { ta2.focus(); ta2.select(); }
-    $('#copy-fallback-ok', m).onclick = closeModal;
-    return true;
+    /* Copia automatica fallita: NON dichiarare inviato. Solo il
+       pulsante esplicito 'Ho copiato e inviato' conferma; chiudere
+       la finestra = non inviato, il pulsante di invio resta vivo. */
+    return new Promise(function (resolve) {
+      var settled = false;
+      var m = modal('<h2 style="margin-top:0">Copia il link</h2>' +
+        '<p class="muted">La copia automatica non è riuscita. Copia tutto il testo qui sotto, mandalo all’amico, poi conferma.</p>' +
+        '<textarea id="copy-fallback" readonly>' + esc(text) + '</textarea>' +
+        '<button class="btn primary block" id="copy-fallback-ok" style="margin-top:12px">Ho copiato e inviato</button>' +
+        '<button class="btn block" id="copy-fallback-no" style="margin-top:8px">Non ancora</button>',
+        function () { if (!settled) { settled = true; resolve(false); } });
+      var ta2 = $('#copy-fallback', m); if (ta2) { ta2.focus(); ta2.select(); }
+      $('#copy-fallback-ok', m).onclick = function () {
+        settled = true; modalOnClose = null; closeModal(); resolve(true);
+      };
+      $('#copy-fallback-no', m).onclick = function () { closeModal(); };
+    });
   }
 }
 /* Condividi il link: foglio di condivisione del sistema (WhatsApp ecc.)
@@ -3820,6 +3937,7 @@ function renderFriendGame(view, fg) {
   var pending = false;   /* cambiamento locale non ancora condiviso */
   var pendingMove = false; /* mossa locale annullabile prima dell'invio */
   var sent = false;      /* già condiviso in questa apertura: niente doppia mossa */
+  var sentWhat = null;   /* invite|move|offer|resign|drawAccept|link: wording banner onesto */
   var orientation = fg.myColor || chess.turn();
   var board = null;
 
@@ -3828,7 +3946,16 @@ function renderFriendGame(view, fg) {
     var st = status();
     return !st.over && !!fg.myColor && chess.turn() === fg.myColor;
   }
-  function canMove() { return myTurn() && !pending && !sent; }
+  function offerPendingOnly() {
+    return pending && !pendingMove && fg.offerDraw &&
+      fg.offerBy === fg.myColor && !fg.resigned && !fg.drawAgreed;
+  }
+  function canMove() {
+    /* Proposta patta standalone (pronta o gia' inviata) al proprio
+       turno NON blocca la mossa: si muove e si (ri)invia tutto. */
+    return myTurn() && (!pending || offerPendingOnly()) &&
+      (!sent || sentWhat === 'offer');
+  }
   function incomingOffer() {
     return fg.offerDraw && !fg.drawAgreed && !status().over &&
       fg.myColor && fg.offerBy && fg.offerBy !== fg.myColor;
@@ -3865,8 +3992,17 @@ function renderFriendGame(view, fg) {
         (pendingMove ? 'Controllala: puoi annullarla, oppure inviala all’amico col pulsante qui sotto.'
           : 'Inviala all’amico col pulsante qui sotto perché la veda.') + '</div>';
     } else if (sent) {
-      banner = '<div class="feedback"><div class="fb-title">✅ Mossa inviata, in attesa</div>' +
-        'Ora tocca all’amico: quando ti rimanda il link aggiornato, aprilo per rispondere.</div>';
+      banner = '<div class="feedback"><div class="fb-title">✅ ' +
+        (sentWhat === 'invite' ? 'Invito inviato, in attesa'
+          : sentWhat === 'offer' && myTurn() ? 'Proposta di patta inviata: ora fai la tua mossa'
+          : sentWhat === 'offer' ? 'Proposta di patta inviata, in attesa'
+          : sentWhat === 'resign' ? 'Abbandono inviato'
+          : sentWhat === 'drawAccept' ? 'Patta accettata e inviata'
+          : sentWhat === 'link' ? 'Link inviato, in attesa'
+          : 'Mossa inviata, in attesa') + '</div>' +
+        (sentWhat === 'offer' && myTurn()
+          ? 'La proposta è partita da sola: gioca la mossa e inviala, la proposta resta valida.'
+          : 'Ora tocca all’amico: quando ti rimanda il link aggiornato, aprilo per rispondere.') + '</div>';
     } else if (!st.over && fg.myColor && !myTurn()) {
       banner = '<div class="feedback"><div class="fb-title">In attesa dell’amico</div>' +
         'Tocca a ' + esc(fg.names[chess.turn()]) + '. Se non ha ricevuto il link, rimandaglielo col pulsante qui sotto.</div>';
@@ -3899,9 +4035,11 @@ function renderFriendGame(view, fg) {
       (pendingMove && hist.length && !fg.resigned && !fg.drawAgreed
         ? '<button class="btn" id="amico-undo">↩ Annulla mossa</button>' : '') +
       '<button class="btn" id="amico-flip">⇅ Capovolgi</button>' +
-      (!st.over && fg.myColor && !sent
-        ? '<button class="btn" id="amico-offer" ' + (fg.offerDraw ? 'disabled' : '') + '>½ Proponi patta</button>' +
-          '<button class="btn danger" id="amico-resign">🏳 Abbandona</button>' : '') +
+      (!st.over && fg.myColor && (!sent || sentWhat === 'offer')
+        ? '<button class="btn" id="amico-offer" ' +
+          (fg.offerDraw || !fg.moves.length ? 'disabled title="Disponibile dopo la prima mossa"' : '') + '>½ Proponi patta</button>' +
+          '<button class="btn danger" id="amico-resign" ' +
+          (!fg.moves.length ? 'disabled title="Disponibile dopo la prima mossa"' : '') + '>🏳 Abbandona</button>' : '') +
       (st.over ? '<button class="btn primary" id="amico-rematch">🔁 Rivincita</button>' +
         '<button class="btn primary" id="amico-analyze">📊 Analizza partita</button>' : '') +
       '<button class="btn" id="amico-pgn">📋 Copia PGN</button>' +
@@ -3930,7 +4068,7 @@ function renderFriendGame(view, fg) {
         fg._offerBeforeMove = (fg.offerDraw && fg.offerBy !== fg.myColor)
           ? { offerDraw: fg.offerDraw, offerBy: fg.offerBy } : null;
         if (fg.offerDraw && fg.offerBy !== fg.myColor) { fg.offerDraw = false; fg.offerBy = null; }
-        pending = true; pendingMove = true;
+        pending = true; pendingMove = true; sent = false; sentWhat = null;
         feedback(m.captured ? 'capture' : (chess.inCheck() ? 'check' : 'good'));
         draw();
         return true;
@@ -3964,11 +4102,16 @@ function renderFriendGame(view, fg) {
       var kind = fg.resigned && fg.resigned === fg.myColor ? 'resign'
         : fg.drawAgreed ? 'drawAccept'
         : (!fg.moves.length ? 'invite' : 'move');
+      var what = pendingMove ? 'move'
+        : fg.resigned ? 'resign'
+        : fg.drawAgreed ? 'drawAccept'
+        : !fg.moves.length ? 'invite'
+        : (pending && fg.offerDraw ? 'offer' : 'link');
       shareFriendLink(fg, friendShareText(fg, chess, hist, kind)).then(function (shared) {
         sharingFriend = false;
         if (!shared || !ct.alive()) { if (sendBtn) sendBtn.disabled = false; return; }
         upsertFriendGame(fg);
-        pending = false; pendingMove = false; sent = true;
+        pending = false; pendingMove = false; sent = true; sentWhat = what;
         lastFriendHash = '#amico=' + friendPayload(fg);
         try { history.replaceState(null, '', lastFriendHash); } catch (e) {}
         draw();
@@ -3996,6 +4139,7 @@ function renderFriendGame(view, fg) {
     };
     var offerBtn = $('#amico-offer', view);
     if (offerBtn) offerBtn.onclick = function () {
+      if (!fg.moves.length) { toast('Prima fai o ricevi la prima mossa: la partita non è ancora iniziata.'); return; }
       fg.offerDraw = true; fg.offerBy = fg.myColor;
       pending = true;
       toast('Proposta di patta pronta: inviala col pulsante di invio (con o senza mossa).');
@@ -4003,6 +4147,7 @@ function renderFriendGame(view, fg) {
     };
     var resignBtn = $('#amico-resign', view);
     if (resignBtn) resignBtn.onclick = function () {
+      if (!fg.moves.length) { toast('Prima fai o ricevi la prima mossa: la partita non è ancora iniziata.'); return; }
       confirmModal('Abbandonare la partita?',
         'Perdi la partita contro ' + esc(fg.names[fg.myColor === 'w' ? 'b' : 'w']) +
         '. Dovrai inviare il link aggiornato perché l’amico lo veda.',
@@ -4080,8 +4225,12 @@ function botLadder() {
   if (!Array.isArray(state.botLadder.beaten)) state.botLadder.beaten = [];
   return state.botLadder;
 }
+var startGameBusy = false; /* anti doppio tap avvio (bot/Max/libero) */
 function startBotGame(bot, color) {
+  if (startGameBusy) return;
+  startGameBusy = true;
   confirmOverwriteCurrentGame().then(function (ok) {
+    startGameBusy = false;
     if (!ok) return;
     var game = { id: 'bot-' + bot.id + '-' + uid(), playerColor: color || 'w', level: bot.level, mode: 'allenamento',
       tc: 'nessuno', fen: null, startFen: null, pgn: '', movesUci: [], clocks: null,
@@ -4225,21 +4374,33 @@ function gameFromImportedPgn(pgn, meta) {
 }
 function addImportedGames(list) {
   var added = [], duplicates = 0;
+  /* Chiavi dedup precalcolate una volta (niente quadratico):
+     sourceIds, mosse+nomi di tutte, mosse+nomi solo senza sourceId.
+     Semantica invariata: con entrambi gli sourceId decide SOLO
+     sourceId; senza, decidono mosse+nomi. */
+  var sourceIds = new Set(), allKeys = new Set(), noIdKeys = new Set();
+  function dedupKey(moves, white, black) {
+    return (moves || []).join(' ') + '\n' + (white || '') + '\n' + (black || '');
+  }
+  (state.games || []).forEach(function (x) {
+    if (!isObj(x)) return;
+    var xsid = x.sourceId || pgnMetaHeader(x, 'SourceId');
+    var key = dedupKey(gameMovesUci(x), x.white, x.black);
+    allKeys.add(key);
+    if (xsid) sourceIds.add(xsid); else noIdKeys.add(key);
+  });
   list.forEach(function (g) {
     if (!g) return;
-    var dup = (state.games || []).some(function (x) {
-      if (!isObj(x)) return false;
-      var gsid = g.sourceId || pgnMetaHeader(g, 'SourceId'), xsid = x.sourceId || pgnMetaHeader(x, 'SourceId');
-      /* Entrambi gli sourceId presenti: decide SOLO sourceId. Stesse
-         mosse/nomi con id diversi sono partite diverse (rivincite
-         identiche, trasposizioni da account diversi). */
-      if (gsid && xsid) return xsid === gsid;
-      return gameMovesUci(x).join(' ') === g.movesUci.join(' ') &&
-        (x.white || '') === (g.white || '') && (x.black || '') === (g.black || '');
-    });
+    var gsid = g.sourceId || pgnMetaHeader(g, 'SourceId');
+    var key = dedupKey(g.movesUci, g.white, g.black);
+    var dup = gsid
+      ? (sourceIds.has(gsid) || noIdKeys.has(key))
+      : allKeys.has(key);
     if (dup) { duplicates++; return; }
     if (CC.store && CC.store.addGame) { try { CC.store.addGame(state, g); } catch (e) { state.games.push(g); } }
     else state.games.push(g);
+    allKeys.add(key);
+    if (gsid) sourceIds.add(gsid); else noIdKeys.add(key);
     added.push(g);
   });
   if (added.length) save(true);
@@ -4351,10 +4512,11 @@ function repetitionFlags(positions) {
 function analyzeOneGame(game, ms, isCancelled, onPos) {
   var built = chessFromGame(game), moves = built.moves;
   if (!moves.length) return Promise.resolve(null);
-  if (analysesFromCache(game, moves)) {
-    var cached = analysesFromCache(game, moves);
-    return Promise.resolve({ analyses: cached.analyses, moves: moves, cached: true });
-  }
+  var cachedBatch = analysesFromCache(game, moves);
+  if (cachedBatch && !cachedBatch.degraded &&
+      cachedBatch.engine !== 'fallback') {
+    return Promise.resolve({ analyses: cachedBatch.analyses, moves: moves, cached: true });
+  } /* cache degradata/di riserva: il batch la rifa', non la conta fatta */
   var positions = [moves[0].before].concat(moves.map(function (m) { return m.after; }));
   var repeated = repetitionFlags(positions);
   var evals = [], i = 0, skippedPositions = 0, consecutiveSkips = 0;
@@ -4429,7 +4591,8 @@ function analyzeOneGame(game, ms, isCancelled, onPos) {
     game.grade = slimGrade(side === 'w' ? gW : gB);
     game.gradeSide = side;
     game.gradeW = slimGrade(gW); game.gradeB = slimGrade(gB);
-    game.analysisCache = slimAnalysisCache(analyses, ms, eco);
+    game.analysisCache = slimAnalysisCache(analyses, ms, eco,
+      { degraded: skippedPositions > 0 });
     if (eco) game.opening = { eco: eco.code, name: eco.name };
     var themes = {};
     analyses.forEach(function (a) {
@@ -4498,6 +4661,7 @@ function screenImporta(view) {
   var imported = (state.games || []).filter(function (g) { return isObj(g) && isOnlineImported(g); });
   var cancelled = false;
   var batchRunning = false; /* guardia anti doppio avvio (doppio tap/conferma) */
+  var downloading = false;
   onCleanup(function () { cancelled = true; });
   view.innerHTML = backBtn('progressi', 'Progressi') +
     header('Importa partite', 'Scarica le tue partite da Chess.com e Lichess e analizzale tutte: pattern, fasi deboli, aperture e temi di errore. Privacy: lo username viene inviato solo al sito scelto per scaricare le partite pubbliche; analisi e dati restano sul telefono.') +
@@ -4521,7 +4685,9 @@ function screenImporta(view) {
   function renderActions() {
     var el = $('#imp-actions', view); if (!el) return;
     var list = (state.games || []).filter(function (g) { return isObj(g) && isOnlineImported(g); });
-    var todo = list.filter(function (g) { return !g.analysisCache; });
+    var todo = list.filter(function (g) {
+      return !g.analysisCache || analysisCacheDegraded(g);
+    });
     var positions = todo.reduce(function (sum, g) { return sum + gameMovesUci(g).length + 1; }, 0);
     var depthMs = validAnalysisMs(settings().analysisMs);
     el.innerHTML = list.length
@@ -4548,6 +4714,7 @@ function screenImporta(view) {
       };
     });
     var btn = $('#imp-analyze', view);
+    if (btn) btn.disabled = batchRunning;
     if (btn) btn.onclick = function () {
       if (batchRunning) return;
       batchRunning = true; /* prenota subito: la conferma è async */
@@ -4613,6 +4780,8 @@ function screenImporta(view) {
       if (cancelled || idx >= todo.length) {
         batchRunning = false;
         releaseWake();
+        var goBtn2 = $('#imp-go', view);
+        if (goBtn2 && !downloading) goBtn2.disabled = false;
         status(cancelled ? 'Analisi annullata: ' + done + ' partite completate e salvate.'
           : 'Analisi completata: ' + done + ' partite' + (failed ? ', ' + failed + ' fallite' : '') + '.', cancelled ? 'warn' : 'good');
         renderActions(); return;
@@ -4637,9 +4806,12 @@ function screenImporta(view) {
     nextGame();
   }
   $('#imp-go', view).onclick = function () {
+    if (batchRunning) { status('Analisi batch in corso: aspetta che finisca prima di scaricare altre partite.', 'warn'); return; }
+    if (downloading) return;
     var cc = cleanUsername($('#imp-cc', view).value), li = cleanUsername($('#imp-li', view).value);
     if (!cc && !li) { status('Inserisci almeno uno username (Chess.com o Lichess).', 'warn'); return; }
     names.chesscom = cc; names.lichess = li; save();
+    downloading = true;
     var btn = $('#imp-go', view); btn.disabled = true;
     status('<span class="spin"></span> Scarico le partite…');
     var jobs = [];
@@ -4648,7 +4820,8 @@ function screenImporta(view) {
     Promise.all(jobs.map(function (p) {
       return p.catch(function (e) { return { error: e.message || String(e) }; });
     })).then(function (results) {
-      btn.disabled = false;
+      downloading = false;
+      btn.disabled = batchRunning; /* mai riabilitare il download durante il batch */
       var all = [], errors = [];
       results.forEach(function (r) {
         if (r.error) errors.push(r.error); else all = all.concat(r.games);
@@ -5322,6 +5495,7 @@ function screenLive(view, arg) {
   window.addEventListener('online', onlineHandler);
   function cleanup() {
     destroyed = true;
+    if (liveExitGuard === confirmLiveExit) liveExitGuard = null;
     liveGameActive = false;
     if (clockTimer) clearInterval(clockTimer);
     if (heartbeatTimer) clearInterval(heartbeatTimer);
@@ -5339,6 +5513,14 @@ function screenLive(view, arg) {
     if (window.__ccLiveCode === code) window.__ccLiveCode = '';
     if (board) board.destroy();
   }
+  function confirmLiveExit() {
+    if (code && !over && plyOf() > 0)
+      return confirmModal('Uscire dalla partita live?',
+        'La partita è in corso: per rientrare ti servirà di nuovo il codice stanza.',
+        'Esci');
+    return null; /* lobby/partita finita/0 mosse: uscita libera */
+  }
+  liveExitGuard = confirmLiveExit;
   onCleanup(cleanup);
   function peerAvailable() { return typeof window.Peer === 'function'; }
   function relayAvailable() {
@@ -5555,13 +5737,14 @@ function screenLive(view, arg) {
       toast('Rivincita: colori invertiti.');
     };
     $('#live-leave', root).onclick = function () {
-      if (code && !over && plyOf() > 0) {
-        confirmModal('Uscire dalla partita live?',
-          'La partita è in corso: per rientrare ti servirà di nuovo il codice stanza.',
-          'Esci').then(function (ok) { if (ok && !destroyed) { cleanup(); go('gioca'); } });
+      var guardPromise = confirmLiveExit();
+      if (guardPromise) {
+        guardPromise.then(function (ok) {
+          if (ok && !destroyed) { cleanup(); go('gioca', { skipLiveGuard: true }); }
+        });
         return;
       }
-      cleanup(); go('gioca');
+      cleanup(); go('gioca', { skipLiveGuard: true });
     };
     function sendChat() {
       var input = $('#live-chat-in', root);
@@ -6290,8 +6473,12 @@ function screenGioca(view, arg) {
       : 'Allenamento: eval profonda (2 s), linea migliore visibile, consigli e anti-blunder attivi.';
   });
   $('#g-max-start').onclick = function () {
+    if (startGameBusy) return;
+    startGameBusy = true;
+    $('#g-max-start').disabled = true;
     confirmOverwriteCurrentGame().then(function (ok) {
-      if (!ok) return;
+      startGameBusy = false;
+      if (!ok) { var mb = $('#g-max-start', view); if (mb) mb.disabled = false; return; }
       sel.maxMs = validEngineMaxMs(Number(sel.maxMs));
       settings().engineMaxMs = sel.maxMs; save(true);
       var color = sel.maxColor === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : sel.maxColor;
@@ -6306,8 +6493,12 @@ function screenGioca(view, arg) {
     });
   };
   $('#g-start').onclick = function () {
+    if (startGameBusy) return;
+    startGameBusy = true;
+    $('#g-start').disabled = true;
     confirmOverwriteCurrentGame().then(function (ok) {
-      if (!ok) return;
+      startGameBusy = false;
+      if (!ok) { var sb = $('#g-start', view); if (sb) sb.disabled = false; return; }
       settings().level = sel.level; save(true);
       var color = sel.color === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : sel.color;
       var tc = TIME_CONTROLS[sel.tc];
@@ -6576,6 +6767,7 @@ function renderGame(view, game) {
       return true;
     };
     if (clone.isCheckmate()) return Promise.resolve(commit());
+    var terminalDraw = clone.isStalemate() || clone.isDraw();
     if (training && settings().antiBlunder && engineReady()) {
       busy = true; syncUndo(); say('<div class="fb-title"><span class="spin"></span> Controllo la mossa…</div>');
       /* Deadline DURA 6 s per l'intero controllo: le due analyze
@@ -6593,28 +6785,35 @@ function renderGame(view, game) {
       .then(function (res) {
         busy = false; syncUndo();
         if (over || !ct.alive()) return false; /* partita finita/scartata nel frattempo: niente modale ne' mosse */
-        if (!res || !res[0] || !res[1] ||
+        if (!res || !res[0] ||
             !(res[0].lines && res[0].lines[0]) ||
-            !(res[1].lines && res[1].lines[0]) ||
-            res[0].timeout || res[1].timeout ||
-            res[0].cancelled || res[1].cancelled)
+            res[0].timeout || res[0].cancelled ||
+            (!terminalDraw && (!res[1] ||
+              !(res[1].lines && res[1].lines[0]) ||
+              res[1].timeout || res[1].cancelled)))
           return commit(); /* timeout/dati assenti: lascia passare */
         var bestCp = cpOfLine(res[0].lines && res[0].lines[0]);
-        var afterCp = cpOfLine(res[1].lines && res[1].lines[0]);
+        /* Stallo/patta regalata: nessuna linea dopo, eval 0 da
+           confrontare con la migliore (prima passava in silenzio). */
+        var afterCp = terminalDraw ? 0
+          : cpOfLine(res[1].lines && res[1].lines[0]);
         var wpBest = game.playerColor === 'w' ? winPct(bestCp) : 100 - winPct(bestCp);
         var wpAfter = game.playerColor === 'w' ? winPct(afterCp) : 100 - winPct(afterCp);
         var loss = wpBest - wpAfter;
         var bestUci = res[0].bestmove;
-        var mateAfter = (res[1].lines[0] || {}).mate;
+        var mateAfter = terminalDraw ? null : (res[1].lines[0] || {}).mate;
         if (mateAfter != null && ((game.playerColor === 'w' && mateAfter > 0) ||
             (game.playerColor === 'b' && mateAfter < 0))) return commit();
         if (loss > 18 && bestUci && bestUci !== uci) {
           var expl = explainSafe({ fenBefore: fenBefore, playedUci: uci, bestUci: bestUci, cpBefore: bestCp, cpAfter: afterCp,
             mateBest: (res[0].lines[0] || {}).mate != null ? res[0].lines[0].mate : null,
-            mateAfter: (res[1].lines[0] || {}).mate != null ? res[1].lines[0].mate : null,
-            pvBest: (res[0].lines[0] || {}).pv, pvPlayed: [uci].concat((res[1].lines[0] || {}).pv || []) });
+            mateAfter: mateAfter,
+            pvBest: (res[0].lines[0] || {}).pv,
+            pvPlayed: [uci].concat(terminalDraw ? [] : ((res[1].lines[0] || {}).pv || [])) });
           return confirmModal('Sicuro? ⚠',
-            'Con <strong>' + esc(sanIt(mv.san)) + '</strong> perdi circa il ' + Math.round(loss) + '% di probabilità di vittoria.' +
+            'Con <strong>' + esc(sanIt(mv.san)) + '</strong> ' +
+            (terminalDraw ? 'la partita finisce patta subito (stallo/patta): ' : '') +
+            'perdi circa il ' + Math.round(loss) + '% di probabilità di vittoria.' +
             (expl ? '<br><br>' + esc(expl.body || expl.title || '') : '') +
             '<br><br>Vuoi ripensarci o giocare comunque?', 'Gioca comunque').then(function (ok) {
               if (over || !ct.alive()) return false;
@@ -7086,9 +7285,18 @@ function defaultAnalysisSide(game, names) {
       (game.playerColor === 'w' || game.playerColor === 'b')) return game.playerColor;
   return 'w';
 }
-function slimAnalysisCache(analyses, ms, eco) {
-  return { v: 1, ms: ms, at: now(), eco: eco || null,
-    moves: analyses.slice(0, 600).map(function (a) {
+function slimAnalysisCache(analyses, ms, eco, meta) {
+  meta = meta || {};
+  var engine = meta.engine ||
+    (CC.engine && CC.engine.lastEngine ? CC.engine.lastEngine() : null);
+  var degraded = meta.degraded != null ? !!meta.degraded
+    : analyses.some(function (a) { return a.skipped; }) ||
+      engine === 'fallback';
+  /* Niente slice a 600: una cache tronca non combacia mai con la
+     partita e non viene mai riusata, ma il batch la contava fatta. */
+  return { v: 2, ms: ms, at: now(), eco: eco || null,
+    engine: engine || null, degraded: degraded,
+    moves: analyses.map(function (a) {
       return { cp: Math.round(a.cpBefore || 0), cpAfter: Math.round(a.cpAfter || 0),
         mate: a.mateBest != null ? a.mateBest : null,
         mateAfter: a.mateAfter != null ? a.mateAfter : null,
@@ -7098,8 +7306,17 @@ function slimAnalysisCache(analyses, ms, eco) {
         wp: Math.round((a.wpLoss || 0) * 10) / 10,
         sac: Math.round(a.sacrificedValue || 0),
         book: !!a.book, forced: !!a.forced, skip: !!a.skipped,
+        degraded: !!a.skipped, engine: engine || null,
         pv: (a.pvBest || []).slice(0, 6) };
     }) };
+}
+function analysisCacheDegraded(g) {
+  var c = g && g.analysisCache;
+  if (!c) return false;
+  if (c.degraded || c.engine === 'fallback') return true;
+  return Array.isArray(c.moves) && c.moves.some(function (m) {
+    return m && (m.skip || m.degraded || m.engine === 'fallback');
+  });
 }
 function analysesFromCache(game, moves) {
   var c = game && game.analysisCache;
@@ -7133,7 +7350,10 @@ function analysesFromCache(game, moves) {
     if (ply === moves.length - 1)
       evals.push({ cp: s.cpAfter, mate: s.mateAfter != null ? s.mateAfter : null, bestmove: null, pv: [] });
   }
-  return { analyses: analyses, evals: evals, eco: c.eco || null, ms: c.ms || 300 };
+  return { analyses: analyses, evals: evals, eco: c.eco || null,
+    ms: c.ms || 300, degraded: !!c.degraded ||
+      c.moves.some(function (m) { return m && (m.skip || m.degraded); }),
+    engine: c.engine || null };
 }
 function evalText(cp, mate) {
   if (cp == null && mate == null) return '—';
@@ -7233,6 +7453,24 @@ function screenAnalisi(view, arg) {
     if (cached) {
       var gW = gradeSafe(cached.analyses, 'w'), gB = gradeSafe(cached.analyses, 'b');
       gW.eloEst = estimateEloSafe(gW); gB.eloEst = estimateEloSafe(gB);
+      /* Collega pagella e Cronologia: se il voto salvato manca o
+         risulta 'non assegnato' ma la cache da' un voto vero,
+         risincronizza grade/gradeW/gradeB/gradeSide e salva. */
+      var syncTarget = storedGame ||
+        (state.games || []).filter(function (g) { return g.id === game.id; })[0];
+      var gradedSync = side === 'w' ? gW : gB;
+      if (syncTarget && gradedSync.significantMoves > 0 &&
+          !hasAssignedGrade(syncTarget)) {
+        syncTarget.grade = slimGrade(gradedSync);
+        syncTarget.gradeSide = side;
+        syncTarget.gradeW = slimGrade(gW);
+        syncTarget.gradeB = slimGrade(gB);
+        game.grade = syncTarget.grade;
+        game.gradeSide = side;
+        game.gradeW = syncTarget.gradeW;
+        game.gradeB = syncTarget.gradeB;
+        save(true);
+      }
       renderReport(view, game, moves, cached.analyses, side === 'w' ? gW : gB, cached.evals,
         { side: side, names: names, eco: cached.eco || eco, ms: cached.ms, cached: true, gradedW: gW, gradedB: gB });
       return;
@@ -7525,7 +7763,8 @@ function screenAnalisi(view, arg) {
       if (CC.store && CC.store.addGame) { try { stored = CC.store.addGame(state, toStore); } catch (e) {} }
       if (!stored) { state.games.push(toStore); stored = toStore; }
     }
-    var cache = slimAnalysisCache(analyses, depthMs, eco);
+    var cache = slimAnalysisCache(analyses, depthMs, eco,
+      { degraded: skippedPositions > 0 || degradedCount > 0 });
     if (stored) {
       /* Sincronizza la copia con la partita analizzata ora: una copia
          amico salvata a un'analisi precedente non deve restare
@@ -7912,7 +8151,13 @@ function mountReview(rootEl, ctx) {
       catch (e) { /* indice best-effort: mai far fallire il salvataggio */ }
     } catch (e) {}
   }
+  var persistWarned = false;
   function writePersist() {
+    /* Note di nodi eliminati: via prima di scrivere, non gonfiano
+       il payload per sempre. */
+    Object.keys(notes).forEach(function (id) {
+      if (!RT.nodes[id]) delete notes[id];
+    });
     /* Senza note ne' varianti non si scrive nulla (prima ogni apertura
        di revisione creava una chiave da decine di KB mai sfrattata);
        se il contenuto e' stato cancellato tutto, via anche la chiave. */
@@ -7930,6 +8175,14 @@ function mountReview(rootEl, ctx) {
     });
     var payloadBytes = (storageKey.length + payload.length) * 2;
     pruneReviewKeys(payloadBytes, false);
+    if (payloadBytes > REVIEW_BYTE_BUDGET && !persistWarned) {
+      persistWarned = true;
+      toast('Varianti e note di questa revisione sono molto grandi: ' +
+        'potrebbero non salvarsi tutte sul telefono. Esporta il PGN con varianti.', 8000);
+      var savedEl = $('.rv-saved', rootEl);
+      if (savedEl) savedEl.textContent =
+        '⚠ Revisione oltre il budget di salvataggio: esporta il PGN con varianti.';
+    }
     try {
       localStorage.setItem(storageKey, payload);
     } catch (e) {
@@ -7941,7 +8194,17 @@ function mountReview(rootEl, ctx) {
   }
   function flushPersist() {
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
-    try { writePersist(); } catch (e) {}
+    try { writePersist(); } catch (e) {
+      /* Mai silenzio: l'utente deve sapere che note/varianti
+         potrebbero non essere salvate. */
+      if (!persistWarned) {
+        persistWarned = true;
+        toast('Salvataggio varianti/note non riuscito (spazio pieno?): ' +
+          'esporta il PGN con varianti per non perderle.', 8000);
+      }
+      var el = $('.rv-saved', rootEl);
+      if (el) el.textContent = 'Salvataggio varianti non riuscito (spazio?)';
+    }
   }
   function persist() {
     if (saveTimer) clearTimeout(saveTimer);
@@ -8133,13 +8396,18 @@ function mountReview(rootEl, ctx) {
   }
   function requestEval(fen, opts) {
     opts = opts || {};
+    /* In testa, anche su cache-hit/deep/giudizio: un debounce
+       pendente non deve partire dopo e invalidare (evalSeq)
+       l'approfondimento o il giudizio appena richiesti. */
+    if (evalTimer) { clearTimeout(evalTimer); evalTimer = null; }
     var multipv = opts.multipv || 3, ms = opts.ms || 700;
     var key = fen + '|' + multipv + (opts.deep ? '|deep' + ms : '');
-    if (!opts.deep && evalCache[fen + '|3'] && multipv === 3) {
-      applyEvalResult(fen, evalCache[fen + '|3'], opts);
+    var cachedEval = evalCache[fen + '|3'];
+    if (!opts.deep && cachedEval && multipv === 3 &&
+        (cachedEval.lines.length || cachedEval.terminal)) {
+      applyEvalResult(fen, cachedEval, opts);
       return;
     }
-    if (evalTimer) clearTimeout(evalTimer);
     var run = function () {
       if (destroyed) return;
       var seq = ++evalSeq;
@@ -8156,10 +8424,18 @@ function mountReview(rootEl, ctx) {
           var lines = ((r && r.lines) || []).filter(function (l) {
             return l && (l.cp != null || l.mate != null) && l.pv && l.pv.length;
           });
-          var result = { fen: fen, lines: lines, bestmove: (r && r.bestmove) ||
+          var probe = tryChess(fen);
+          var terminal = (r && r.terminal) ||
+            (probe && probe.isCheckmate() ? 'checkmate'
+              : probe && (probe.isStalemate() || probe.isDraw()) ? 'draw' : null);
+          var result = { fen: fen, lines: lines, terminal: terminal,
+            bestmove: (r && r.bestmove) ||
             (lines[0] && lines[0].pv[0]) || null,
             depth: lines[0] ? lines[0].depth : (r && r.depth), engine: r && r.engine };
-          if (!opts.deep) evalCache[fen + '|3'] = result;
+          /* Vuoto non terminale (motore muto): non cachare, cosi'
+             un nuovo tentativo puo' davvero rivalutare. */
+          if (!opts.deep && (lines.length || terminal))
+            evalCache[fen + '|3'] = result;
           applyEvalResult(fen, result, opts);
         }).catch(function () {
           if (destroyed || seq !== evalSeq) return;
@@ -8187,14 +8463,31 @@ function mountReview(rootEl, ctx) {
     renderEngine();
     var line = result.lines[0];
     if (line) setEvalBar(cpOfLine(line), line.mate);
+    else if (result.terminal === 'checkmate') {
+      var tc = tryChess(fen);
+      setEvalBar(tc && tc.turn() === 'w' ? -1500 : 1500,
+        tc && tc.turn() === 'w' ? -1 : 1);
+    } else if (result.terminal) setEvalBar(0, null);
     if (opts.judge && pendingJudge && opts.judge.nodeId === pendingJudge.nodeId) {
       judgeMove(pendingJudge, result);
     }
   }
   function judgeMove(j, afterResult) {
     var line = afterResult.lines[0];
-    if (!line) return;
-    var cpAfter = cpOfLine(line), mateAfter = line.mate != null ? line.mate : null;
+    var cpAfter, mateAfter;
+    if (line) {
+      cpAfter = cpOfLine(line); mateAfter = line.mate != null ? line.mate : null;
+    } else if (afterResult.terminal === 'checkmate' ||
+        (function () { var c = tryChess(afterResult.fen);
+          return c && c.isCheckmate(); })()) {
+      /* Mossa mattante in variante: giudizio sintetico, non assente. */
+      cpAfter = j.color === 'w' ? 1500 : -1500;
+      mateAfter = j.color === 'w' ? 1 : -1;
+    } else if (afterResult.terminal ||
+        (function () { var c = tryChess(afterResult.fen);
+          return c && (c.isStalemate() || c.isDraw()); })()) {
+      cpAfter = 0; mateAfter = null; /* stallo/patta in variante */
+    } else return; /* vuoto non terminale: nessun giudizio inventato */
     var finish = function (cpBefore, mateBefore, bestUci, secondBestCp) {
       var wpB = j.color === 'w' ? winPct(cpBefore) : 100 - winPct(cpBefore);
       var wpA = j.color === 'w' ? winPct(cpAfter) : 100 - winPct(cpAfter);
@@ -8754,6 +9047,7 @@ function screenPartita(view, arg) {
   var side = defaultAnalysisSide(game, names);
   var eco = moves.length ? ecoMatch(moves.map(moveUci)) : null;
   var opening = historyOpeningText(game);
+  if (syncGradeFromCache(game)) save(true);
   var hasCache = moves.length ? !!analysesFromCache(game, moves) : false;
   view.innerHTML = backBtn('progressi', 'Progressi') +
     header(names.w + ' ♔ vs ♚ ' + names.b,
@@ -8827,6 +9121,24 @@ function renderReport(view, game, moves, analyses, graded, evals, opts) {
   if (!gradedW.eloEst) gradedW.eloEst = estimateEloSafe(gradedW);
   if (!gradedB.eloEst) gradedB.eloEst = estimateEloSafe(gradedB);
   graded = side === 'w' ? gradedW : gradedB;
+  /* Stesso collegamento pagella->Cronologia anche fuori dal
+     percorso cache: mai 'voto non assegnato' in lista se qui
+     un voto vero c'e'. Solo se manca/non assegnato: non
+     sovrascrive un voto gia' salvato cambiando lato a schermo. */
+  if (graded.significantMoves > 0 && game.id) {
+    var storedForGrade = (state.games || []).filter(function (g) {
+      return g.id === game.id;
+    })[0];
+    if (storedForGrade && !hasAssignedGrade(storedForGrade)) {
+      storedForGrade.grade = slimGrade(graded);
+      storedForGrade.gradeSide = side;
+      storedForGrade.gradeW = slimGrade(gradedW);
+      storedForGrade.gradeB = slimGrade(gradedB);
+      game.grade = storedForGrade.grade;
+      game.gradeSide = side;
+      save(true);
+    }
+  }
   var counts = graded.counts || {};
   function countChipsFor(g) {
     return [['brillante', 'Brillanti'], ['ottima', 'Ottime'], ['migliore', 'Migliori'],
@@ -9181,6 +9493,33 @@ function hasAssignedGrade(g) {
   return isObj(g) && isObj(g.grade) && typeof g.grade.grade === 'number' &&
     isFinite(g.grade.grade) && g.grade.significantMoves !== 0;
 }
+/* Ripara il collegamento voto<->Cronologia: cache analisi presente
+   ma grade assente/'non assegnato' -> ricalcola il voto dalla cache
+   (come fa la pagella) e lo salva sulla partita. */
+function syncGradeFromCache(g) {
+  if (!isObj(g) || hasAssignedGrade(g) || !g.analysisCache) return false;
+  try {
+    var built = chessFromGame(g);
+    if (!built.ok || !built.moves.length) return false;
+    var cached = analysesFromCache(g, built.moves);
+    if (!cached) return false;
+    var gW = gradeSafe(cached.analyses, 'w');
+    var gB = gradeSafe(cached.analyses, 'b');
+    var side = gradeSideOf(g) || defaultAnalysisSide(g, analysisNames(g));
+    var graded = side === 'w' ? gW : gB;
+    if (!graded.significantMoves) {
+      side = side === 'w' ? 'b' : 'w';
+      graded = side === 'w' ? gW : gB;
+    }
+    if (!graded.significantMoves) return false;
+    gW.eloEst = estimateEloSafe(gW); gB.eloEst = estimateEloSafe(gB);
+    g.grade = slimGrade(graded);
+    g.gradeSide = side;
+    g.gradeW = slimGrade(gW);
+    g.gradeB = slimGrade(gB);
+    return true;
+  } catch (e) { return false; }
+}
 function gradeLabelOf(g) {
   var side = gradeSideOf(g);
   if (side) return 'voto ' + (side === 'w' ? '♔ Bianco' : '♚ Nero');
@@ -9189,6 +9528,11 @@ function gradeLabelOf(g) {
   return user ? 'voto · eri ' + (user === 'w' ? '♔' : '♚') : 'voto';
 }
 function screenProgressi(view, arg) {
+  var gradeRepaired = false;
+  (Array.isArray(state.games) ? state.games : []).forEach(function (g) {
+    if (syncGradeFromCache(g)) gradeRepaired = true;
+  });
+  if (gradeRepaired) save(true);
   var by = (state.puzzles && state.puzzles.byTheme) || {};
   var themes = Object.keys(by).filter(function (k) { return isObj(by[k]) && numOr(by[k].attempts, 0) >= 2; })
     .sort(function (a, b) { return numOr(by[b].attempts, 0) - numOr(by[a].attempts, 0); }).slice(0, 8);
@@ -9218,13 +9562,29 @@ function screenProgressi(view, arg) {
     '<div id="pg-games" style="margin-top:10px"></div>' +
     '<h2>Impostazioni</h2><div class="card" id="pg-settings"></div>' +
     '<div class="card" id="pg-version"></div>' +
-    '<h2>Dati: import / export</h2><div class="card">' +
+    '<h2>Dati: import / export</h2>' +
+    (hydratePending
+      ? '<div class="feedback warn"><div class="fb-title">Caricamento dati in corso…</div>' +
+        'Export, ripristino e azzeramento sono bloccati finché partite e progressi ' +
+        'non sono caricati del tutto: un backup ora sarebbe incompleto.</div>' : '') +
+    (heavyMismatchFlag()
+      ? '<div class="feedback bad"><div class="fb-title">⚠ Archivio dati incoerente</div>' +
+        'I conteggi salvati non coincidono con l’archivio grande del telefono: ' +
+        'qualche partita potrebbe non essere visibile. Esporta subito un backup ' +
+        'e non azzerare i dati finché non hai verificato.</div>' : '') +
+    '<div class="card">' +
     '<label class="field"><span>PGN o FEN (incolla qui)</span><textarea id="io-text" placeholder="Incolla un PGN per analizzarlo, o una FEN per studiare la posizione"></textarea></label>' +
     '<div class="grid2"><button class="btn" id="io-import-pgn">Importa PGN</button><button class="btn" id="io-import-fen">Studia FEN</button>' +
-    '<button class="btn" id="io-export-pgn">Esporta partite (PGN)</button><button class="btn" id="io-export-backup">Esporta backup</button></div>' +
-    '<label class="field"><span>Ripristina backup (file JSON)</span><input type="file" id="io-backup-file" accept=".json,application/json"></label>' +
+    '<button class="btn" id="io-export-pgn"' + (hydratePending ? ' disabled' : '') + '>Esporta partite (PGN)</button>' +
+    '<button class="btn" id="io-export-backup"' + (hydratePending ? ' disabled' : '') + '>Esporta backup</button></div>' +
+    '<label class="field"><span>Ripristina backup (file JSON)</span><input type="file" id="io-backup-file" accept=".json,application/json"' +
+    (hydratePending ? ' disabled' : '') + '></label>' +
     '<p class="small muted" id="pg-storage-info"></p>' +
-    '<p class="small muted">Partite, progressi e analisi restano sul telefono. Fanno eccezione solo le funzioni online che avvii tu: import (username inviato a Chess.com/Lichess) e partita live (broker PeerJS, relay pubblico ntfy.sh e avversario vedono mosse, chat e dati di connessione/IP). Il backup è l’unico modo per non perdere i progressi se cambi telefono.</p></div>' +
+    '<p class="small muted">Partite, progressi e analisi restano sul telefono. Fanno eccezione le funzioni online: ' +
+    'il controllo automatico degli aggiornamenti contatta il server che ospita l’app (vede indirizzo IP e tipo di browser, come ogni sito); ' +
+    'il modello Maia si scarica solo su tua richiesta dai server che lo ospitano (vedono IP e tipo di browser); ' +
+    'import partite (username inviato a Chess.com/Lichess) e partita live (broker PeerJS, relay pubblico ntfy.sh e avversario vedono mosse, chat e dati di connessione/IP) partono solo se le avvii tu. ' +
+    'Il backup è l’unico modo per non perdere i progressi se cambi telefono.</p></div>' +
     '<button class="list-item" id="pg-licenses"><span><span class="li-title">Licenze open source</span><br><span class="li-sub">Stockfish, chess.js, puzzle Lichess, PeerJS, Maia, ONNX Runtime</span></span><span>›</span></button>';
   var gamesEl = $('#pg-games', view);
   bindRecoveredBanner(view);
@@ -9299,11 +9659,13 @@ function screenProgressi(view, arg) {
   renderSwDiagnostics();
   $('#pg-import', view).onclick = function () { go('importa'); };
   $('#io-export-pgn', view).onclick = function () {
+    if (hydrateGuard()) return;
     var pgn = (Array.isArray(state.games) ? state.games : []).filter(isObj).map(function (g) { return pgnOfGame(g); }).filter(Boolean).join('\n\n');
     if (!pgn) { toast('Nessuna partita da esportare.'); return; }
     download('scacchi-coach-partite.pgn', pgn);
   };
   $('#io-export-backup', view).onclick = function () {
+    if (hydrateGuard()) return;
     if (!isObj(state.stats)) state.stats = {};
     state.stats.lastBackupAt = now(); /* anche dentro il backup esportato */
     var json, stripped = 0;
@@ -9337,6 +9699,16 @@ function screenProgressi(view, arg) {
     var chunks = splitPgnGames(text);
     if (!chunks.length) chunks = [text];
     var imported = [], skipped = 0, duplicates = 0, invalid = 0, totalPlies = 0;
+    /* Chiavi dedup precalcolate una volta (niente quadratico, e
+       gameMovesUci non riparsa il PGN a ogni confronto). */
+    var pgnSourceIds = new Set(), pgnAllKeys = new Set(), pgnNoIdKeys = new Set();
+    (state.games || []).forEach(function (g) {
+      if (!isObj(g)) return;
+      var xsid = g.sourceId || pgnMetaHeader(g, 'SourceId');
+      var key = (startFenOf(g) || '') + '\n' + gameMovesUci(g).join(' ');
+      pgnAllKeys.add(key);
+      if (xsid) pgnSourceIds.add(xsid); else pgnNoIdKeys.add(key);
+    });
     chunks.forEach(function (chunk, chunkIdx) {
       if (chunkIdx >= 200 || totalPlies > 20000) { skipped++; return; }
       var headers = {};
@@ -9354,14 +9726,10 @@ function screenProgressi(view, arg) {
       else if (hist[0] && hist[0].before !== START_FEN) startFen = hist[0].before;
       var movesUci = hist.map(moveUci);
       var chunkSourceId = headers.SourceId || null;
-      var isDup = (state.games || []).some(function (g) {
-        if (!isObj(g)) return false;
-        var existingSourceId = g.sourceId || pgnMetaHeader(g, 'SourceId');
-        if (chunkSourceId && existingSourceId) return existingSourceId === chunkSourceId;
-        /* anche partite solo-PGN: mosse ricostruite dal loro PGN */
-        return gameMovesUci(g).join(' ') === movesUci.join(' ') &&
-          (startFenOf(g) || null) === (startFen || null);
-      });
+      var pgnKey = (startFen || '') + '\n' + movesUci.join(' ');
+      var isDup = chunkSourceId
+        ? (pgnSourceIds.has(chunkSourceId) || pgnNoIdKeys.has(pgnKey))
+        : pgnAllKeys.has(pgnKey);
       if (isDup) { duplicates++; return; }
       var result = derivePgnResult(c, chunk, headers);
       /* Data dal PGN se valida (YYYY.MM.DD / YYYY-MM-DD, data vera,
@@ -9385,6 +9753,9 @@ function screenProgressi(view, arg) {
       g.pgn = pgnOfGame(g);
       if (CC.store && CC.store.addGame) { try { CC.store.addGame(state, g); } catch (e) { state.games.push(g); } }
       else state.games.push(g);
+      pgnAllKeys.add(pgnKey);
+      if (chunkSourceId) pgnSourceIds.add(chunkSourceId);
+      else pgnNoIdKeys.add(pgnKey);
       imported.push(g);
     });
     if (!imported.length) {
@@ -9412,6 +9783,7 @@ function screenProgressi(view, arg) {
     go('posizione', { fen: c.fen() });
   };
   $('#io-backup-file', view).onchange = function (e) {
+    if (hydrateGuard()) { e.target.value = ''; return; }
     var file = e.target.files && e.target.files[0]; if (!file) return;
     if (file.size > 32 * 1024 * 1024) { toast('Backup troppo grande (oltre 32 MB): ripristino rifiutato.'); e.target.value = ''; return; }
     var reader = new FileReader();
@@ -9481,7 +9853,9 @@ function renderSettings(el) {
     switchRow('sound', 'Suoni') + switchRow('vibrate', 'Vibrazione') + switchRow('coords', 'Coordinate sulla scacchiera') +
     switchRow('autoQueen', 'Promuovi sempre a donna', 'Disattivato impari anche le sottopromozioni') +
     switchRow('antiBlunder', 'Avviso anti-blunder', 'Solo in modalità allenamento') +
-    '<button class="btn danger block" id="set-reset" style="margin-top:14px">Azzera tutti i dati</button>';
+    '<button class="btn danger block" id="set-reset" style="margin-top:14px"' +
+    (hydratePending ? ' disabled' : '') + '>Azzera tutti i dati</button>' +
+    (hydratePending ? '<p class="small muted">Azzeramento bloccato finché il caricamento dati non finisce.</p>' : '');
   $('#set-theme', el).onchange = function (e) { s.uiTheme = e.target.value; save(); applyTheme(); };
   var demoChess = newChess(); /* posizione iniziale pulita */
   var demoBoard = new Board($('#theme-demo', el), { chess: demoChess, orientation: 'w', interactive: false });
@@ -9507,6 +9881,7 @@ function renderSettings(el) {
     };
   });
   $('#set-reset', el).onclick = function () {
+    if (hydrateGuard()) return;
     confirmModal('Azzerare tutto?', 'Partite, progressi ed errori verranno cancellati dal telefono. Esporta prima un backup se vuoi conservarli.', 'Azzera').then(function (ok) {
       if (ok) {
         state = fallbackDefault();
@@ -9746,13 +10121,24 @@ function init() {
     });
   }
   if (CC.store && CC.store.hydrate) {
+    hydratePending = true;
     var view0 = $('#view');
     if (view0) view0.innerHTML = '<div class="card"><p><span class="spin"></span> Carico partite e progressi…</p></div>';
     var started = false;
     var startOnce = function () { if (!started) { started = true; firstScreen(); } };
     setTimeout(startOnce, 4000);
     Promise.resolve(CC.store.hydrate(state)).then(function (info) {
+      hydratePending = false;
       state = repairState(state);
+      if ((info && info.heavyMismatch) || heavyMismatchFlag()) {
+        toast('⚠ Archivio dati incoerente: qualche partita potrebbe non essere ' +
+          'visibile. Esporta subito un backup da Progressi e non azzerare i dati.', 9000);
+      }
+      ['io-export-pgn', 'io-export-backup', 'io-backup-file', 'set-reset']
+        .forEach(function (id) {
+          var el = document.getElementById(id);
+          if (el) el.disabled = false;
+        });
       if (info && info.migrated) {
         toast('Dati spostati nell’archivio grande del telefono: ' +
           ((info.counts && info.counts.games) || 0) +
@@ -9768,7 +10154,7 @@ function init() {
           info.expectedCounts.games + ' partite. Esporta un backup e non azzerare i dati.', 9000);
       }
       startOnce();
-    }).catch(function () { startOnce(); });
+    }).catch(function () { hydratePending = false; startOnce(); });
   } else {
     firstScreen();
   }

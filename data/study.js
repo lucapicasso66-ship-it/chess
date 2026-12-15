@@ -1101,7 +1101,7 @@
           },
           {
             "heading": "Il quadrato del pedone",
-            "text": "Disegna il quadrato che ha per lato la distanza del pedone dalla promozione: se il re avversario entra nel quadrato, raggiunge il pedone; se resta fuori, il pedone promuove da solo. Dalla seconda traversa il pedone può saltare due case: il quadrato si disegna come se fosse già in terza.",
+            "text": "Disegna il quadrato che ha per lato la distanza del pedone dalla promozione: se il re avversario entra nel quadrato, raggiunge il pedone; se resta fuori, il pedone promuove da solo. Qui con h3 il quadrato è h3-h8-c8-c3: b3 è fuori, ma il re entra in c3/c4. Con h4 il quadrato si restringe a h4-h8-d8-d4 e il re in b3 resta fuori.",
             "fen": "8/8/8/8/8/1k6/7P/K7 w - - 0 1"
           },
           {
@@ -1117,21 +1117,21 @@
             {
               "uci": "h2h4",
               "label": "h4",
-              "why": "Doppio passo: il quadrato del pedone va da h4 a d8 e il re in b3 resta fuori, non lo raggiunge mai."
+              "why": "Doppio passo: il quadrato si restringe a h4-h8-d8-d4 e il re in b3 resta fuori, non lo raggiunge mai."
             },
             {
               "uci": "h2h3",
               "label": "h3",
-              "why": "Un passo solo: il quadrato include la casa b3, il re nero entra nel quadrato e cattura il pedone."
+              "why": "Un passo solo: il quadrato è h3-h8-c8-c3, b3 è fuori ma il re entra in c3/c4 e cattura il pedone."
             },
             {
               "uci": "a1b1",
               "label": "Rb1",
-              "why": "Perdi un tempo decisivo: il re nero entra nel quadrato e ferma il pedone."
+              "why": "Perdi un tempo decisivo: il re nero entra nel quadrato (c3/c4) e ferma il pedone."
             }
           ],
           "correctUci": "h2h4",
-          "why": "h4! Con il doppio passo il quadrato si allarga e il re nero in b3 ne resta fuori: il pedone promuove senza aiuto."
+          "why": "h4! Con il doppio passo il quadrato si restringe (h4-h8-d8-d4) e il re nero in b3 ne resta fuori: il pedone promuove senza aiuto."
         }
       },
       {
@@ -1301,7 +1301,7 @@
             {
               "uci": "f3e5",
               "label": "Ce5",
-              "why": "In e5, sostenuto dal pedone d4 e non attaccabile da pedoni: domina il centro."
+              "why": "In e5, sostenuto dal pedone d4, attacca c6 e f7 e domina il centro; ma non è eterno: ...f6 lo scaccia, quindi sfruttalo finché dura."
             },
             {
               "uci": "f3d2",
@@ -1315,7 +1315,7 @@
             }
           ],
           "correctUci": "f3e5",
-          "why": "Ce5! Avamposto classico: sostenuto dal pedone d4, nessun pedone nero può scacciarlo."
+          "why": "Ce5! Sostenuto dal pedone d4, attacca c6 e f7; attenzione però: ...f6 lo scaccia, non è un avamposto eterno."
         }
       },
       {
@@ -1439,21 +1439,21 @@
             {
               "uci": "f3d4",
               "label": "Cd4",
-              "why": "Davanti al pedone: lo blocca, occupa un avamposto centrale e non può essere scacciato."
+              "why": "Davanti al pedone: lo blocca senza concedere controgioco, occupa un avamposto centrale e non può essere scacciato dal pedone."
             },
             {
               "uci": "f3e5",
               "label": "Ce5",
-              "why": "Il cavallo salta avanti ma il pedone d5 resta libero di avanzare e guadagnare spazio."
+              "why": "Il cavallo salta avanti ma non blocca d5: ...d4 però costa un pedone (Txd4), quindi il Nero non si libera gratis; resta il controgioco ...Tc1+ da calcolare."
             },
             {
               "uci": "e1f1",
               "label": "Rf1",
-              "why": "Mossa lenta: il Nero può spingere d4 e liberarsi del pedone isolato."
+              "why": "Mossa lenta e non blocca d5: ...d4 non libera gratis il Nero, perché Txd4 gli costa il pedone (con controgioco ...Tc1+), ma hai ceduto l'iniziativa senza mettere il blocco."
             }
           ],
           "correctUci": "f3d4",
-          "why": "Cd4! Blocco classico davanti al pedone isolato: cavallo stabile, pedone fermo e debole."
+          "why": "Cd4! Blocco classico davanti al pedone isolato: cavallo stabile, pedone fermo e debole, e niente controgioco tipo ...Tc1+ come dopo ...d4 Txd4."
         }
       },
       {

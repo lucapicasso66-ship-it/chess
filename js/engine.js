@@ -1002,13 +1002,27 @@
     return { worker: new Worker(SF_JS_URL), blobs: [] };
   }
 
+  /* Timeout per operazioni Cache Storage (come maia.js): se si
+     appendono, init/analisi non devono restare pending per sempre:
+     scaduto il timeout si prosegue best-effort col fetch no-store. */
+  function withCacheTimeout(promise, ms, fallback) {
+    var timer = null;
+    return Promise.race([
+      Promise.resolve(promise),
+      new Promise(function (resolve) {
+        timer = setTimeout(function () { resolve(fallback); }, ms);
+      })
+    ]).then(function (v) { clearTimeout(timer); return v; },
+            function (e) { clearTimeout(timer); throw e; });
+  }
+
   /* Il SW serve gli asset cache-first con ignoreSearch: query
      cache-bust e cache:'no-store' da soli NON bypassano una copia
      corrotta già in Cache Storage. Nel retry di riparazione (solo
      online) rimuoviamo prima le sole entry del motore dalle nostre
      cache; il fetch successivo va in rete e il SW rimette in cache
      le copie buone. Offline non si tocca nulla. */
-  async function purgeEngineCacheEntries() {
+  async function purgeEngineCacheEntriesInner() {
     var cacheStorage = root.caches ||
       (typeof caches !== 'undefined' ? caches : null);
     if (!cacheStorage || !cacheStorage.keys || !cacheStorage.open) return;
@@ -1035,13 +1049,17 @@
       }));
   }
 
+  function purgeEngineCacheEntries() {
+    return withCacheTimeout(purgeEngineCacheEntriesInner(), 4000, undefined);
+  }
+
   /* Riparazione FORTE: cancella TUTTE le cache dell'app
      (scacchi-coach-*), mai quelle Maia (maia3-*) ne' di altre app.
      Serve quando la corruzione non e' nelle sole entry motore ma
      nella generazione cache intera (profilo vecchio: bypass gia'
      fallito). localStorage/dati utente non vengono toccati.
      Il SW ricrea la cache corrente al primo fetch riuscito. */
-  async function purgeAllAppCaches() {
+  async function purgeAllAppCachesInner() {
     var cacheStorage = root.caches ||
       (typeof caches !== 'undefined' ? caches : null);
     if (!cacheStorage || !cacheStorage.keys || !cacheStorage.delete) return [];
@@ -1055,6 +1073,10 @@
         .catch(function () { return null; });
     }));
     return results.filter(Boolean);
+  }
+
+  function purgeAllAppCaches() {
+    return withCacheTimeout(purgeAllAppCachesInner(), 4000, []);
   }
 
   function isOnline() {

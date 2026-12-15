@@ -417,7 +417,7 @@
         { uci: "b3b4", text: "b4 — attacco sul lato di donna", correct: false, why: "b4 Cg4 attacca il cavallo e3, e dopo c5 Cxe3 la tua struttura si indebolisce: hai aperto il gioco dalla parte sbagliata e la casa d5 resta vuota." },
         { uci: "e3d5", text: "Cd5 — cavallo nella casa debole", correct: true, why: "d5 è una casa debole classica: nessun pedone può cacciarne il cavallo, che da lì attacca f6, c7, b6 ed e7 e blocca il centro nero. Le case deboli vanno occupate dai cavalli prima che spariscano." },
         { uci: "a1b1", text: "Tab1 — preparo b4", correct: false, why: "Tab1 è giocabile ma lenta: il Nero gioca ...a4 e crea controgioco sul lato di donna mentre la casa d5 aspetta. Le case deboli si occupano subito." },
-        { uci: "f2f4", text: "f4 — apro il lato di re", correct: false, why: "f4 exf3 gxf3 apre la diagonale verso il tuo re e indebolisce e3: hai creato una debolezza tua invece di sfruttare la sua in d5." }
+        { uci: "f2f4", text: "f4 — apro il lato di re", correct: false, why: "f4 exf3+ apre il re e indebolisce e3; ricatture legali exf3, Rxf3 o Txf3: hai creato una debolezza tua invece di sfruttare la sua in d5." }
       ] },
     { id: "alfiere-cattivo", title: "Rianima l'alfiere cattivo", fen: "rn3rk1/pp1b2pp/2p1pn2/3p1p1q/2PP4/NP3NP1/P1Q1PPBP/R4R1K b - - 4 13",
       question: "Stonewall olandese: il tuo alfiere d7 è chiuso dietro i pedoni c6, d5 ed e6. Come lo rendi utile?",

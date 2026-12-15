@@ -103,6 +103,7 @@
   var idbAdapterInjected = false;
   var heavyExpectedInIdb = false; // load() ha visto il marcatore _heavy
   var expectedHeavyCounts = null;
+  var expectedHeavySig = null; // firma id pesanti attesa dal blob leggero (_heavy.sig)
   var legacyHeavyInLs = false;    // load() ha visto collezioni pesanti in LS
   var lastHeavySig = null;
   var heavyQueueTimer = null;
@@ -287,6 +288,45 @@
     return parts.join('|');
   }
 
+  /* Firma marcatore dei pesanti per il blob leggero: id (puliti,
+   * dedup, ordinati) per collezione. Economica anche con 500 partite
+   * (niente pgn) e stabile allo sfratto quota di cache/esplorazioni
+   * (rigenerabili): se al reload il payload IndexedDB ha id diversi
+   * da quelli salvati col leggero, la scrittura pesanti era fallita
+   * (quota) e partite nuove mancano: hydrate lo segnala invece di
+   * farle sparire in silenzio. */
+  function heavyMarkerSignature(heavy) {
+    var caps = { games: MAX_GAMES, studies: MAX_STUDIES,
+      personalPuzzles: MAX_PERSONAL_PUZZLES, friendGames: MAX_FRIEND_GAMES,
+      mistakes: MAX_MISTAKES };
+    var parts = [];
+    HEAVY_FIELDS.forEach(function (f) {
+      var byId = Object.create(null), recs = [];
+      (heavy && Array.isArray(heavy[f]) ? heavy[f] : []).forEach(function (r, i) {
+        var id = (r && typeof r.id === 'string') ? cleanId(r.id) : '';
+        if (!id) return;
+        var prev = byId[id];
+        if (!prev) { byId[id] = { id: id, r: r, i: i }; recs.push(byId[id]); }
+        else if (heavyRecordTime(f, r) > heavyRecordTime(f, prev.r)) {
+          prev.r = r; prev.i = i;
+        }
+      });
+      /* Oltre cap sanitizeHeavy tiene i piu' recenti: stessa selezione,
+       * altrimenti mismatch falso a ogni reload sopra il cap. */
+      if (recs.length > caps[f]) {
+        recs.sort(function (a, b) {
+          return (heavyRecordTime(f, a.r) - heavyRecordTime(f, b.r)) ||
+            (a.i - b.i);
+        });
+        recs = recs.slice(-caps[f]);
+      }
+      var ids = recs.map(function (e) { return e.id; }).sort();
+      parts.push(f + ':' + ids.join(','));
+    });
+    var joined = parts.join('|');
+    return hashSuffix(joined) + '.' + joined.length;
+  }
+
   /* Sfratto LRU delle cache analisi oltre tetto conteggio/byte stimati:
    * cadono le più vecchie (analysisCache.at), le partite restano.
    * Allinea la memoria e ritorna quante cache sono cadute. */
@@ -357,6 +397,35 @@
   function cleanStr(v, maxLen, fallback) {
     if (typeof v !== 'string') return fallback === undefined ? null : fallback;
     return v.length > maxLen ? v.slice(0, maxLen) : v;
+  }
+
+  /* Hash sincrono deterministico (due FNV-1a con semi diversi):
+   * niente crypto async, stabile tra save/load/import. */
+  function hashSuffix(str) {
+    var h1 = 0x811c9dc5, h2 = 0x01000193 ^ 0x9e3779b9;
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+    }
+    function b36(h) {
+      var t = (h >>> 0).toString(36);
+      while (t.length < 7) t = '0' + t;
+      return t;
+    }
+    return b36(h1) + b36(h2);
+  }
+
+  /* Id record max 64 char: se l'originale pulito supera i 64, NON
+   * troncare nudo (due id diversi dopo il 64o char collasserebbero
+   * in dedup): prefisso + '-' + hash dell'id originale, totale 64.
+   * Id <=64 invariati; il risultato ri-sanitizzato resta se stesso. */
+  function cleanId(v) {
+    if (typeof v !== 'string') return '';
+    var clean = v.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (clean.length <= 64) return clean;
+    var suffix = hashSuffix(v);
+    return clean.slice(0, 64 - suffix.length - 1) + '-' + suffix;
   }
 
   function cleanBool(v, fallback) {
@@ -633,7 +702,8 @@
 
   /* Cache analisi Premium: per mossa solo l'essenziale per riaprire la
    * pagella senza rianalizzare (cp/mate/classe/best/wp/pv corta).
-   * Cap rigidi: max 600 semimosse, pv max 6; in quota piena viene
+   * Cap rigidi: max MAX_MOVES semimosse (come le partite, altrimenti
+   * cache >600 mai riusata in pagella), pv max 6; in quota piena viene
    * scartata PRIMA delle partite (vedi writeNow). */
   var CLS_KEYS = ['brillante','ottima','migliore','buona','imprecisione',
     'errore','blunder','sconosciuta'];
@@ -663,7 +733,7 @@
     if (!isPlainObject(c) || !Array.isArray(c.moves)) return null;
     if (c.v !== undefined && c.v !== 1 && c.v !== 2) return null;
     var moves = [];
-    for (var i = 0; i < c.moves.length && i < 600; i++) {
+    for (var i = 0; i < c.moves.length && i < MAX_MOVES; i++) {
       var m = c.moves[i];
       if (!isPlainObject(m)) return null;
       var lines = (Array.isArray(m.lines) ? m.lines : [])
@@ -874,7 +944,7 @@
       (maia && maiaElo ? 'Maia ' + maiaElo : null) ||
       (engineMax ? 'Stockfish 19 Max' : null);
     return {
-      id: (cleanStr(g.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('game'),
+      id: cleanId(g.id) || makeId('game'),
       date: clampNum(g.date, 0, Date.now() + DAY, Date.now()),
       playerColor: cleanColor(g.playerColor),
       level: cleanLevel(g.level),
@@ -924,7 +994,7 @@
     var cgStartFen = cleanFen(cg.startFen);
     var cgFromFen = cleanFen(cg.fromFenStart);
     var cgPgn = cleanStr(cg.pgn, MAX_PGN_CHARS, '');
-    var cgId = (cleanStr(cg.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    var cgId = cleanId(cg.id);
     var justStarted = !!cgId &&
       typeof cg.startedAt === 'number' && isFinite(cg.startedAt) &&
       cg.startedAt > 0 && (cg.playerColor === 'w' || cg.playerColor === 'b');
@@ -977,7 +1047,7 @@
     if (!fen || !played || !isUci(m.bestUci)) return null;
     var now = Date.now();
     return {
-      id: (cleanStr(m.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('mistake'),
+      id: cleanId(m.id) || makeId('mistake'),
       fen: fen,
       playedUci: played,
       bestUci: m.bestUci,
@@ -1041,7 +1111,7 @@
     if (typeof s.year === 'number' && isFinite(s.year)) year = String(Math.round(s.year));
     else year = cleanTitle(s.year, 20);
     return {
-      id: (cleanStr(s.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('study'),
+      id: cleanId(s.id) || makeId('study'),
       title: cleanTitle(s.title, 200) || 'Studio senza titolo',
       white: cleanTitle(s.white, 120),
       black: cleanTitle(s.black, 120),
@@ -1062,7 +1132,7 @@
     var moves = cleanUciList(p.moves).slice(0, MAX_PUZZLE_MOVES);
     if (!moves.length) return null;
     return {
-      id: (cleanStr(p.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') || makeId('ppuzzle'),
+      id: cleanId(p.id) || makeId('ppuzzle'),
       title: cleanTitle(p.title, 200) || 'Puzzle personale',
       fen: fen,
       moves: moves,
@@ -1077,7 +1147,7 @@
 
   function sanitizeFriendGame(g) {
     if (!isPlainObject(g)) return null;
-    var id = (cleanStr(g.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    var id = cleanId(g.id);
     if (!id) return null;
     var names = isPlainObject(g.names) ? g.names : {};
     function cleanName(v, fallback) {
@@ -1204,9 +1274,8 @@
     if (src.length >= cap * 4) {
       var rawByKey = {}, rawKeys = [];
       src.forEach(function (rec, i) {
-        var cleanId = isPlainObject(rec)
-          ? (cleanStr(rec.id, 64) || '').replace(/[^a-zA-Z0-9_-]/g, '') : '';
-        var key = cleanId ? 'id:' + cleanId : 'idx:' + i;
+        var recId = isPlainObject(rec) ? cleanId(rec.id) : '';
+        var key = recId ? 'id:' + recId : 'idx:' + i;
         if (!rawByKey[key]) { rawByKey[key] = rec; rawKeys.push(key); }
         else if (isPlainObject(rec) && isPlainObject(rawByKey[key]) &&
                  heavyRecordWins(field, rec, rawByKey[key])) {
@@ -1313,7 +1382,9 @@
       .forEach(function (r) {
         if (!isPlainObject(r)) return;
         var id = (typeof r.id === 'string' || typeof r.id === 'number')
-          ? String(r.id).slice(0, 64) : null;
+          ? (String(r.id).length > 64
+              ? String(r.id).slice(0, 49) + '-' + hashSuffix(String(r.id))
+              : String(r.id)) : null;
         var fen = cleanFen(r.fen);
         if (!fen && id === null) return;
         var entry = {
@@ -1432,6 +1503,8 @@
   function load() {
     recoveredFlag = false;
     heavyExpectedInIdb = false;
+    expectedHeavyCounts = null;
+    expectedHeavySig = null;
     legacyHeavyInLs = false;
     var raw;
     try {
@@ -1458,6 +1531,10 @@
       heavyExpectedInIdb = isPlainObject(parsed._heavy);
       expectedHeavyCounts = (heavyExpectedInIdb &&
         isPlainObject(parsed._heavy.counts)) ? parsed._heavy.counts : null;
+      /* Blob vecchi senza sig: nessun mismatch (migrazione intatta). */
+      expectedHeavySig = (heavyExpectedInIdb &&
+        typeof parsed._heavy.sig === 'string' && parsed._heavy.sig)
+        ? parsed._heavy.sig : null;
       legacyHeavyInLs = !heavyExpectedInIdb && !heavyIsEmpty(extractHeavy(state));
       return state;
     } catch (e) {
@@ -1525,7 +1602,8 @@
     });
     var copy = sanitize(lightSrc);
     delete copy.recovered;
-    copy._heavy = { v: 1, where: 'indexeddb', counts: counts, savedAt: Date.now() };
+    copy._heavy = { v: 1, where: 'indexeddb', counts: counts,
+      sig: heavyMarkerSignature(state), savedAt: Date.now() };
     return JSON.stringify(copy);
   }
 
@@ -1729,6 +1807,29 @@
      * pesanti riscritti sopra reset/backup ripristinato). */
     var epoch = storeEpoch;
     function epochChanged() { return epoch !== storeEpoch; }
+    /* Mismatch marcatore vs payload IndexedDB: ritorna i dettagli
+     * {expectedCounts, actualCounts} o null. Senza sig (blob vecchi)
+     * mai mismatch. actualHeavy null = payload ignoto/assente/errore:
+     * mismatch solo se ci si aspettava qualcosa. */
+    function heavyMismatchInfoFor(actualHeavy) {
+      if (!expectedHeavySig) return null;
+      if (actualHeavy) {
+        if (heavyMarkerSignature(actualHeavy) === expectedHeavySig)
+          return null;
+      } else if (expectedHeavySig === heavyMarkerSignature({})) {
+        return null;
+      }
+      return { expectedCounts: expectedHeavyCounts,
+        actualCounts: actualHeavy ? heavyCounts(actualHeavy) : null };
+    }
+    function markHeavyMismatch(info) {
+      if (!info) return null;
+      /* Flag per la UI: state.heavyMismatch === true, dettagli
+       * conteggi in state.heavyMismatchInfo (e in migrationInfo). */
+      state.heavyMismatch = true;
+      state.heavyMismatchInfo = info;
+      return info;
+    }
     function abortedInfo() {
       migrationInfo = {
         mode: idbMode === 'idb' ? 'indexeddb' : 'localstorage',
@@ -1748,8 +1849,12 @@
     }
     if (!adapter) {
       idbMode = 'unavailable';
+      var noAdapterMismatch = markHeavyMismatch(heavyMismatchInfoFor(null));
       migrationInfo = { mode: 'localstorage', migrated: false,
-        counts: heavyCounts(legacy), error: 'indexeddb-assente' };
+        counts: heavyCounts(legacy),
+        heavyMismatch: !!noAdapterMismatch,
+        heavyMismatchInfo: noAdapterMismatch,
+        error: 'indexeddb-assente' };
       return Promise.resolve(migrationInfo);
     }
     return adapter.get(IDB_HEAVY_KEY).then(function (stored) {
@@ -1768,8 +1873,11 @@
       if (stored !== undefined && !storedValid) {
         idbMode = 'unavailable';
         lastError = new Error('Payload IndexedDB di forma o versione non supportata');
+        var unknownMismatch = markHeavyMismatch(heavyMismatchInfoFor(null));
         migrationInfo = { mode: 'localstorage', migrated: false,
           counts: heavyCounts(legacy),
+          heavyMismatch: !!unknownMismatch,
+          heavyMismatchInfo: unknownMismatch,
           error: 'indexeddb-formato-non-supportato' };
         var backupDone = function () { return migrationInfo; };
         try {
@@ -1788,6 +1896,12 @@
         }
       }
       var storedHeavy = storedValid ? sanitizeHeavy(stored.data) : null;
+      /* Confronto col payload IndexedDB com'e' (prima di unioni
+       * legacy/late): se la scrittura pesanti era fallita per quota,
+       * qui ci sono i vecchi id e il marcatore leggero ne attendeva
+       * altri: partite nuove perse, da segnalare. */
+      var mismatchInfo = heavyMismatchInfoFor(
+        storedHeavy || sanitizeHeavy({}));
       var finalHeavy;
       var migrated = false;
       if (storedHeavy && hasLegacy) {
@@ -1875,9 +1989,12 @@
          * vecchio blob pieno resta e la prossima hydrate riunisce. */
         try { storageSet(serializeLight(state)); } catch (e) { lastError = e; }
         if (mergedLate) queueHeavyWrite(state, true);
+        markHeavyMismatch(mismatchInfo);
         migrationInfo = { mode: 'indexeddb', migrated: migrated,
           counts: heavyCounts(finalHeavy),
-          expectedCounts: expectedHeavyCounts, error: null };
+          expectedCounts: expectedHeavyCounts,
+          heavyMismatch: !!mismatchInfo,
+          heavyMismatchInfo: mismatchInfo, error: null };
         return migrationInfo;
       });
     }).catch(function (e) {
@@ -1889,8 +2006,11 @@
        * pieno localStorage con sfratto LRU cache. */
       idbMode = 'unavailable';
       lastError = e;
+      var catchMismatch = markHeavyMismatch(heavyMismatchInfoFor(null));
       migrationInfo = { mode: 'localstorage', migrated: false,
         counts: heavyCounts(legacy),
+        heavyMismatch: !!catchMismatch,
+        heavyMismatchInfo: catchMismatch,
         error: String((e && e.message) || e || 'indexeddb-error') };
       return migrationInfo;
     });
@@ -2258,6 +2378,8 @@
       recoveredFlag = false;
       lastSaveInfo = null;
       lastHeavySig = null;
+      expectedHeavyCounts = null;
+      expectedHeavySig = null;
       /* Azzeramento esplicito dell'utente: via anche pesanti e backup
        * pre-migrazione da IndexedDB (async, best effort con catena). */
       var adapter = getIdbAdapter();
@@ -2331,17 +2453,32 @@
       }
       raw = parsed.state;
     }
-    var version = (typeof parsed.version === 'number') ? parsed.version
-      : (typeof raw.version === 'number' ? raw.version : null);
-    if (version === null) {
+    /* Valida ENTRAMBE le versioni: wrapper e state interno. Prima
+     * parsed.version vinceva e un wrapper v1 con state.version 999
+     * (formato futuro) veniva importato come se fosse v1. */
+    var versions = [];
+    if (raw !== parsed && parsed.version !== undefined)
+      versions.push(parsed.version);
+    if (raw.version !== undefined) versions.push(raw.version);
+    if (!versions.length) {
       throw new Error('Backup non valido: manca il numero di versione.');
     }
-    if (version > VERSION) {
-      throw new Error('Backup di una versione più recente dell\'app (v' + version +
-        '): aggiorna Scacchi Coach prima di importarlo.');
+    for (var vi = 0; vi < versions.length; vi++) {
+      var vNum = versions[vi];
+      if (typeof vNum !== 'number' || !isFinite(vNum)) {
+        throw new Error('Backup non valido: numero di versione non valido.');
+      }
+      if (vNum > VERSION) {
+        throw new Error('Backup di una versione più recente dell\'app (v' + vNum +
+          '): aggiorna Scacchi Coach prima di importarlo.');
+      }
+      if (vNum < 1) {
+        throw new Error('Backup non valido: versione ' + vNum + ' non riconosciuta.');
+      }
     }
-    if (version < 1) {
-      throw new Error('Backup non valido: versione ' + version + ' non riconosciuta.');
+    if (versions.length > 1 && versions[0] !== versions[1]) {
+      throw new Error('Backup non valido: versioni incoerenti tra wrapper (v' +
+        versions[0] + ') e stato (v' + versions[1] + '), ripristino rifiutato.');
     }
     ['settings', 'profile', 'puzzles', 'openings', 'endgames', 'stats', 'studyProgress', 'botLadder']
       .forEach(function (f) { checkObjectField(raw, f); });
@@ -2373,6 +2510,8 @@
      * ripristinato (l'app sostituisce lo stato e salva subito dopo).
      * Solo a import riuscito: un file rifiutato non tocca nulla. */
     storeEpoch++;
+    expectedHeavyCounts = null;
+    expectedHeavySig = null;
     return state;
   }
 

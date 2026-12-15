@@ -930,10 +930,45 @@
     return best;
   }
 
+  // L'avversario puo' neutralizzare la tattica catturando il pezzo in
+  // `toSq` a circa pari materiale (SEE >= -50: es. Ce7+ Cxe7 dxe7, scambio
+  // pari e bersagli salvi) senza perdere nessuno dei bersagli in
+  // `targetSqs`? Dopo la cattura si guarda anche ogni ricattura sensata:
+  // se in una di queste posizioni un bersaglio resta vincibile (SEE > 50,
+  // es. il catturante difendeva il bersaglio e lo ha abbandonato, o la
+  // ricattura crea l'attacco), la cattura costa il bersaglio e la tattica
+  // regge. Solo catture legali: simulateCapture esclude chi e' inchiodato
+  // o non risolve uno scacco.
+  function captureNeutralizes(map, toSq, moverColor, targetSqs) {
+    var oppColor = opp(moverColor);
+    var attackers = attackersOf(map, toSq, oppColor);
+    for (var i = 0; i < attackers.length; i++) {
+      if (seeCaptureNet(map, attackers[i].square, toSq, false) < -50) continue;
+      var sim = simulateCapture(map, attackers[i].square, toSq, null);
+      if (!sim) continue;
+      var boards = [sim.board];
+      attackersOf(sim.board, toSq, moverColor).forEach(function (a) {
+        if (seeCaptureNet(sim.board, a.square, toSq, false) < -50) return;
+        var r = simulateCapture(sim.board, a.square, toSq, null);
+        if (r) boards.push(r.board);
+      });
+      var losesTarget = boards.some(function (board) {
+        return targetSqs.some(function (sq) {
+          var t = board[sq];
+          return t && t.color === oppColor && t.type !== 'k' &&
+            seeNet(board, sq, moverColor) > 50;
+        });
+      });
+      if (!losesTarget) return true;
+    }
+    return false;
+  }
+
   // Forchetta creata dal pezzo mosso in `toSq`: attacca re+pezzo o 2 pezzi
   // di valore. Gate SEE: il pezzo che forca non deve poter essere catturato
-  // con guadagno (fxe5/Dxe7 annullano la forchetta) e almeno un bersaglio
-  // non-re deve essere davvero vincibile negli scambi. pvDelta (guadagno
+  // a circa pari materiale salvando i bersagli (Cxe7 dxe7 annulla la
+  // forchetta anche se lo scambio e' pari) e almeno un bersaglio non-re
+  // deve essere davvero vincibile negli scambi. pvDelta (guadagno
   // materiale nella variante principale, se noto) puo' riabilitare una
   // forchetta che il SEE da solo boccia, es. sacrificio con seguito forzato.
   function forkByMovedPiece(fenAfter, toSq, moverColor, pvDelta) {
@@ -957,8 +992,11 @@
     }
     var pvProves = isNum(pvDelta) && pvDelta >= 200;
     if (!pvProves) {
-      // Il forchettante cade con guadagno avversario: niente forchetta.
-      if (seeNet(parsed.map, toSq, opp(moverColor), parsed.ep) > 0) return null;
+      // Il forchettante cade a circa pari materiale e i bersagli si
+      // salvano: niente forchetta, anche se lo scambio non perde nulla.
+      var targetSqs = targets.filter(function (t) { return t.type !== 'k'; })
+        .map(function (t) { return t.square; });
+      if (captureNeutralizes(parsed.map, toSq, moverColor, targetSqs)) return null;
       // Almeno un bersaglio deve fruttare materiale negli scambi legali:
       // due pezzi difesi a sufficienza si salvano entrambi.
       var hasRealTarget = targets.some(function (t) {
@@ -979,10 +1017,10 @@
     var piece = parsed.map[toSq];
     if (!piece || piece.color !== moverColor) return null;
     if (piece.type !== 'b' && piece.type !== 'r' && piece.type !== 'q') return null;
-    // Gate SEE: se il pezzo che inchioda puo' essere catturato con guadagno
-    // (es. cxb5 sul pedone inchiodato), l'inchiodatura non regge un turno.
+    // Gate SEE (sotto, per linea): se il pezzo che inchioda puo' essere
+    // catturato a circa pari materiale senza perdere il pezzo inchiodato
+    // o quello dietro, l'inchiodatura non regge un turno.
     var pvProves = isNum(pvDelta) && pvDelta >= 200;
-    if (!pvProves && seeNet(parsed.map, toSq, opp(moverColor), parsed.ep) > 0) return null;
     var pos = sqToXY(toSq);
     var dirs = [];
     if (piece.type === 'b' || piece.type === 'q') dirs = dirs.concat([[1,1],[1,-1],[-1,1],[-1,-1]]);
@@ -1003,6 +1041,8 @@
         // secondo pezzo sulla linea
         if (pc.color !== moverColor &&
             (pc.type === 'k' || VALUES[pc.type] > first.value)) {
+          if (!pvProves && captureNeutralizes(parsed.map, toSq, moverColor,
+              [first.square, sq])) break; // cattura a pari: linea annullata
           return { pieceType: piece.type, pinned: first,
             behind: { square: sq, type: pc.type }, absolute: pc.type === 'k' };
         }
@@ -1705,8 +1745,8 @@
   var THEME_HINT = {
     fork: 'Cerca una mossa che attacca due pezzi contemporaneamente.',
     forchetta: 'Cerca una mossa che attacca due pezzi contemporaneamente.',
-    pin: 'Cerca un pezzo che non puo\' muoversi perche\' dietro c\'e\' qualcosa di importante.',
-    inchiodatura: 'Cerca un pezzo che non puo\' muoversi perche\' dietro c\'e\' qualcosa di importante.',
+    pin: 'Cerca un pezzo vincolato sulla linea del re o di un pezzo più prezioso: può muoversi solo lungo quella linea, o a caro prezzo.',
+    inchiodatura: 'Cerca un pezzo vincolato sulla linea del re o di un pezzo più prezioso: può muoversi solo lungo quella linea, o a caro prezzo.',
     skewer: 'Cerca una linea in cui un pezzo prezioso e\' davanti a uno meno prezioso.',
     infilata: 'Cerca una linea in cui un pezzo prezioso e\' davanti a uno meno prezioso.',
     hangingPiece: 'C\'e\' un pezzo indifeso da catturare.',
