@@ -716,16 +716,18 @@
        iterativo e scarta l'iterazione che esaurisce il budget. */
     if (opts.full) depth = (info.nonPawn <= 2000 || info.pieces <= 14) ? 6 : 5;
     if (isNum(opts.depth)) depth = clamp(Math.round(opts.depth), 1, 6);
-    /* Budget duro: mai freeze oltre ~1,5 s, anche con FEN assurde.
-       Se opts.movetime e' presente (analyze normalizza a 800 ms di
-       default) lo si rispetta entro [200, 1500] ms. Solo la piena
-       forza (opts.full, richiesta esplicita dell'utente) puo'
-       usare fino a 10 s di budget sincrono. */
+    /* Budget duro: mai freeze oltre ~1,5 s, anche con FEN assurde
+       e anche a piena forza (opts.full alza solo la profondita'):
+       il fallback gira sincrono sul thread UI, quindi un Max da
+       10 s senza Stockfish congelerebbe l'app per 10 s. Se
+       opts.movetime e' presente (analyze normalizza a 800 ms di
+       default) lo si rispetta entro [200, 1500] ms; il percorso
+       Stockfish vero non e' toccato da questo cap. */
     var budgetMs = isNum(opts.movetime)
-      ? clamp(Math.round(opts.movetime), 200, opts.full ? 10000 : 1500) : 1200;
+      ? clamp(Math.round(opts.movetime), 200, 1500) : 1200;
     var prevBudget = searchBudget;
     searchBudget = { deadline: Date.now() + budgetMs, nodes: 0,
-                     maxNodes: opts.full ? 4000000 : 400000, exhausted: false };
+                     maxNodes: opts.full ? 1500000 : 400000, exhausted: false };
     try {
     orderMoves(st, moves);
     var turn = st.turn, results = [], i, m, undo, child;
@@ -794,6 +796,14 @@
    * ================================================================ */
   var worker = null;
   var workerBlobs = [];        /* blob URL da revocare alla chiusura */
+  /* Blob WASM/JS gia' decodificati/validati, conservati tra
+     ricreazioni worker: niente fetch + atob di ~2,5 MB a ogni
+     retry. proven=true solo dopo un handshake riuscito con questi
+     blob; un handshake fallito con blob non provati li invalida
+     (copia corrotta in cache SW: il prossimo tentativo rifetcha,
+     poi il bypass ripara). Purge/repair invalidano sempre. */
+  var cachedEngineAssets = null; /* {wasmBlob, jsBlob, embeddedB64,
+                                    embeddedJs, proven} */
   var engineMode = null;       /* null | 'stockfish' | 'fallback' */
   var initPromise = null;
   var initGen = 0;             /* incrementato da terminate(): invalida
@@ -863,6 +873,10 @@
     lastRecoveryAt = 0;
     lastBypassAt = 0;
     strongRepairDone = false;
+    /* Retry esplicito: Blob mai provati via (rifetch fresco);
+       Blob provati restano, la ricreazione resta istantanea. */
+    if (cachedEngineAssets && !cachedEngineAssets.proven)
+      invalidateEngineAssets(cachedEngineAssets);
     if (engineMode === 'fallback') engineMode = null;
     if (!worker) initPromise = null;
     return engineMode || null;
@@ -917,6 +931,35 @@
     return new Blob([validateWasmBytes(b64ToBytes(b64))], { type: type });
   }
 
+  function cacheEngineAssets(wasmBlob, jsBlob, embeddedB64, embeddedJs) {
+    cachedEngineAssets = { wasmBlob: wasmBlob, jsBlob: jsBlob || null,
+      embeddedB64: embeddedB64 || null, embeddedJs: embeddedJs || null,
+      proven: false };
+    return cachedEngineAssets;
+  }
+  function invalidateEngineAssets(entry) {
+    if (!entry || cachedEngineAssets === entry) cachedEngineAssets = null;
+  }
+  /* Worker da blob conservati: gli URL blob sono usa-e-getta
+     (killWorker li revoca), i Blob restano per la prossima
+     ricreazione. jsBlob assente (Pages, primo giro): worker JS
+     dall'URL normale, solo WASM da blob. */
+  function workerFromCachedAssets(entry) {
+    var wasmUrl = URL.createObjectURL(entry.wasmBlob);
+    var jsUrl = entry.jsBlob ? URL.createObjectURL(entry.jsBlob) : null;
+    try {
+      return { worker: new Worker((jsUrl || SF_JS_URL) + '#' +
+                        encodeURIComponent(wasmUrl)),
+               blobs: jsUrl ? [wasmUrl, jsUrl] : [wasmUrl],
+               cacheEntry: entry };
+    } catch (e) {
+      [wasmUrl, jsUrl].forEach(function (u) {
+        if (u) { try { URL.revokeObjectURL(u); } catch (e2) {} }
+      });
+      throw e;
+    }
+  }
+
   function isGitHubPages() {
     var host = root.location && root.location.hostname;
     return !!host && /\.github\.io$/i.test(host);
@@ -969,35 +1012,38 @@
   }
 
   async function createGitHubPagesWorker() {
+    if (cachedEngineAssets && !cachedEngineAssets.embeddedB64)
+      return workerFromCachedAssets(cachedEngineAssets);
     var b64 = await fetchEngineAsset(SF_WASM_B64_URL, true, false);
     /* b64ToBlob valida magic \0asm, decodifica e dimensione: una
-       copia troncata in cache fallisce qui, non in handshake muto. */
-    var wasmUrl = URL.createObjectURL(b64ToBlob(b64, 'application/wasm'));
-    try {
-      return { worker: new Worker(SF_JS_URL + '#' +
-                        encodeURIComponent(wasmUrl)), blobs: [wasmUrl] };
-    } catch (e) { try { URL.revokeObjectURL(wasmUrl); } catch (e2) {} throw e; }
+       copia troncata in cache fallisce qui, non in handshake muto.
+       Il Blob validato resta in memoria per le ricreazioni. */
+    var entry = cacheEngineAssets(
+      b64ToBlob(b64, 'application/wasm'), null, null, null);
+    return workerFromCachedAssets(entry);
   }
 
   function createEmbeddedWorker() {
     validateWorkerJs(root.__SF_JS_SRC);
-    var wasmUrl = URL.createObjectURL(
-      b64ToBlob(root.__SF_WASM_B64, 'application/wasm'));
-    var jsUrl = URL.createObjectURL(
-      new Blob([root.__SF_JS_SRC], { type: 'text/javascript' }));
-    try {
-      return { worker: new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl)),
-               blobs: [wasmUrl, jsUrl] };
-    } catch (e) {
-      [wasmUrl, jsUrl].forEach(function (u) {
-        try { URL.revokeObjectURL(u); } catch (e2) {}
-      });
-      throw e;
+    /* Decodifica una volta sola: le stringhe embedded sono le
+       stesse a ogni ricreazione (identita'), il Blob si conserva. */
+    if (!cachedEngineAssets ||
+        cachedEngineAssets.embeddedB64 !== root.__SF_WASM_B64 ||
+        cachedEngineAssets.embeddedJs !== root.__SF_JS_SRC) {
+      cacheEngineAssets(b64ToBlob(root.__SF_WASM_B64, 'application/wasm'),
+        new Blob([root.__SF_JS_SRC], { type: 'text/javascript' }),
+        root.__SF_WASM_B64, root.__SF_JS_SRC);
     }
+    return workerFromCachedAssets(cachedEngineAssets);
   }
 
   async function createWorker() {
     if (root.__SF_WASM_B64 && root.__SF_JS_SRC) return createEmbeddedWorker();
+    /* Blob completi da un bypass riuscito: ricreazione senza fetch
+       anche fuori da Pages. */
+    if (cachedEngineAssets && cachedEngineAssets.jsBlob &&
+        !cachedEngineAssets.embeddedB64)
+      return workerFromCachedAssets(cachedEngineAssets);
     if (isGitHubPages()) return createGitHubPagesWorker();
     return { worker: new Worker(SF_JS_URL), blobs: [] };
   }
@@ -1050,6 +1096,7 @@
   }
 
   function purgeEngineCacheEntries() {
+    invalidateEngineAssets(); /* riparazione: via anche i Blob in memoria */
     return withCacheTimeout(purgeEngineCacheEntriesInner(), 4000, undefined);
   }
 
@@ -1076,6 +1123,7 @@
   }
 
   function purgeAllAppCaches() {
+    invalidateEngineAssets(); /* riparazione forte: via anche i Blob */
     return withCacheTimeout(purgeAllAppCachesInner(), 4000, []);
   }
 
@@ -1112,19 +1160,12 @@
       }
     })();
     var parts = await Promise.all([jsPromise, wasmPromise]);
-    var wasmUrl = URL.createObjectURL(
-      new Blob([parts[1]], { type: 'application/wasm' }));
-    var jsUrl = URL.createObjectURL(
-      new Blob([parts[0]], { type: 'text/javascript' }));
-    try {
-      return { worker: new Worker(jsUrl + '#' + encodeURIComponent(wasmUrl)),
-               blobs: [wasmUrl, jsUrl] };
-    } catch (e) {
-      [wasmUrl, jsUrl].forEach(function (u) {
-        try { URL.revokeObjectURL(u); } catch (e2) {}
-      });
-      throw e;
-    }
+    /* Asset freschi validati: diventano i Blob conservati per le
+       ricreazioni successive (proven solo dopo handshake ok). */
+    var entry = cacheEngineAssets(
+      new Blob([parts[1]], { type: 'application/wasm' }),
+      new Blob([parts[0]], { type: 'text/javascript' }), null, null);
+    return workerFromCachedAssets(entry);
   }
 
   function canBypassCache() {
@@ -1242,35 +1283,49 @@
       }
       return 'cancelled';
     }
-    worker = w;
-    workerBlobs = created.blobs;
-    /* handler con identita': eventi di un worker vecchio (dopo
-       terminate + nuovo init) vengono ignorati */
-    w.onmessage = function (e) { if (worker === w) onWorkerMessage(e); };
-    w.onerror = function (ev) { if (worker === w) onWorkerError(ev); };
-    /* Timeout adeguati ma non infiniti: il percorso normale da cache
-       deve rispondere in pochi secondi; il bypass ha appena
-       scaricato e validato gli asset, gli diamo più margine per la
-       compilazione WASM su telefoni lenti. */
-    var uciOk = waitForLine(function (l) { return l.trim() === 'uciok'; },
-                            bypass ? 12000 : 7000, 'uciok');
-    /* Se postMessage lancia in sincrono, l'await non viene raggiunto
-       e killWorker rifiuterebbe uciOk senza handler: il catch vuoto
-       registra un handler, l'await vede comunque il rifiuto. */
-    uciOk.catch(function () {});
-    w.postMessage('uci');
-    await uciOk;
-    if (gen !== initGen) return 'cancelled';
-    w.postMessage('setoption name Hash value 32');
-    w.postMessage('setoption name MultiPV value 1');
-    appliedOpts.hash = 32;
-    appliedOpts.multipv = 1;
-    var ready = waitForLine(function (l) { return l.trim() === 'readyok'; },
-                            bypass ? 8000 : 5000, 'readyok');
-    ready.catch(function () {});
-    w.postMessage('isready');
-    await ready;
-    if (gen !== initGen) return 'cancelled';
+    try {
+      worker = w;
+      workerBlobs = created.blobs;
+      /* handler con identita': eventi di un worker vecchio (dopo
+         terminate + nuovo init) vengono ignorati */
+      w.onmessage = function (e) { if (worker === w) onWorkerMessage(e); };
+      w.onerror = function (ev) { if (worker === w) onWorkerError(ev); };
+      /* Timeout adeguati ma non infiniti: il percorso normale da cache
+         deve rispondere in pochi secondi; il bypass ha appena
+         scaricato e validato gli asset, gli diamo più margine per la
+         compilazione WASM su telefoni lenti. */
+      var uciOk = waitForLine(function (l) { return l.trim() === 'uciok'; },
+                              bypass ? 12000 : 7000, 'uciok');
+      /* Se postMessage lancia in sincrono, l'await non viene raggiunto
+         e killWorker rifiuterebbe uciOk senza handler: il catch vuoto
+         registra un handler, l'await vede comunque il rifiuto. */
+      uciOk.catch(function () {});
+      w.postMessage('uci');
+      await uciOk;
+      if (gen !== initGen) return 'cancelled';
+      w.postMessage('setoption name Hash value 32');
+      w.postMessage('setoption name MultiPV value 1');
+      appliedOpts.hash = 32;
+      appliedOpts.multipv = 1;
+      var ready = waitForLine(function (l) { return l.trim() === 'readyok'; },
+                              bypass ? 8000 : 5000, 'readyok');
+      ready.catch(function () {});
+      w.postMessage('isready');
+      await ready;
+      if (gen !== initGen) return 'cancelled';
+
+      /* Handshake riuscito con questi Blob: provati, si conservano
+         tra ricreazioni worker senza rifetch/ridecodifica. */
+      if (created.cacheEntry && cachedEngineAssets === created.cacheEntry)
+        created.cacheEntry.proven = true;
+    } catch (e) {
+      /* Blob mai provati + handshake fallito: possibile copia
+         corrotta, non conservarla (il prossimo giro rifetcha e
+         il bypass ripara). Blob gia' provati restano. */
+      if (created.cacheEntry && !created.cacheEntry.proven)
+        invalidateEngineAssets(created.cacheEntry);
+      throw e;
+    }
     return 'stockfish';
   }
 
@@ -2494,8 +2549,10 @@
    * con cp/mate dal punto di vista del Bianco (come analyze).
    * uci/bestmove null se terminale o posizione non valida
    * (terminal/error presenti in quel caso). Sul fallback JS:
-   * approfondimento iterativo entro il budget (max 10 s sincroni),
-   * engine:'fallback' dichiarato, mai spacciato per Stockfish.
+   * approfondimento iterativo entro 1,5 s sincroni (cap anti-freeze
+   * UI, anche se l'utente ha scelto 10 s: quelli valgono solo per
+   * Stockfish vero), engine:'fallback' + degraded dichiarato,
+   * mai spacciato per Stockfish.
    * ================================================================ */
   function fullShape(res, movetime) {
     var line = res && res.lines && res.lines.length ? res.lines[0] : null;
@@ -2542,8 +2599,9 @@
     noteEngine('fallback', lastEngineErr || engineError('worker', 'Stockfish non disponibile'));
     /* Fallback onesto: iterazioni a profondita' crescente, si tiene
        l'ultima completata entro il budget; quella che lo esaurisce
-       viene scartata (risultati parziali alla radice). */
-    var budget = Math.min(mt, 10000);
+       viene scartata (risultati parziali alla radice). Budget
+       sincrono cappato a 1,5 s: oltre congela la UI. */
+    var budget = Math.min(mt, 1500);
     var deadline = Date.now() + budget;
     var best = null;
     for (var d = 3; d <= 6; d++) {
@@ -2568,6 +2626,9 @@
       if (bl && bl.mate != null &&
           ((fen.split(/\s+/)[1] === 'b') === (bl.mate < 0))) break;
     }
+    /* Budget richiesto oltre il cap sincrono: degraded onesto,
+       l'etichetta fallback da sola non dice che il tempo e' tagliato. */
+    if (best && mt > budget) best.degraded = true;
     return fullShape(best, mt);
   }
 
@@ -2664,7 +2725,7 @@
     lastRecoveryAt = 0;
     lastBypassAt = 0;
     /* abort, non fail: fail calcolerebbe un fallback sincrono
-       (fino a 10 s per Max) per una posizione gia' scartata. */
+       (fino a 1,5 s per Max) per una posizione gia' scartata. */
     if (search && search.abort) search.abort(new Error('motore terminato'));
     else if (search) search.fail(new Error('motore terminato'));
   }
@@ -2690,6 +2751,7 @@
     lastRecoveryAt = 0;
     lastBypassAt = 0;
     strongRepairDone = false;
+    invalidateEngineAssets(); /* anche embedded/senza Cache Storage */
     var purged = [];
     try { purged = await purgeAllAppCaches(); }
     catch (e) { /* Cache Storage assente: la UI ricarica comunque */ }

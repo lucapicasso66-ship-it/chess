@@ -82,11 +82,15 @@
   var FETCH_IDLE_MS = 30000;   /* download appeso: abort dopo 30 s senza chunk */
   var PREDICT_IDLE_MS = 45000; /* predict appeso: reject dopo 45 s senza progresso */
   var memoryAssets = {}; /* fallback senza Cache Storage */
-  /* Generazione: incrementata a ogni reset post-timeout. Predict e
-     ensureSession catturano la generazione di partenza: un watchdog
-     vecchio non deve resettare la sessione nuova creata dal retry, e
-     una creazione zombie tardiva non deve sovrascrivere la sessione. */
+  /* Generazione: incrementata a ogni reset post-timeout (differito
+     a lavoro assestato, vedi predict). Predict e ensureSession
+     catturano la generazione di partenza: un watchdog vecchio non
+     deve resettare la sessione nuova creata dal retry, e una
+     creazione zombie tardiva non deve sovrascrivere la sessione.
+     resetEpoch: solo _reset() dei test lo incrementa, per rendere
+     no-op un reset differito schedulato prima del reset stesso. */
   var generation = 0;
+  var resetEpoch = 0;
   var wasmPathsCache = null; /* blob URL ORT creati una volta sola */
 
   /* Timeout per operazioni Cache Storage: se si appendono, il
@@ -270,6 +274,16 @@
     }).catch(function () { return null; });
   }
 
+  /* Fail-closed: ortJs/ortMjs sono codice eseguito da blob, modello
+     e ortWasm alimentano il runtime: senza crypto.subtle (contesto
+     non sicuro) la sola dimensione non basta ad accettarli. */
+  function shaUnavailableError(asset) {
+    return new Error('Maia: verifica SHA-256 non disponibile ' +
+      '(crypto.subtle assente, serve un contesto sicuro HTTPS/' +
+      'localhost): asset ' + asset.key + ' rifiutato, non accettato ' +
+      'per la sola dimensione');
+  }
+
   function fetchAsset(asset, report, idleMs) {
     var idle = isNum(idleMs) && idleMs > 0 ? idleMs : FETCH_IDLE_MS;
     var controller = typeof AbortController !== 'undefined'
@@ -331,7 +345,8 @@
         throw new Error('Maia: dimensione inattesa per ' + asset.key +
           ' (' + buffer.byteLength + ' invece di ' + asset.bytes + ')');
       return sha256Hex(buffer).then(function (hex) {
-        if (hex && hex !== asset.sha256)
+        if (!hex) throw shaUnavailableError(asset);
+        if (hex !== asset.sha256)
           throw new Error('Maia: hash non corrispondente per ' + asset.key);
         return buffer;
       });
@@ -410,9 +425,11 @@
                  corrotta/sostituita a parita' di byte). Verifica lo
                  SHA-256 come per il download; su mismatch cancella
                  l'entry e riscarica. Senza SubtleCrypto (hex null)
-                 si accetta come prima. */
+                 fail-closed: errore chiaro, entry conservata per un
+                 contesto sicuro futuro, niente esecuzione cieca. */
               return sha256Hex(buffer).then(function (hex) {
-                if (!hex || hex === asset.sha256) {
+                if (!hex) throw shaUnavailableError(asset);
+                if (hex === asset.sha256) {
                   memoryAssets[asset.key] = buffer;
                   report(asset.bytes);
                   return null;
@@ -615,6 +632,10 @@
       if (typeof opts.onProgress === 'function') opts.onProgress(p);
     }
     function run() {
+      /* Generazione aggiornata all'avvio vero: se un reset differito
+         e' scattato mentre eravamo in coda, il nostro eventuale
+         timeout deve poter schedulare il suo reset. */
+      gen = generation;
       arm();
       return predictRun(fen, self, oppo, encoded, opts, onProgress);
     }
@@ -637,20 +658,48 @@
       settled = true; if (timer) clearTimeout(timer); return r;
     }, function (e) {
       settled = true; if (timer) clearTimeout(timer);
-      /* Timeout: sessione/catena possono essere appese (sess.run zombie).
-         Reset, cosi' il retry ricrea la sessione invece di accodarsi. */
+      /* Timeout: il chiamante si sblocca subito, ma il lavoro vero
+         (download / InferenceSession.create / sess.run) puo' essere
+         zombie. NON azzerare catena/load/download ora: un retry
+         partirebbe in parallelo con doppia create/download. Il
+         reset e' differito a lavoro assestato; nel frattempo il
+         retry predict si accoda alla stessa catena e download()
+         si aggancia alla stessa Promise. Se lo zombie non si
+         assesta mai, i watchdog in coda chiudono comunque i
+         chiamanti con un errore (anti-blocco UI preservato). */
       if (e && /Maia: (nessuna risposta|in attesa)/.test(String(e.message||e)) &&
           gen === generation) {
-        /* Solo il timeout della generazione corrente resetta: il
+        /* Solo il timeout della generazione corrente schedula: il
            watchdog di un predict in coda di prima del reset non deve
-           uccidere la sessione nuova creata dal retry. */
-        generation++;
-        predictChain = Promise.resolve();
-        loadPromise = null;
-        downloadPromise = null;
-        downloadListeners = [];
-        if (session && session.release) { try { session.release(); } catch (e2) {} }
-        session = null; state.loaded = false; state.phase = 'error';
+           uccidere la sessione nuova creata dal retry. Guardie di
+           identita': catena/load/download azzerati solo se sono
+           ancora quelli del timeout (un retry in coda ha gia'
+           allungato la catena: non va tagliata, serializza lui). */
+        var chainAtTimeout = predictChain;
+        var loadAtTimeout = loadPromise;
+        var downloadAtTimeout = downloadPromise;
+        var epochAtTimeout = resetEpoch;
+        var timeoutMessage = String(e.message || e);
+        var resetAfterSettle = function () {
+          if (epochAtTimeout !== resetEpoch) return;
+          generation++;
+          if (predictChain === chainAtTimeout)
+            predictChain = Promise.resolve();
+          if (loadPromise === loadAtTimeout) loadPromise = null;
+          if (downloadPromise === downloadAtTimeout) {
+            downloadPromise = null;
+            downloadListeners = [];
+          }
+          /* La sessione presente ora e' quella del lavoro scaduto
+             (o creata da lui in ritardo): il retry in coda non e'
+             ancora partito, la ricrea lui da zero. */
+          if (session && session.release) {
+            try { session.release(); } catch (e2) {}
+          }
+          session = null; state.loaded = false;
+          state.phase = 'error'; state.error = timeoutMessage;
+        };
+        work.then(resetAfterSettle, resetAfterSettle);
       }
       throw e;
     });
@@ -723,6 +772,8 @@
         });
       },
       _reset: function () {
+        resetEpoch++; /* reset differiti pre-reset: no-op */
+        generation++;
         session = null;
         loadPromise = null;
         downloadPromise = null;

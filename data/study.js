@@ -585,7 +585,7 @@
               {
                 "uci": "d3e4",
                 "label": "Dxe4",
-                "why": "Recupera il pezzo ma cambia le donne e la partita resta pari."
+                "why": "Non recupera nulla: segue ...Dxe4 e hai dato la donna per il cavallo, restando con la donna in meno. Il pezzo andava sacrificato in modo diverso: Dd8+!!"
               }
             ],
             "correctUci": "d3d8"
@@ -717,7 +717,7 @@
               {
                 "uci": "b6c4",
                 "label": "Cc4",
-                "why": "Il cavallo entra ma viene scacciato da b3 senza guadagnare nulla."
+                "why": "Il cavallo entra in c4 senza difensori: la donna bianca in c5 lo cattura con Dxc4 e vinci un pezzo gratis. Ca4 invece crea problemi veri."
               },
               {
                 "uci": "g4f3",
@@ -1158,26 +1158,26 @@
         ],
         "exercise": {
           "fen": "3K4/3P4/8/8/8/8/k2r4/2R5 w - - 0 1",
-          "question": "Posizione di Lucena: il pedone è in d7 e la torre nera dà scacchi. Quale mossa prepara il ponte?",
+          "question": "Posizione di Lucena: il pedone è in d7 e la torre nera dà scacchi. Quale mossa prepara il ponte senza sacrificare la torre?",
           "options": [
             {
               "uci": "c1c4",
               "label": "Tc4",
-              "why": "La torre va sulla quarta traversa: da lì farà da ponte, riparando il re dagli scacchi quando uscirà. Anche Re8 vince, ma il ponte è il metodo modello da imparare."
+              "why": "La torre va sulla quarta traversa: da lì farà da ponte, riparando il re dagli scacchi quando uscirà. È il metodo modello da imparare, senza sacrificare la torre."
             },
             {
-              "uci": "c1c8",
-              "label": "Tc8",
-              "why": "Anche questa può vincere con precisione, ma non è il metodo modello: il ponte in c4 è la tecnica da imparare."
+              "uci": "c1a1",
+              "label": "Ta1+",
+              "why": "Sacrifica la torre per niente: il re nero la cattura in a1 e resta donna contro torre, molto più lunga del ponte. La tecnica di Lucena tiene la torre e la usa da scudo."
             },
             {
-              "uci": "d8e8",
-              "label": "Re8",
-              "why": "Re8 vince anche, ma è più lunga: il re si sposta, la torre nera lo insegue con scacchi e servono calcoli precisi. Il ponte in c4 è il metodo modello, più semplice da ripetere."
+              "uci": "c1d1",
+              "label": "Td1",
+              "why": "Regala la torre: la torre nera la cattura in d1 e anche promuovendo resta donna contro torre. Col ponte in c4 invece promuovi tenendo la torre."
             }
           ],
           "correctUci": "c1c4",
-          "why": "Tc4! È il ponte di Lucena: re in c7, scacchi neri, re in b6 e torre che si interpone in c6. Il pedone promuove. Anche Re8 vince, ma il ponte è il metodo modello."
+          "why": "Tc4! È il ponte di Lucena: re in c7, scacchi neri, re in b6 e torre che si interpone in c6. Il pedone promuove tenendo la torre: è il metodo modello da imparare."
         }
       },
       {
@@ -1350,14 +1350,14 @@
               "why": "Il cavallo si piazza sulla casa debole, sostenuto dal pedone c4: da lì domina la posizione."
             },
             {
-              "uci": "a1b1",
-              "label": "Tb1",
-              "why": "Mossa giocabile, ma non sfrutta la casa debole: il Nero si organizza senza problemi."
+              "uci": "g2g4",
+              "label": "g4",
+              "why": "Perde un pedone: l'alfiere c8 cattura in g4 lungo la diagonale aperta e nessuno lo difende. Intanto la casa d5 resta vuota."
             },
             {
-              "uci": "d1d2",
-              "label": "Dd2",
-              "why": "La donna si muove senza creare minacce: la debolezza non viene sfruttata."
+              "uci": "b2b4",
+              "label": "b4",
+              "why": "Perde un pedone: il cavallo c6 cattura in b4 senza difensori e la casa debole d5 resta non sfruttata."
             }
           ],
           "correctUci": "c3d5",
@@ -1433,8 +1433,8 @@
           }
         ],
         "exercise": {
-          "fen": "2r1k3/pp2nppp/8/3p4/8/5N2/PP3PPP/3RK3 w - - 0 1",
-          "question": "Il pedone d5 è isolato. Dove piazza il cavallo per bloccarlo?",
+          "fen": "2r1k3/pp2nppp/8/3p4/8/4PN2/PP3PPP/3RK3 w - - 0 1",
+          "question": "Il pedone d5 è isolato e il materiale è pari. Dove piazza il cavallo per bloccarlo?",
           "options": [
             {
               "uci": "f3d4",
@@ -1506,46 +1506,46 @@
         "id": "sacrificio-qualita",
         "title": "Il sacrificio di qualità",
         "category": "Attacco",
-        "intro": "Dare una torre per un pezzo leggero sembra perdere materiale, ma spesso compra cose più preziose: distruggere il difensore chiave, rovinare la struttura pedonale, ottenere un avamposto eterno o un attacco sul re. Il classico è ...Txc3 nella Siciliana.",
+        "intro": "Dare una torre per un pezzo leggero sembra perdere materiale, ma a volte compra cose più preziose: distruggere il difensore chiave, rovinare la struttura pedonale e il riparo del re, ottenere case deboli da attaccare. Il classico è ...Txc3 nella Siciliana. Non è un vantaggio forzato: è compenso pratico, da calcolare caso per caso.",
         "sections": [
           {
             "heading": "Distruggere il difensore",
-            "text": "Nella Siciliana il cavallo c3 è un difensore di e4 e sostiene il centro: ...Txc3 lo elimina e dopo bxc3 il pedone e4 resta difeso solo dal pedone f3, mentre la struttura bianca è piena di debolezze.",
-            "fen": "2rq1rk1/pp2ppbp/3p1np1/8/3NP3/2N1BP2/PPP3PP/R2QKB1R b KQ - 0 1"
+            "text": "Posizione schematica tipo Dragone, materiale pari: il cavallo c3 difende il pedone e4 e copre il riparo del re bianco in b1. Con ...Txc3 la torre arriva davvero in c3 (colonna c libera) ed elimina il cavallo; la ricattura quasi obbligata è bxc3.",
+            "fen": "2rq1rk1/pp1bppb1/3p1np1/4n2p/3NP2P/1BN1BP2/PPP1Q1P1/1K1R3R b - - 0 1"
           },
           {
             "heading": "Compenso posizionale",
-            "text": "Il compenso non è un matto immediato: pedoni doppiati avversari, case deboli, pezzi attivi contro pezzi passivi. Nel lungo periodo vale più della qualità.",
-            "fen": "5rk1/pp2ppbp/3p1np1/8/3NP3/2P1BP2/P1P3PP/R2QKB1R b KQ - 0 1"
+            "text": "Dopo ...Txc3 bxc3 il Nero è sotto di qualità (torre per cavallo), ma i pedoni bianchi a2, c2 e c3 sono deboli, la colonna b è aperta verso il re in b1 e la donna nera arriva in a5 attaccando a2 e c3, col cavallo e5 pronto a saltare in c4. Compenso pratico, non matto: se il Bianco consolida, resta con la qualità in più.",
+            "fen": "3q1rk1/pp1bppb1/3p1np1/4n2p/3NP2P/1BP1BP2/P1P1Q1P1/1K1R3R b - - 0 2"
           },
           {
             "heading": "Quando non farlo",
-            "text": "Se dopo il sacrificio l'avversario consolida e resta con la torre in più senza debolezze, hai solo perso materiale: serve sempre un bersaglio concreto o un attacco.",
-            "fen": "2rq1rk1/pp3ppp/2n1pn2/8/3P4/2N1PN2/PP3PPP/R1BQKB1R b KQ - 0 1"
+            "text": "Stesso materiale, ma re bianco arroccato corto in g1, lontano dal lato di donna: qui ...Txc3 bxc3 rovina pedoni che non proteggono nessun re e non crea un attacco. Senza un bersaglio concreto (re, difensore chiave, debolezza permanente) hai solo perso la qualità.",
+            "fen": "2rq1rk1/pp1bppb1/3p1np1/4n2p/3NP2P/1BN1BP2/PPP1Q1P1/R2R2K1 b - - 0 1"
           }
         ],
         "exercise": {
-          "fen": "2rq1rk1/pp2ppbp/3p1np1/8/3NP3/2N1BP2/PPP3PP/R2QKB1R b KQ - 0 1",
-          "question": "Tocca al Nero nella Siciliana: quale sacrificio rovina la struttura bianca?",
+          "fen": "2rq1rk1/pp1bppb1/3p1np1/4n2p/3NP2P/1BN1BP2/PPP1Q1P1/1K1R3R b - - 0 1",
+          "question": "Tocca al Nero nella Siciliana, materiale pari: quale sacrificio di qualità rovina struttura e riparo del re bianco in b1?",
           "options": [
             {
               "uci": "c8c3",
               "label": "Txc3",
-              "why": "Sacrificio di qualità classico: dopo bxc3 il Bianco ha pedoni doppiati e deboli, e il pedone e4 resta difeso solo dal pedone f3."
-            },
-            {
-              "uci": "d6d5",
-              "label": "d5",
-              "why": "Rottura centrale che apre il gioco ma lascia intatta la struttura bianca e il difensore c3."
+              "why": "Sacrificio di qualità classico: dopo bxc3 il Bianco ha pedoni deboli in a2, c2 e c3, la colonna b aperta verso il re in b1 e il difensore di e4 eliminato. Compenso pratico da calcolare, non vantaggio forzato: se il Bianco consolida resta con la qualità in più."
             },
             {
               "uci": "a7a6",
               "label": "a6",
-              "why": "Mossa lenta: il Bianco prepara g4-g5 e l'attacco arriva prima."
+              "why": "Mossa lenta: cavallo c3 e riparo b2 restano intatti e il Bianco migliora la posizione, per esempio con g4. Nessuna debolezza creata."
+            },
+            {
+              "uci": "g8h8",
+              "label": "Rh8",
+              "why": "Non crea nessuna minaccia sul lato di donna: il cavallo c3 continua a difendere e4 e il re bianco resta al riparo. Il momento del sacrificio passa."
             }
           ],
           "correctUci": "c8c3",
-          "why": "...Txc3! Il sacrificio di qualità siciliano: struttura rovinata e difensore eliminato valgono la torre."
+          "why": "...Txc3! Il sacrificio di qualità siciliano: difensore eliminato, struttura rovinata e colonna b aperta verso il re. Compenso pratico, da verificare col calcolo: non è vincente per forza."
         }
       },
       {
@@ -1580,9 +1580,9 @@
               "why": "Profilassi pura: toglie la casa b4 al cavallo prima che la minaccia si realizzi."
             },
             {
-              "uci": "h2h3",
-              "label": "h3",
-              "why": "Mossa utile in generale, ma non ferma ...Cb4: l'alfiere dovrà ritirarsi perdendo tempo."
+              "uci": "b2b4",
+              "label": "b4",
+              "why": "Perde un pedone: il cavallo c6 cattura proprio in b4, la casa che volevi togliergli, e attacca anche l'alfiere d3. La profilassi era a3, prima che il cavallo arrivasse."
             },
             {
               "uci": "d1e2",

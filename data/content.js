@@ -10,7 +10,7 @@
       id: "italiana",
       name: "Partita Italiana (Bianco)",
       color: "w",
-      eco: "C50-C54",
+      eco: "C50-C54, C57",
       idea: "Sviluppo naturale: l'alfiere in c4 punta sul pedone f7, il punto più debole del Nero perché difeso solo dal re. Controlli il centro con e4 e d4 senza indebolirti, arrochi presto e poi attacchi sul lato di re o spingi al centro.",
       plan: "Mediogioco: completa lo sviluppo (Cc3 o Cbd2, Te1, a4 o h3), prepara la rottura d4 o il trasferimento del cavallo via f1-g3/h2. Se il Nero arroca corto, l'alfiere c4 e la spinta d4-d5 aprono linee verso il suo re. Non avere fretta di attaccare: prima pezzi attivi, poi rottura centrale.",
       traps: [
@@ -22,7 +22,7 @@
         {
           title: "Da usare: punisci ...Cxd5?! nella Due Cavalli (fegatello)",
           line: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "f3g5", "d7d5", "e4d5", "f6d5", "g5f7", "e8f7", "d1f3", "f7e6", "b1c3"],
-          text: "Contro la Difesa dei Due Cavalli, 4.Cg5 attacca f7. La risposta corretta del Nero è 4...d5 5.exd5 Ca5!, che allontana l'alfiere. Se invece riprende 5...Cxd5?!, il sacrificio 6.Cxf7! Rxf7 7.Df3+ lascia il re nero esposto al centro con un attacco fortissimo."
+          text: "Contro la Difesa dei Due Cavalli, 4.Cg5 attacca f7. La risposta corretta del Nero è 4...d5 5.exd5 Ca5!, che allontana l'alfiere. Se invece riprende 5...Cxd5?!, il sacrificio 6.Cxf7! Rxf7 7.Df3+ lascia il re nero esposto al centro: vantaggio chiaro per il Bianco, circa +1 secondo il motore, ma non un attacco decisivo: il Nero può ancora difendersi, per esempio con ...Re6 e ...Ce7."
         }
       ],
       lines: [
@@ -41,7 +41,7 @@
           movesUci: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "b2b4", "c5b4", "c2c3", "b4a5", "d2d4", "e5d4"],
           notes: {
             6: "b4! Offri un pedone per deviare l'alfiere e guadagnare tempi: l'obiettivo non è il pedone, è il centro e l'attacco rapido.",
-            8: "c3 caccia l'alfiere con tempo e prepara d4: ogni mossa del Nero per salvare l'alfiere è un tempo per te.",
+            8: "c3 prepara d4: non caccia l'alfiere in a5 (il pedone c3 attacca b4 e d4, non a5), ma costruisce il centro e minaccia di guadagnare tempi con Db3 o Ad2 contro l'alfiere esposto.",
             10: "d4 apre il centro mentre i pezzi neri sono indietro: con l'Evans si gioca per l'iniziativa, non per il materiale."
           }
         },
@@ -126,7 +126,7 @@
         {
           title: "Da evitare: il matto in d6 (sviluppa prima l'alfiere)",
           line: ["e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "b8d7", "d1e2", "g8f6", "e4d6"],
-          text: "Se dopo ...Cbd7 il Bianco gioca De2 e tu sviluppi ...Cgf6??, il cavallo salta in d6 ed è matto: il pedone e7 è inchiodato dalla donna sulla colonna e e il re non ha case di fuga. La difesa migliore è ...Cdf6, seguita da ...Cb6, sensibilmente peggiore: in entrambi i casi il cavallo lascia la casa d7, così dopo Cd6+ hai Dxd6 o Rd7 e il matto sparisce. Anche ...e6 chiude la colonna e, ma ...Cdf6 sviluppa senza indebolire ed è la scelta da ricordare."
+          text: "Se dopo ...Cbd7 il Bianco gioca De2 e tu sviluppi ...Cgf6??, il cavallo salta in d6 ed è matto: il pedone e7 è inchiodato dalla donna sulla colonna e e il re non ha case di fuga. La difesa migliore è ...Cdf6. Anche ...Cb6 evita il matto, ma è sensibilmente peggiore: il cavallo finisce sul bordo e perde tempo. In entrambi i casi il cavallo lascia la casa d7, così dopo Cd6+ hai Dxd6 o Rd7 e il matto sparisce. Anche ...e6 chiude la colonna e, ma ...Cdf6 sviluppa senza indebolire ed è la scelta da ricordare."
         },
         {
           title: "Da evitare: chiudere l'alfiere c8 (variante Avanzata)",
@@ -336,14 +336,14 @@
       options: [
         { uci: "g2g4", text: "g4 — attacco il cavallo f5", correct: false, why: "g4 apre linee sul lato di re, esattamente dove il Nero sta attaccando e dove sta il tuo re: gli fai il favore di aprire la sua zona d'attacco." },
         { uci: "h2h4", text: "h4 — creo controgioco sul lato di re", correct: false, why: "h4 indebolisce il tuo re e non crea minacce: il Nero continua il suo attacco e tu hai perso un tempo prezioso sul lato dove sei più forte." },
-        { uci: "b4b5", text: "b5 — guadagno spazio sul lato di donna", correct: false, why: "b5 è giocabile e guadagna spazio, ma chiude il lato di donna e indebolisce c4 senza colpire la struttura: il Nero si consolida con ...Cf6. La rottura c5 contro la base d6 è più incisiva perché apre linee invece di chiuderle." },
+        { uci: "b4b5", text: "b5 — guadagno spazio sul lato di donna", correct: true, why: "Anche b5 è un piano valido: guadagna spazio sul lato di donna, dove sei più forte, e prepara comunque la rottura c5. La rottura immediata c5 contro la base d6 è l'altra strada corretta: entrambe colpiscono la struttura nera dalla parte giusta." },
         { uci: "c4c5", text: "c5 — attacco d6, la base della catena", correct: true, why: "Le catene si attaccano alla base: c5 colpisce d6, che sostiene il pedone e5. Se il Nero prende o tiene, si aprono linee sul lato di donna dove hai più spazio, mentre il suo attacco sul lato di re resta senza bersagli aperti." }
       ] },
     { id: "semplifica-in-vantaggio", title: "Semplifica quando sei in vantaggio", fen: "3q1rk1/pp3ppp/8/8/8/2P5/PP3PPP/3QR1K1 w - - 0 1",
       question: "Sei in vantaggio di un pedone con donne e torri in campo. Qual è la strada più sicura verso la vittoria?",
       options: [
         { uci: "d1d7", text: "Dd7 — attacco i pedoni neri", correct: false, why: "Dd7?? Dxd7: perdi la donna gratis (la torre e1 non copre d7) e la partita si ribalta. In vantaggio non serve attaccare i pedoni, serve togliere controgioco." },
-        { uci: "d1d8", text: "Dxd8 — cambio le donne e gioco il finale di torri", correct: true, why: "Il meccanismo è questo: dopo Dxd8 Txd8 resta un finale di torri con un pedone in più, senza scacchi perpetui né attacchi ai tuoi pedoni. Centralizzi il re, crei un pedone passato con c4-c5 sostenuto dalla torre e vinci con tecnica. Ogni cambio in vantaggio avvicina la vittoria." },
+        { uci: "d1d8", text: "Dxd8 — cambio le donne e gioco il finale di torri", correct: true, why: "Il meccanismo è questo: dopo Dxd8 Txd8 resta un finale di torri con un pedone in più, senza scacchi perpetui né attacchi ai tuoi pedoni. Centralizzi il re, porti la torre dietro il pedone c (Tc1) e prepari c4-c5: attento, finché resta il pedone nero in b7 quel pedone non è ancora passato e la torre in e1 non lo sostiene, va prima neutralizzato il pedone b7. Poi vinci con tecnica. Ogni cambio in vantaggio avvicina la vittoria." },
         { uci: "d1b3", text: "Db3 — pressione su b7 e f7", correct: false, why: "Db3 lascia la donna nera attiva: ...Dd2 attacca b2 e f2 e il controgioco ti costringe a difendere. Con un pedone in più, la donna avversaria è la fonte di tutti i rischi." },
         { uci: "c3c4", text: "c4 — creo subito un pedone passato", correct: false, why: "c4 è giocabile, ma la donna nera resta in campo con scacchi e attacchi ai pedoni: il pedone passato si crea dopo i cambi, quando nessuno può più disturbarti." }
       ] },
@@ -360,7 +360,7 @@
       options: [
         { uci: "e1e5", text: "Te5 — torre centrale", correct: false, why: "Te5 è giocabile e centrale, ma non attacca nulla: il Nero difende tutto con ...Tb6 e la settima resta da conquistare. La forza della torre è sulle traverse dove stanno i pedoni avversari." },
         { uci: "g2g3", text: "g3 — creo spazio per il re", correct: false, why: "g3 è giocabile e l'invasione in e7 resta possibile anche dopo ...Tb6, ma è un tempo regalato: il Nero si organizza e la torre in settima arriva con meno effetto. Prima occupa la settima, poi attiva il re." },
-        { uci: "e1e7", text: "Te7 — torre in settima ad attaccare b7 e f7", correct: true, why: "La torre in settima è un mostro: attacca i pedoni b7 e f7 alla base, taglia fuori il re nero e minaccia di entrare con scacco. Nei finali la settima traversa vale un pedone, e qui i pedoni neri non si possono difendere tutti." },
+        { uci: "e1e7", text: "Te7 — torre in settima ad attaccare b7 e f7", correct: true, why: "La torre in settima attacca i pedoni b7 e f7 e taglia fuori il re nero: il Nero deve difenderli con re e torre e resta passivo. Non è un pedone vinto automaticamente, ma è la pressione giusta: prima occupa la settima, poi raccogli i frutti." },
         { uci: "a2a4", text: "a4 — creo un pedone passato", correct: false, why: "a4 è giocabile e Te7 resta possibile anche dopo ...Ta6, ma è lento: non crea minacce e lascia al Nero il tempo di coordinarsi. Prima l'invasione in settima, poi i pedoni." }
       ] },
     { id: "pedone-isolato", title: "Pressione sul pedone isolato", fen: "r1b2rk1/1pq1n1pp/p1nb1p2/3p4/8/1N1BBN2/PPP2PPP/R2QR1K1 w - - 2 14",
@@ -449,7 +449,7 @@
         { uci: "g5h4", text: "Ah4 — conservo l'alfiere", correct: false, why: "Ah4 Cxe4 vince un pezzo intero: il cavallo e4 non era difeso e ritirando l'alfiere gli hai lasciato il tempo di catturarlo gratis." },
         { uci: "g1f3", text: "Cf3 — completo lo sviluppo", correct: false, why: "Cf3 Cxe4 perde lo stesso pezzo: sviluppare senza guardare le minacce è come non sviluppare affatto." },
         { uci: "d1d3", text: "Dd3 — difendo il cavallo e attacco h7", correct: false, why: "Dd3 Cxe4 Dxe4 Db4+ Rd1 Dxb2: la posizione è persa, il Nero vince materiale e il tuo re resta al centro. Difendere il cavallo con la donna non basta: c'era lo scambio Axf6 prima del tempo avversario." },
-        { uci: "g5f6", text: "Axf6 — scambio prima che mi cacci con tempo", correct: true, why: "Axf6 gxf6 fa due cose: danneggia la struttura pedonale nera davanti al re e toglie di mezzo l'inchiodatura prima che ...Cxe4 vinca il cavallo con tempo. Scambiare al momento giusto vale più che conservare la coppia degli alfieri a ogni costo." }
+        { uci: "g5f6", text: "Axf6 — scambio prima che mi cacci con tempo", correct: true, why: "Axf6 elimina il cavallo che attacca e4 prima che ...Cxe4 lo vinca con tempo. La ricattura naturale è ...Axf6 con l'alfiere e7 (non gxf6: la struttura pedonale resta intatta), ma il cavallo e4 è salvo e l'inchiodatura è sparita. Scambiare al momento giusto vale più che conservare la coppia degli alfieri a ogni costo." }
       ] }
   ];
 

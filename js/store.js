@@ -419,10 +419,18 @@
   /* Id record max 64 char: se l'originale pulito supera i 64, NON
    * troncare nudo (due id diversi dopo il 64o char collasserebbero
    * in dedup): prefisso + '-' + hash dell'id originale, totale 64.
-   * Id <=64 invariati; il risultato ri-sanitizzato resta se stesso. */
+   * Id <=64 invariati; il risultato ri-sanitizzato resta se stesso.
+   * Eccezione: __proto__/constructor/prototype (da backup ostile)
+   * non possono restare id nudi: app.js li userebbe come chiave di
+   * studyProgress.games (saveProgress) inquinando Object.prototype.
+   * Stesso trattamento hash: id stabile, distinto e innocuo. */
   function cleanId(v) {
     if (typeof v !== 'string') return '';
     var clean = v.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (clean === '__proto__' || clean === 'constructor' ||
+        clean === 'prototype') {
+      return clean + '-' + hashSuffix(v);
+    }
     if (clean.length <= 64) return clean;
     var suffix = hashSuffix(v);
     return clean.slice(0, 64 - suffix.length - 1) + '-' + suffix;
@@ -546,11 +554,16 @@
     var out = {};
     if (!isPlainObject(v)) return out;
     var keys = Object.keys(v);
-    for (var i = 0; i < keys.length && Object.keys(out).length < maxEntries; i++) {
+    /* Contatore incrementale: Object.keys(out).length a ogni giro
+       rendeva quadratico un backup con decine di migliaia di chiavi
+       (themeRatings/endgames/openings/grade.counts) e congelava
+       l'import per secondi. */
+    var kept = 0;
+    for (var i = 0; i < keys.length && kept < maxEntries; i++) {
       var k = keys[i];
       if (!safeKey(k)) continue;
       var n = clampNum(v[k], min, max, null);
-      if (n !== null) out[k] = n;
+      if (n !== null) { out[k] = n; kept++; }
     }
     return out;
   }
@@ -2631,96 +2644,10 @@
       .sort(function (a, b) { return num(a.due, 0) - num(b.due, 0); });
   }
 
-  /* ---------------- puzzle: rating e statistiche ---------------- */
-
-  function expectedScore(userRating, puzzleRating) {
-    return 1 / (1 + Math.pow(10, (puzzleRating - userRating) / 400));
-  }
-
-  function recordPuzzle(state, puzzle, success, hintsUsed, now) {
-    if (!isPlainObject(state) || !isPlainObject(puzzle)) return null;
-    var t = num(now, Date.now());
-    var hints = Math.max(0, Math.floor(num(hintsUsed, 0)));
-    if (!isPlainObject(state.profile)) state.profile = defaultState().profile;
-    if (!isPlainObject(state.puzzles)) state.puzzles = defaultState().puzzles;
-    if (!isPlainObject(state.puzzles.byTheme)) state.puzzles.byTheme = {};
-    if (!isPlainObject(state.puzzles.seen)) state.puzzles.seen = {};
-    if (!Array.isArray(state.puzzles.review)) state.puzzles.review = [];
-    if (!isPlainObject(state.profile.themeRatings)) state.profile.themeRatings = {};
-
-    var userRating = num(state.profile.puzzleRating, 1300);
-    var puzzleRating = num(puzzle.rating, userRating);
-    var expected = expectedScore(userRating, puzzleRating);
-    // Risolvere con molti aiuti vale meno di risolvere da soli.
-    var score = success ? [1, 0.85, 0.7, 0.5][Math.min(hints, 3)] : 0;
-    var delta = Math.round(32 * (score - expected));
-    state.profile.puzzleRating = clampInt(userRating + delta, 400, 3000, 1300);
-
-    state.puzzles.attempts = num(state.puzzles.attempts, 0) + 1;
-    if (success) state.puzzles.solved = num(state.puzzles.solved, 0) + 1;
-
-    var themes = Array.isArray(puzzle.themes) ? puzzle.themes : [];
-    themes.forEach(function (theme) {
-      if (typeof theme !== 'string' || !theme) return;
-      var bt = state.puzzles.byTheme[theme] || { attempts: 0, solved: 0 };
-      bt.attempts = num(bt.attempts, 0) + 1;
-      if (success) bt.solved = num(bt.solved, 0) + 1;
-      state.puzzles.byTheme[theme] = bt;
-
-      var themeRating = num(state.profile.themeRatings[theme], userRating);
-      var tExpected = expectedScore(themeRating, puzzleRating);
-      state.profile.themeRatings[theme] =
-        clampInt(themeRating + 24 * (score - tExpected), 400, 3000, 1300);
-    });
-
-    if (puzzle.id !== undefined && puzzle.id !== null) {
-      state.puzzles.seen[String(puzzle.id)] = {
-        at: t, success: !!success, hints: hints
-      };
-      var seenKeys = Object.keys(state.puzzles.seen);
-      if (seenKeys.length > MAX_SEEN) {
-        seenKeys.sort(function (a, b) {
-          var av = state.puzzles.seen[a], bv = state.puzzles.seen[b];
-          return num(typeof av === 'number' ? av : av && av.at, 0) -
-            num(typeof bv === 'number' ? bv : bv && bv.at, 0);
-        });
-        seenKeys.slice(0, seenKeys.length - MAX_SEEN).forEach(function (k) {
-          delete state.puzzles.seen[k];
-        });
-      }
-    }
-
-    // Coda di ripasso: fallito o risolto con >=2 aiuti entra/resta in coda;
-    // risolto pulito ne esce.
-    var pid = (puzzle.id !== undefined && puzzle.id !== null) ? String(puzzle.id) : null;
-    var inReview = -1;
-    for (var i = 0; i < state.puzzles.review.length; i++) {
-      var r = state.puzzles.review[i];
-      if (r && pid !== null && String(r.id) === pid) { inReview = i; break; }
-    }
-    if (!success || hints >= 2) {
-      var entry = {
-        id: puzzle.id !== undefined ? puzzle.id : null,
-        fen: puzzle.fen || null,
-        moves: Array.isArray(puzzle.moves) ? clone(puzzle.moves) : [],
-        rating: puzzleRating,
-        themes: clone(themes),
-        due: t + DAY,
-        intervalDays: 1
-      };
-      if (inReview >= 0) state.puzzles.review[inReview] = entry;
-      else state.puzzles.review.push(entry);
-    } else if (inReview >= 0) {
-      state.puzzles.review.splice(inReview, 1);
-    }
-
-    return {
-      rating: state.profile.puzzleRating,
-      delta: delta,
-      expected: expected,
-      score: score
-    };
-  }
+  /* Niente recordPuzzle qui: era codice morto (nessun chiamante in
+   * app.js/test) con formula divergente da updatePuzzleRating di
+   * app.js (indizi/errori, clamp 3200, niente themeRatings): la
+   * fonte unica del rating puzzle resta app.js. */
 
   /* ---------------- API pubblica ---------------- */
 
@@ -2753,7 +2680,6 @@
     addMistake: addMistake,
     scheduleReview: scheduleReview,
     dueMistakes: dueMistakes,
-    recordPuzzle: recordPuzzle,
     lastError: function () { return lastError; },
     /* {ok, trimmed, droppedGames, droppedMistakes, droppedStudies,
      * droppedPuzzles, droppedFriend, droppedCache, droppedSeenReview,

@@ -182,8 +182,15 @@
       // se abbiamo FEN e mossa lo ricalcoliamo noi e teniamo il maggiore.
       if (!input.book && !input.forced && input.fenBefore &&
           (input.uci || input.playedUci)) {
-        var ownSac = sacrificedValueOf(input.fenBefore, input.uci || input.playedUci);
+        var ownUci = input.uci || input.playedUci;
+        var ownSac = sacrificedValueOf(input.fenBefore, ownUci);
         if (ownSac > sacrificed) sacrificed = ownSac;
+        /* Matto: il ricalcolo e' autoritativo anche verso il basso.
+           Dxh7# con donna difesa e unico attaccante il re: la cattura
+           del re e' illegale, sacrificio 0, non 'Brillante' anche se
+           il chiamante dichiara un sacrificio. */
+        var ownRes = applyUci(input.fenBefore, ownUci);
+        if (ownRes && ownRes.chess.isCheckmate()) sacrificed = ownSac;
       }
       // Brillante: sacrificio significativo (>= 200cp) + mossa migliore o
       // quasi + alternative nettamente peggiori (gap >= 10 punti win%) e
@@ -776,9 +783,15 @@
     if (!after) return 0;
     if (res.chess.isCheckmate()) {
       var atks = attackersOf(after.map, parts.to, opp(piece.color));
+      var defended = attackersOf(after.map, parts.to, piece.color).length > 0;
+      /* Il re non puo' catturare un pezzo difeso: se e' l'unico
+         attaccante (es. Dxh7# difesa dall'alfiere) la cattura e'
+         illegale e non c'e' nessun sacrificio. */
+      atks = atks.filter(function (a) {
+        return !(a.type === 'k' && defended);
+      });
       if (!atks.length) return 0; // matto con pezzo al sicuro: nessun sacrificio
       var attackerVal = atks[0].type === 'k' ? 0 : atks[0].value;
-      var defended = attackersOf(after.map, parts.to, piece.color).length > 0;
       var gain = capturedVal + (defended ? attackerVal : 0) - movedVal;
       return gain < 0 ? -gain : 0;
     }
@@ -975,7 +988,9 @@
     var parsed = parseFenBoard(fenAfter);
     if (!parsed) return null;
     var piece = parsed.map[toSq];
-    if (!piece || piece.color !== moverColor || piece.type === 'p' || piece.type === 'k') return null;
+    /* Anche il pedone forca (d4-d5 attacca Cc6 e Ae6): stessi gate
+       SEE sotto, niente esclusione per tipo. Solo il re resta fuori. */
+    if (!piece || piece.color !== moverColor || piece.type === 'k') return null;
     var targets = [];
     attacksFrom(parsed.map, toSq).forEach(function (sq) {
       var t = parsed.map[sq];

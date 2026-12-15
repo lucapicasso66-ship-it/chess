@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+992b67553dbf';
+var APP_VERSION = '1.0.0+c587f20b6f32';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -69,8 +69,8 @@ var PRECACHE = [
  * - PWA zip/locale: .wasm binario + icone PNG vere, niente .b64.txt
  * - GitHub Pages: .wasm.b64.txt (engine.js lo decodifica in Blob),
  *   niente binari; le PNG le sintetizziamo da ICON_B64 qui sotto.
- * data/study.js è qui per robustezza: se una build non lo include,
- * l'app si installa comunque senza la biblioteca. */
+ * data/study.js NON è qui: è in PRECACHE obbligatorio sopra
+ * (script sincrono/defer di index.html, come peerjs). */
 var PRECACHE_OPTIONAL = [
   './vendor/stockfish-19-lite-single.wasm',
   './vendor/stockfish-19-lite-single.wasm.b64.txt',
@@ -319,11 +319,22 @@ self.addEventListener('fetch', function (event) {
 
   /* Match SOLO nella cache di questa versione: caches.match globale
    * potrebbe pescare da una cache vecchia non ancora cancellata (o
-   * di un'altra app sullo stesso origin) e ricreare lo skew. */
+   * di un'altra app sullo stesso origin) e ricreare lo skew.
+   * Timeout race 2,5 s: se Cache Storage si appende (storage lento/
+   * corrotto) non blocchiamo la navigazione per sempre; scatta il
+   * fallback rete dei rami sotto. Percorso normale invariato:
+   * cache-first stessa generazione (anti-skew), la rete arriva solo
+   * se la cache non risponde o non ha la risorsa. */
+  var CACHE_MATCH_TIMEOUT_MS = 2500;
   function matchOwnCache(what) {
-    return caches.open(CACHE).then(function (cache) {
+    var match = caches.open(CACHE).then(function (cache) {
       return cache.match(what, { ignoreSearch: true });
     }).catch(function () { return undefined; });
+    var timeout = new Promise(function (resolve) {
+      setTimeout(function () { resolve(undefined); },
+        CACHE_MATCH_TIMEOUT_MS);
+    });
+    return Promise.race([match, timeout]);
   }
 
   function offlineFallback() {
