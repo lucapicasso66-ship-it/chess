@@ -81,7 +81,7 @@
         {
           title: "Da usare: l'Arca di Noè contro la Spagnola",
           line: ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "d7d6", "d2d4", "b7b5", "a4b3", "c6d4", "f3d4", "e5d4", "d1d4", "c7c5", "d4d5", "c8e6", "d5c6", "e6d7", "c6d5", "c5c4"],
-          text: "Se il Bianco apre il centro troppo presto con d4 e poi riprende di donna, la spinta ...c5 guadagna tempi sulla donna e ...c4 intrappola l'alfiere in b3: non ha più case. Lezione: l'alfiere spagnolo va tenuto con una via di fuga, e tu devi cercarla per chiuderla."
+          text: "Se il Bianco apre il centro troppo presto con d4 e poi riprende di donna, la spinta ...c5 guadagna tempi sulla donna e ...c4 intrappola l'alfiere in b3: non ha più case sicure (Aa4 e Axc4 perdono l'alfiere). Lezione: l'alfiere spagnolo va tenuto con una via di fuga, e tu devi cercarla per chiuderla."
         }
       ],
       lines: [
@@ -299,8 +299,8 @@
       idea: "L'alfiere in b1 controlla a2 sulla diagonale: cattura il pedone e resta re e alfiere contro re, patta. L'alfiere ferma i pedoni da lontano, sulla sua diagonale.",
       hints: ["Cattura il pedone in a2 con l'alfiere.", "Re e alfiere contro re non danno matto: patta."] },
     { id: "torre-contro-pedone", title: "Torre contro pedone in settima", fen: "k7/8/8/8/8/8/p7/6KR w - - 0 1", goal: "vinci", playerColor: "w",
-      idea: "Il pedone in a2 è a un passo dalla promozione e il tuo re in g1 blocca la prima traversa alla torre. Sposta il re, per esempio in h2: così liberi la traversa, la torre arriva in a1 a bloccare la promozione e cattura il pedone; se il Nero promuove prima, catturi la donna con Txa1. Poi è torre contro re. La torre contro pedone vince quasi sempre, purché controlli la casa di promozione.",
-      hints: ["Muovi il re da g1, per esempio Rh2: devi liberare la prima traversa alla torre.", "Poi Ta1 blocca la promozione e catturi il pedone in a2; se promuove prima, Txa1 e matto di torre."] },
+      idea: "Il pedone in a2 è a un passo dalla promozione e il tuo re in g1 blocca la prima traversa alla torre. Sposta il re, per esempio in h2: così liberi la traversa. Il Nero promuove subito ...a1=D, ma catturi la nuova donna con Txa1. Poi è torre contro re. La torre contro pedone vince quasi sempre, purché controlli la casa di promozione.",
+      hints: ["Muovi il re da g1, per esempio Rh2: devi liberare la prima traversa alla torre.", "Il Nero promuove ...a1=D: cattura la nuova donna con Txa1, poi matto di torre."] },
     { id: "pedone-in-settima-re", title: "Pedone in settima col re vicino", fen: "8/2P5/2K5/8/8/8/8/7k w - - 0 1", goal: "vinci", playerColor: "w",
       idea: "Pedone in settima e re che lo sostiene, re avversario lontano: promuovi e dai matto di donna.",
       hints: ["Promuovi subito in c8.", "Poi usa la tecnica donna contro re: restringi e matto sul bordo."] }
@@ -366,7 +366,7 @@
     { id: "pedone-isolato", title: "Pressione sul pedone isolato", fen: "r1b2rk1/1pq1n1pp/p1nb1p2/3p4/8/1N1BBN2/PPP2PPP/R2QR1K1 w - - 2 14",
       question: "Il pedone nero in d5 è isolato: nessun pedone lo difende, devono farlo i pezzi. Come lo attacchi?",
       options: [
-        { uci: "d1d2", text: "Dd2 — collego le torri", correct: false, why: "Dd2 è passiva e permette ...Ag4 con inchiodatura: intanto il pedone isolato resta tranquillo e i pezzi neri si attivano." },
+        { uci: "d1d2", text: "Dd2 — collego le torri", correct: false, why: "Dd2 è passiva e permette ...Ag4, che attacca il cavallo f3 senza inchiodatura: intanto il pedone isolato resta tranquillo e i pezzi neri si attivano." },
         { uci: "b3d4", text: "Cbd4 — blocco il pedone col cavallo", correct: false, why: "Cbd4 è giocabile, quasi pari, e blocca l'isolato; ma dopo lo scambio in d4 l'alfiere nero si attiva con ...Ag4: bloccare senza attaccare lascia al Nero più controgioco dei pezzi rispetto a c4." },
         { uci: "h2h3", text: "h3 — mossa d'attesa", correct: false, why: "h3 è giocabile, quasi pari, ma non tocca il pedone isolato e permette ...Ce5 con controgioco centrale: il bersaglio è d5, e c4 lo attacca subito invece di aspettare." },
         { uci: "c2c4", text: "c4 — attacco l'isolato alla base", correct: true, why: "Contro il pedone isolato la ricetta è blocca, attacca, scambia: c4 lo colpisce subito. Se prende dxc4, riprendi con l'alfiere e le diagonali si aprono per i tuoi alfieri; se tiene, i suoi pezzi restano passivi a difenderlo." }
@@ -441,7 +441,7 @@
         { uci: "d8e7", text: "De7 — collego le torri", correct: false, why: "De7 è giocabile ma lenta: il Bianco gioca Cf1 e d4 e consolida il centro, mentre tu resti passivo." },
         { uci: "b7b5", text: "b5 — guadagno spazio sul lato di donna", correct: false, why: "b5 non tocca il centro e lascia il Bianco libero di giocare d4 per primo: l'alfiere a7 resta senza sostegno centrale." },
         { uci: "d6d5", text: "d5 — rottura centrale", correct: true, why: "d5 fa tre cose insieme: attacca il pedone e4, dà sostegno centrale alla pressione dell'alfiere a7 su f2 e libera i tuoi pezzi. Se il Bianco prende exd5, riprendi con la donna al centro e la pressione su f2 diventa reale." },
-        { uci: "c6d4", text: "Cd4 — cavallo centrale con minaccia", correct: false, why: "Cd4 cxd4 perde un pezzo per un pedone: il cavallo centrale senza sostegno è solo materiale regalato." }
+        { uci: "c6d4", text: "Cd4 — cavallo centrale con minaccia", correct: false, why: "Cd4 cxd4 perde un pezzo per un pedone: anche se il pedone e5 e l'alfiere a7 difendono d4, le ricatture ...exd4 o ...Axd4 non bastano e il Bianco ha vinto un pezzo per un pedone." }
       ] },
     { id: "scambio-favorevole", title: "Scambio favorevole: prima del tempo avversario", fen: "rnbqk2r/ppp1bppp/4pn2/6B1/3PN3/8/PPP2PPP/R2QKBNR w KQkq - 1 6",
       question: "Francese: il cavallo bianco in e4 non è difeso e il tuo alfiere g5 è inchiodato sul cavallo f6. Qual è l'idea giusta?",
@@ -495,12 +495,12 @@
     pin: { name: "Inchiodatura", text: "Un pezzo non può muoversi perché dietro c'è un pezzo più importante: attaccalo di nuovo e cade." },
     promotion: { name: "Promozione", text: "Il pedone promuove, spesso con scacco o con sottopromozione a cavallo per dare forchetta." },
     queenEndgame: { name: "Finale di donne", text: "Finale con le donne: scacchi perpetui e pedoni passati sono le armi principali." },
-    queenRookEndgame: { name: "Finale donna e torre", text: "Donna e torre contro donna e torre: attività e sicurezza del re decidono." },
+    queenRookEndgame: { name: "Finale con donne e torri", text: "Finale con donne e/o torri in campo: attività dei pezzi pesanti e sicurezza del re decidono." },
     queensideAttack: { name: "Attacco sul lato di donna", text: "Attacco sul lato di donna: colonne aperte e pedoni deboli sono i bersagli." },
     quietMove: { name: "Mossa tranquilla", text: "La mossa vincente non è uno scacco né una cattura: crea una minaccia che non si può parare." },
     rookEndgame: { name: "Finale di torri", text: "Finale di torri: torre attiva dietro il pedone passato, Lucena e Philidor sono le posizioni chiave." },
     sacrifice: { name: "Sacrificio", text: "Cedi materiale per attacco, matto o recupero maggiore: calcola fino alla fine prima di sacrificare." },
-    short: { name: "Breve", text: "Puzzle con soluzione breve: due o tre mosse decisive." },
+    short: { name: "Breve", text: "Puzzle con soluzione breve: esattamente due mosse tue." },
     skewer: { name: "Infilata", text: "Come l'inchiodatura ma al contrario: il pezzo importante è davanti e deve spostarsi, scoprendo quello dietro." },
     smotheredMate: { name: "Matto affogato", text: "Il cavallo dà matto al re circondato dai suoi stessi pezzi, spesso dopo un sacrificio di donna in g8." },
     trappedPiece: { name: "Pezzo intrappolato", text: "Un pezzo avversario non ha più case di fuga: attaccalo e lo vinci." },

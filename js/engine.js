@@ -1693,10 +1693,25 @@
       }
       function fallbackResult(reason) {
         noteEngine('fallback', reason || engineError('worker', 'ricerca Stockfish fallita'));
-        try { return fallbackAnalyzeSync(fen, { multipv: opts.multipv, movetime: Math.min(opts.movetime||1000,1000), full:false }); } /* audit sera: mai freeze UI dopo timeout Max */
+        /* Piena forza (Max) ripiegata sul JS breve: degraded onesto
+           anche se il fallback non ha esaurito il budget, e timeout
+           dichiarato se Stockfish e' morto in search-timeout
+           (fullShape li propaga; prima Max sembrava pieno). */
+        var isSearchTimeout = !!(reason &&
+          (reason.engineKind === 'search-timeout' ||
+           reason.kind === 'search-timeout'));
+        try {
+          var fb = fallbackAnalyzeSync(fen, { multipv: opts.multipv, movetime: Math.min(opts.movetime||1000,1000), full:false }); /* audit sera: mai freeze UI dopo timeout Max */
+          if (opts.full) fb.degraded = true;
+          if (isSearchTimeout) fb.timeout = true;
+          return fb;
+        }
         catch (e) {
-          return { bestmove: null, lines: [], engine: 'fallback',
+          var fbErr = { bestmove: null, lines: [], engine: 'fallback',
                    error: String(e && e.message || e) };
+          if (opts.full) fbErr.degraded = true;
+          if (isSearchTimeout) fbErr.timeout = true;
+          return fbErr;
         }
       }
       var search = {
@@ -2717,6 +2732,7 @@
                   senza sovrascrivere questo reset */
     var search = currentSearch;
     currentSearch = null;
+    var ctx = activeOp;
     killWorker(new Error('motore terminato'));
     engineMode = null;
     initPromise = null;
@@ -2728,6 +2744,15 @@
        (fino a 1,5 s per Max) per una posizione gia' scartata. */
     if (search && search.abort) search.abort(new Error('motore terminato'));
     else if (search) search.fail(new Error('motore terminato'));
+    else if (ctx && ctx.cancelActive) {
+      /* Operazione attiva senza ricerca: e' in fetch asset /
+         handshake init. Senza cancelActive la Promise esterna
+         restava aperta fino alla deadline dura (15-20 s) e la
+         coda bloccata dietro di lei, come stop() gia' evitava.
+         Lo zombie interno, quando si assesta, vede generation/
+         initGen cambiate (opCancelled) e non tocca lo stato. */
+      ctx.cancelActive();
+    }
   }
 
   /* Riparazione manuale (pulsante Progressi): ferma il motore,
@@ -2741,9 +2766,16 @@
     initGen++;
     var search = currentSearch;
     currentSearch = null;
+    var ctx = activeOp;
     killWorker(engineError('worker', 'riparazione Stockfish in corso'));
     if (search && search.abort) search.abort(
       engineError('worker', 'riparazione Stockfish in corso'));
+    else if (!search && ctx && ctx.cancelActive) {
+      /* Come terminate(): attiva in fetch/handshake senza ricerca,
+         chiudi subito l'esterna o la coda resta bloccata fino
+         alla deadline; lo zombie e' invalidato da generation/initGen. */
+      ctx.cancelActive();
+    }
     engineMode = null;
     initPromise = null;
     failures = 0;

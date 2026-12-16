@@ -232,6 +232,20 @@
   }
 
   function heavySignature(state) {
+    /* Oltre ai campi storici: scalari/stringhe brevi prima omessi
+     * (livello, bot/Maia/Max, provenienza, FEN iniziale, accuracy,
+     * forma della cache analisi, createdAt/interval/myColor degli
+     * altri record). Senza, una modifica a parita' degli altri campi
+     * (tipico: import di un backup quasi identico) non riscriveva
+     * IndexedDB e al reload il vecchio valore tornava. Costo: solo
+     * letture/hash di stringhe corte, niente deep-scan di cache o
+     * nodi esplorazione (contenuto coperto da at/hash; il caso
+     * residuo lo chiude lastHeavySig=null in importBackup).
+     * Formato solo in memoria: cambiarlo forza una riscrittura. */
+    function gradeSig(gr) {
+      return gr ? (gr.grade == null ? '' : gr.grade) + '.' +
+        (gr.accuracy || 0) + '.' + (gr.acpl || 0) : '';
+    }
     var parts = [];
     (Array.isArray(state.games) ? state.games : []).forEach(function (g) {
       if (!g) return;
@@ -239,19 +253,34 @@
         ':' + listSig(g.movesUci) +
         ':' + (g.pgn ? g.pgn.length : 0) + ':' + strSig(g.pgn) +
         ':' + g.result +
-        ':' + (g.analysisCache ? g.analysisCache.at : 0) +
+        ':' + (g.analysisCache ? g.analysisCache.at + '.' +
+          (g.analysisCache.moves ? g.analysisCache.moves.length : 0) +
+          '.' + (g.analysisCache.ms || 0) + '.' +
+          strSig(g.analysisCache.engine) + '.' +
+          (g.analysisCache.degraded ? 1 : 0) : 0) +
         ':' + (g.exploration ? (g.exploration.updatedAt || 0) + '.' +
           (g.exploration.nodes ? g.exploration.nodes.length : 0) + '.' +
           (g.exploration.cursor == null ? '' : g.exploration.cursor) + '.' +
           strSig(g.exploration.hash) : '') +
-        ':' + (g.grade ? g.grade.grade : '') +
-        ':' + (g.gradeW ? g.gradeW.grade : '') +
-        ':' + (g.gradeB ? g.gradeB.grade : '') +
+        ':' + gradeSig(g.grade) +
+        ':' + gradeSig(g.gradeW) +
+        ':' + gradeSig(g.gradeB) +
         ':' + strSig(g.white) + ':' + strSig(g.black) +
         ':' + (g.date || 0) + ':' + (g.playerColor || '') +
         ':' + strSig(g.mode) +
         ':' + strSig(g.opening && g.opening.name) +
-        ':' + (g.hintsUsed || 0));
+        ':' + strSig(g.opening && g.opening.eco) +
+        ':' + (g.hintsUsed || 0) +
+        ':' + (g.level == null ? '' : g.level) +
+        ':' + (g.gradeSide || '') +
+        ':' + strSig(g.botId) + ':' + strSig(g.botName) + ':' +
+        strSig(g.botStyle) +
+        ':' + (g.maia ? 1 : 0) + '.' + (g.maiaElo || '') + '.' +
+        (g.engineMax ? 1 : 0) + '.' + (g.engineMaxMs || '') +
+        ':' + strSig(g.source) + ':' + strSig(g.sourceId) + ':' +
+        strSig(g.timeClass) +
+        ':' + strSig(g.startFen) + ':' + strSig(g.fromFenStart) +
+        ':' + (g.playerSideKnown === false ? 0 : 1));
     });
     (Array.isArray(state.studies) ? state.studies : []).forEach(function (s) {
       if (s) parts.push('s' + s.id + ':' + (s.pgn ? s.pgn.length : 0) +
@@ -260,12 +289,14 @@
         ':' + listSig(s.movesUci) +
         ':' + strSig(s.title) + ':' + strSig(s.white) +
         ':' + strSig(s.black) + ':' + strSig(s.event) +
-        ':' + (s.year || '') + ':' + (s.result || ''));
+        ':' + (s.year || '') + ':' + (s.result || '') +
+        ':' + strSig(s.startFen) + ':' + (s.createdAt || 0));
     });
     (Array.isArray(state.personalPuzzles) ? state.personalPuzzles : []).forEach(function (p) {
       if (p) parts.push('p' + p.id + ':' + (p.moves ? p.moves.length : 0) +
         ':' + listSig(p.moves) +
-        ':' + strSig(p.fen) + ':' + strSig(p.title));
+        ':' + strSig(p.fen) + ':' + strSig(p.title) +
+        ':' + (p.createdAt || 0));
     });
     (Array.isArray(state.friendGames) ? state.friendGames : []).forEach(function (g) {
       if (g) parts.push('f' + g.id + ':' + (g.moves ? g.moves.length : 0) +
@@ -274,7 +305,8 @@
         ':' + (g.drawAgreed ? 1 : 0) +
         ':' + (g.offerDraw ? 1 : 0) + ':' + (g.offerBy || '') +
         ':' + strSig(g.names && g.names.w) +
-        ':' + strSig(g.names && g.names.b));
+        ':' + strSig(g.names && g.names.b) +
+        ':' + (g.myColor || '') + ':' + (g.createdAt || 0));
     });
     (Array.isArray(state.mistakes) ? state.mistakes : []).forEach(function (m) {
       if (m) parts.push('m' + m.id + ':' + (m.due || 0) + ':' + (m.reps || 0) +
@@ -283,7 +315,8 @@
         ':' + strSig(m.fen) + ':' + strSig(m.playedUci) +
         ':' + strSig(m.bestUci) + ':' + strSig(m.sanPlayed) +
         ':' + strSig(m.sanBest) + ':' + strSig(m.theme) +
-        ':' + strSig(m.explanation));
+        ':' + strSig(m.explanation) +
+        ':' + (m.intervalDays || 0) + ':' + (m.createdAt || 0));
     });
     return parts.join('|');
   }
@@ -553,14 +586,19 @@
   function cleanNumMap(v, min, max, maxEntries) {
     var out = {};
     if (!isPlainObject(v)) return out;
-    var keys = Object.keys(v);
-    /* Contatore incrementale: Object.keys(out).length a ogni giro
-       rendeva quadratico un backup con decine di migliaia di chiavi
-       (themeRatings/endgames/openings/grade.counts) e congelava
-       l'import per secondi. */
-    var kept = 0;
-    for (var i = 0; i < keys.length && kept < maxEntries; i++) {
-      var k = keys[i];
+    /* Cap anche sulle chiavi SCANSIONATE, non solo tenute: con valori
+       tutti invalidi il vecchio loop (e Object.keys) attraversava
+       l'intera mappa ostile (1M chiavi = freeze import). Scansione
+       max 4x maxEntries: una mappa legittima ha quasi solo valori
+       validi, quindi il cap morde solo se >75% e' spazzatura, e in
+       quel caso perdere eventuali validi in coda e' accettabile.
+       for-in + hasOwnProperty: niente array di tutte le chiavi. */
+    var scanCap = Math.max(maxEntries * 4, maxEntries);
+    var kept = 0, scanned = 0;
+    for (var k in v) {
+      if (kept >= maxEntries || scanned >= scanCap) break;
+      if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+      scanned++;
       if (!safeKey(k)) continue;
       var n = clampNum(v[k], min, max, null);
       if (n !== null) { out[k] = n; kept++; }
@@ -717,7 +755,13 @@
    * pagella senza rianalizzare (cp/mate/classe/best/wp/pv corta).
    * Cap rigidi: max MAX_MOVES semimosse (come le partite, altrimenti
    * cache >600 mai riusata in pagella), pv max 6; in quota piena viene
-   * scartata PRIMA delle partite (vedi writeNow). */
+   * scartata PRIMA delle partite (vedi writeNow).
+   * Legame alle mosse vere (audit 2026-12-16): una entry per semimossa
+   * giocata, quindi sanitizeGame passa plyCap=movesUci.length; senza
+   * movesUci (solo PGN) cap prudente MAX_CACHE_PLIES_PGN_ONLY. Prima
+   * un backup ostile attaccava 2000 entry (con lines) a una partita
+   * da 2 semimosse, x500 partite, senza alcun legame col contenuto. */
+  var MAX_CACHE_PLIES_PGN_ONLY = 600;
   var CLS_KEYS = ['brillante','ottima','migliore','buona','imprecisione',
     'errore','blunder','sconosciuta'];
   function cleanEngineName(v) {
@@ -742,11 +786,14 @@
   /* Cache v2 (v1 accettata e migrata): conserva skip/wasMateMissed/
      depth/engine/degraded e top3 linee per riaprire revisione e
      filtri senza rianalizzare. */
-  function sanitizeAnalysisCache(c) {
+  function sanitizeAnalysisCache(c, plyCap) {
     if (!isPlainObject(c) || !Array.isArray(c.moves)) return null;
     if (c.v !== undefined && c.v !== 1 && c.v !== 2) return null;
+    var cap = (typeof plyCap === 'number' && isFinite(plyCap))
+      ? Math.max(0, Math.min(MAX_MOVES, Math.floor(plyCap)))
+      : MAX_MOVES;
     var moves = [];
-    for (var i = 0; i < c.moves.length && i < MAX_MOVES; i++) {
+    for (var i = 0; i < c.moves.length && i < cap; i++) {
       var m = c.moves[i];
       if (!isPlainObject(m)) return null;
       var lines = (Array.isArray(m.lines) ? m.lines : [])
@@ -969,7 +1016,10 @@
       gradeSide: cleanGradeSide(g.gradeSide),
       gradeW: sanitizeGrade(g.gradeW),
       gradeB: sanitizeGrade(g.gradeB),
-      analysisCache: sanitizeAnalysisCache(g.analysisCache),
+      /* Cache legata alle semimosse vere: con movesUci il cap e' la
+         sua lunghezza; solo-PGN cap prudente (vedi costante). */
+      analysisCache: sanitizeAnalysisCache(g.analysisCache,
+        movesUci.length ? movesUci.length : MAX_CACHE_PLIES_PGN_ONLY),
       exploration: sanitizeExploration(g.exploration),
       white: (cleanStr(g.white, 60, '') || '').replace(/[<>"]/g, '') || null,
       black: (cleanStr(g.black, 60, '') || '').replace(/[<>"]/g, '') || null,
@@ -1261,6 +1311,17 @@
     }
     var expl = newer(winner.exploration, loser.exploration, 'updatedAt');
     var cache = newer(winner.analysisCache, loser.analysisCache, 'at');
+    /* La cache presa dal loser era cappata sulle SUE mosse: se il
+       winner ne ha meno, ritaglia qui o il legame cache/mosse salta
+       proprio nel merge duplicati. Clone shallow, mai mutare la
+       copia sorgente. */
+    if (cache && Array.isArray(cache.moves) &&
+        Array.isArray(winner.movesUci) && winner.movesUci.length &&
+        cache.moves.length > winner.movesUci.length) {
+      cache = Object.assign({}, cache, {
+        moves: cache.moves.slice(0, winner.movesUci.length)
+      });
+    }
     if (expl !== winner.exploration || cache !== winner.analysisCache) {
       out = Object.assign({}, winner);
       out.exploration = expl;
@@ -2518,6 +2579,10 @@
      * tenendo i più recenti). */
     var state = sanitize(raw);
     state.recovered = false;
+    /* Backup ostile con centinaia di cache analisi: applica subito
+     * tetti conteggio/byte LRU, senza aspettare il primo save (che
+     * intanto terrebbe tutto in memoria e nel blob leggero/IDB). */
+    pruneAnalysisCaches(state);
     /* Restore in arrivo: invalida una hydrate() ancora pendente, che
      * altrimenti riscriverebbe i vecchi pesanti sopra il backup appena
      * ripristinato (l'app sostituisce lo stato e salva subito dopo).
@@ -2525,6 +2590,12 @@
     storeEpoch++;
     expectedHeavyCounts = null;
     expectedHeavySig = null;
+    /* Come clear(): senza azzerare lastHeavySig, un backup con firma
+     * pesanti uguale allo stato corrente (differisce solo in campi
+     * fuori firma: contenuto cache/esplorazione) non veniva mai
+     * riscritto in IndexedDB e al reload hydrate riportava i vecchi
+     * pesanti: restore parzialmente revertito in silenzio. */
+    lastHeavySig = null;
     return state;
   }
 

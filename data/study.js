@@ -441,7 +441,7 @@
           "19": "Cxe5 accetta la sfida. Capablanca non ha paura di difendersi con materiale in più.",
           "22": "Cf6: il cavallo rientra e prepara ...Ad6 e ...Cg4 contro il re bianco.",
           "24": "...Ad6: l'alfiere punta su h2, il classico bersaglio dell'attacco Marshall.",
-          "26": "...Cg4! Il cavallo entra e minaccia Dxh2#; la difesa deve essere esatta.",
+          "26": "...Cg4! Il cavallo entra e prepara ...Dh4 (con minaccia ...Dxh3) e ...Cxf2; la difesa deve essere esatta.",
           "28": "Dh4: la donna si unisce all'attacco, il Bianco è sotto pressione seria.",
           "30": "...Cxf2!! Sacrificio di cavallo: se il re cattura, seguono scacchi devastanti.",
           "31": "Te2! La difesa giusta: la torre copre la seconda traversa e risponde a ogni scacco.",
@@ -472,7 +472,7 @@
               {
                 "uci": "f3f2",
                 "label": "Dxf2",
-                "why": "La donna cattura ma resta inchiodata sulla diagonale: il Nero recupera con attacco."
+                "why": "La donna cattura ma non spegne l'attacco: seguono ...Dxf2+, ...Ah2+ o ...Axh3, con il re bianco esposto. Te2 invece copre la seconda traversa."
               }
             ],
             "correctUci": "e1e2"
@@ -542,7 +542,7 @@
           "15": "0-0-0! Arrocco lungo: re al sicuro e torre in d1, sulla colonna aperta verso il re nero.",
           "16": "...Cxe4?? Il cavallo sembra gratis, ma è l'errore fatale: la colonna d e le diagonali si aprono.",
           "17": "Dd8+!! Sacrificio di donna: il re è costretto a catturare in d8, sulla colonna della torre.",
-          "19": "Ag5+ scacco doppio: alfiere e torre danno scacco insieme, il re deve fuggire in c7.",
+          "19": "Ag5+ scacco doppio: alfiere e torre danno scacco insieme. In partita il re va in c7; anche Re8 è legale, ma segue Td8#.",
           "21": "Ad8# — l'alfiere torna in d8, protetto dalla torre: matto in undici mosse."
         },
         "quiz": [
@@ -697,7 +697,7 @@
           "35": "Axb6: Byrne cattura la donna, quasi obbligato, e inizia la sequenza forzata.",
           "36": "...Axc4+ scacco diretto dell'alfiere sulla diagonale c4-f1: il re non può arroccare via.",
           "38": "...Ce2+ e ...Cxd4+: il cavallo raccoglie pezzi a ogni scacco.",
-          "46": "...axb6: il Nero ha recuperato alfiere e pedoni; per la donna ha torre, due alfieri e iniziativa totale.",
+          "46": "...axb6: il Nero ha recuperato alfiere e pedoni; per la donna ha due torri, due alfieri, un cavallo e iniziativa totale.",
           "52": "...Txa2: le torri nere invadono la seconda traversa.",
           "60": "...Ad5: gli alfieri dominano le diagonali e il re bianco non ha rifugio.",
           "70": "...Ac5+ e ...Cg3+: la rete si stringe intorno al re bianco.",
@@ -717,7 +717,7 @@
               {
                 "uci": "b6c4",
                 "label": "Cc4",
-                "why": "Il cavallo entra in c4 senza difensori: la donna bianca in c5 lo cattura con Dxc4 e vinci un pezzo gratis. Ca4 invece crea problemi veri."
+                "why": "Il cavallo entra in c4 senza difensori: la donna bianca in c5 lo cattura con Dxc4 e il Nero perde un pezzo gratis. Ca4 invece crea problemi veri."
               },
               {
                 "uci": "g4f3",
@@ -1177,7 +1177,7 @@
             }
           ],
           "correctUci": "c1c4",
-          "why": "Tc4! È il ponte di Lucena: re in c7, scacchi neri, re in b6 e torre che si interpone in c6. Il pedone promuove tenendo la torre: è il metodo modello da imparare."
+          "why": "Tc4! È il ponte di Lucena: re in c7, poi Rb6 contro gli scacchi laterali e torre che si interpone in b4 (Tb4) sulla colonna b. Il pedone promuove tenendo la torre: è il metodo modello da imparare."
         }
       },
       {
@@ -1377,7 +1377,7 @@
           },
           {
             "heading": "La rottura b5",
-            "text": "Dopo b4-b5, se il Nero prende cxb5 la colonna c si apre e il pedone d5 resta un bersaglio da difendere (sostenuto solo da e6); se lascia prendere bxc6 resta il pedone c6 arretrato sulla colonna aperta. In entrambi i casi il Bianco ha un bersaglio.",
+            "text": "Qui il pedone bianco è già in b5 e tocca al Bianco. Se bxc6, non resta un pedone nero arretrato in c6: non c'è un pedone nero in b7 a riprendere, quindi riprende la torre con ...Txc6. Il bersaglio diventa allora la torre nera costretta in c6, da premere insieme al pedone a7 e al pedone d5 (sostenuto da e6). Se invece il Nero avesse preso cxb5, si aprirebbe la colonna c contro d5.",
             "fen": "2r1k3/p4ppp/2p1p3/1P1p4/3P4/2P1P3/P4PPP/2R1K3 w - - 0 1"
           },
           {

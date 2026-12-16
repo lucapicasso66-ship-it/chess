@@ -104,6 +104,18 @@
   function classifyMove(input) {
     input = input || {};
     var color = input.color === 'b' ? 'b' : 'w';
+    /* 'Migliore' (★) significa: la mossa giocata E' la best del
+       motore. Se bestUci e mossa giocata sono note e diverse, il
+       flag isBest del chiamante non basta (stale/degradato): vince
+       il confronto UCI. Senza UCI, vale il flag dichiarato. */
+    var playedUciCls = input.uci || input.playedUci || null;
+    var bestDifferent = !!(input.bestUci && playedUciCls &&
+      input.bestUci !== playedUciCls);
+    var isBestMove = !bestDifferent &&
+      (!!input.isBest ||
+       !!(input.bestUci && playedUciCls && input.bestUci === playedUciCls));
+    var degradedCls = !!(input.degraded || input.bound ||
+      input.boundAfter || input.degradedBefore || input.degradedAfter);
 
     var wpLoss;
     var hasEval = true;
@@ -117,12 +129,12 @@
         // Senza valutazione non si inventa un giudizio: solo isBest
         // (dichiarato dal motore) giustifica 'migliore'.
         hasEval = false;
-        wpLoss = input.isBest ? 0 : null;
+        wpLoss = isBestMove ? 0 : null;
       } else {
         wpLoss = clamp(winPctFor(color, refCp) - winPctFor(color, afterCp), 0, 100);
       }
     }
-    if (input.isBest && wpLoss !== null) wpLoss = Math.min(wpLoss, 1);
+    if (isBestMove && wpLoss !== null) wpLoss = Math.min(wpLoss, 1);
 
     // Gap rispetto alla migliore alternativa (per brillante/ottima severi)
     var altGap = null;
@@ -170,7 +182,7 @@
       ((color === 'w' && input.mateAfter > 0) ||
        (color === 'b' && input.mateAfter < 0));
     var wasMateMissed = !!input.wasMateMissed ||
-      (mateForMover && !mateAfterForMover && !input.isBest);
+      (mateForMover && !mateAfterForMover && !isBestMove);
 
     var key;
     if (wpLoss === null) {
@@ -199,7 +211,7 @@
       // vince comunque, purche' non matta anch'essa (gap < 2).
       var mateSacBrilliant = mateForMover && Math.abs(input.mateBest) === 1 &&
         (altGap === null || altGap >= 2);
-      if (sacrificed >= 200 && (input.isBest || wpLoss <= 1) &&
+      if (sacrificed >= 200 && (isBestMove || wpLoss <= 1) &&
           !input.forced && !input.onlyMove && !input.book &&
           ((altGap !== null && altGap >= 10 && !alreadyWon) || mateSacBrilliant)) {
         key = 'brillante';
@@ -208,8 +220,16 @@
         // unica mossa che salva/vince, o alternative molto peggiori.
         // In posizione persa l'unica mossa non e' 'ottima': e' solo la migliore.
         key = 'ottima';
-      } else {
+      } else if (isBestMove) {
         key = 'migliore';
+      } else {
+        /* Quasi pari alla best (wpLoss<=1) ma NON la best: 'buona',
+           non ★Migliore. Prima 1.d4 con best e4 (wpLoss ~0, anche
+           in pagella degradata/bound) usciva ★Migliore mentre il
+           testo diceva "Meglio e4": contraddizione. Il degraded
+           da solo non declassa una best davvero giocata (la pagella
+           lo dichiara gia'), ma non crea una Migliore dal nulla. */
+        key = 'buona';
       }
     } else if (wpLoss <= 5) key = 'buona';
     else if (wpLoss <= 10) key = 'imprecisione';
@@ -224,12 +244,13 @@
       accuracy: wpLoss === null ? null
         : Math.round(accuracyForWpLoss(wpLoss) * 10) / 10
     };
-    if (!hasEval && !input.isBest) out.unknown = true;
+    if (!hasEval && !isBestMove) out.unknown = true;
     if (wasMateMissed) { out.tag = 'occasione mancata'; out.wasMateMissed = true; }
     if (onlyMove) out.onlyMove = true;
     if (altGap !== null) out.altGap = Math.round(altGap * 10) / 10;
     if (input.book) out.book = true;
     if (input.forced) out.forced = true;
+    if (degradedCls) out.degraded = true;
     return out;
   }
 
@@ -338,10 +359,19 @@
         if (!cls) cls = classifyMove({
           color: m.color, cpBefore: m.cpBefore, cpBest: m.cpBest,
           cpAfter: m.cpAfter, wpLoss: m.wpLoss,
-          isBest: !!(m.bestUci && m.uci && m.bestUci === m.uci),
+          isBest: !!(m.bestUci && (m.uci || m.playedUci) &&
+            m.bestUci === (m.uci || m.playedUci)),
           wasMateMissed: m.wasMateMissed, mateBest: m.mateBest,
           mateAfter: m.mateAfter, secondBestCp: m.secondBestCp,
           lines: m.lines, onlyMove: m.onlyMove,
+          /* Senza questi, classifyMove non puo' verificare il
+             sacrificio (fenBefore+uci) ne' usare quello dichiarato:
+             le brillanti sparivano dai filtri critical/brillante
+             quando la classificazione non era gia' presente. */
+          fenBefore: m.fenBefore, uci: m.uci || m.playedUci,
+          bestUci: m.bestUci, sacrificedValue: m.sacrificedValue,
+          degraded: m.degraded, bound: m.bound, boundAfter: m.boundAfter,
+          degradedBefore: m.degradedBefore, degradedAfter: m.degradedAfter,
           forced: m.forced, book: m.book
         });
         return cls;
@@ -406,12 +436,16 @@
         color: color,
         cpBefore: m.cpBefore, cpBest: m.cpBest, cpAfter: m.cpAfter,
         wpLoss: isNum(m.wpLoss) ? m.wpLoss : undefined,
-        isBest: !!(m.bestUci && m.uci && m.bestUci === m.uci),
+        isBest: !!(m.bestUci && (m.uci || m.playedUci) &&
+          m.bestUci === (m.uci || m.playedUci)),
         wasMateMissed: !!m.wasMateMissed,
         sacrificedValue: m.sacrificedValue,
         secondBestCp: m.secondBestCp, lines: m.lines,
         mateBest: m.mateBest, mateAfter: m.mateAfter,
         fenBefore: m.fenBefore, uci: m.uci || m.playedUci,
+        bestUci: m.bestUci,
+        degraded: m.degraded, bound: m.bound, boundAfter: m.boundAfter,
+        degradedBefore: m.degradedBefore, degradedAfter: m.degradedAfter,
         onlyMove: !!m.onlyMove,
         forced: !!m.forced, book: !!m.book
       });
@@ -432,7 +466,15 @@
       // ACPL e momenti critici (il peso ridotto in accuracy resta).
       var isForced = !!m.forced;
       var isBook = !!m.book;
-      if ((isForced || isBook) && (key === 'brillante' || key === 'ottima')) key = 'migliore';
+      /* ★Migliore data dal chiamante/cache ma best diversa dalla
+         giocata: declassa a buona (conteggi coerenti col testo
+         "Meglio X"). Idem il declassamento forzata/libro: migliore
+         solo se la giocata e' davvero la best. */
+      var playedUciG = m.uci || m.playedUci;
+      var bestDiffG = !!(m.bestUci && playedUciG && m.bestUci !== playedUciG);
+      if (key === 'migliore' && bestDiffG) key = 'buona';
+      if ((isForced || isBook) && (key === 'brillante' || key === 'ottima'))
+        key = bestDiffG ? 'buona' : 'migliore';
       if (!isForced && !isBook && counts.hasOwnProperty(key)) {
         counts[key]++;
         if (key === 'blunder') blunders++;
@@ -1359,14 +1401,40 @@
       var pin = pvContradicts ? null
         : pinByMovedPiece(fenAfterBest, bestTo, color, deltaBestEarly);
       if (pin && (pin.absolute || pin.pinned.value >= 300)) {
+        /* Allineamento linea/pezzzo: alfiere su diagonale, torre su
+           colonna/traversa, donna sempre. Torre su diagonale o
+           alfiere su ortogonale non possono restare sulla linea. */
+        var pinDx = Math.abs(FILES.indexOf(pin.behind.square[0]) -
+          FILES.indexOf(pin.pinned.square[0]));
+        var pinDy = Math.abs(Number(pin.behind.square[1]) -
+          Number(pin.pinned.square[1]));
+        var pinDiagonal = pinDx === pinDy;
+        var pinCanSlide = pin.pinned.type === 'q' ||
+          (pin.pinned.type === 'b' && pinDiagonal) ||
+          (pin.pinned.type === 'r' && !pinDiagonal);
         var pinBody = bestPrefix +
           PIECE_IT[pin.pinned.type] + ' in ' + pin.pinned.square + ' resta ' +
           ((pin.pinned.type === 'r' || pin.pinned.type === 'q')
             ? 'inchiodata' : 'inchiodato') +
           (pin.absolute
             ? ': dietro c\'e\' il re, quindi non puo\' abbandonare la linea ' +
-              'dell\'inchiodatura; al massimo puo\' spostarsi lungo di essa ' +
-              'o catturare il pezzo inchiodante.'
+              'dell\'inchiodatura; ' +
+              /* Un cavallo inchiodato in assoluto non puo' muoversi
+                 affatto: ogni salto lascia la linea. Anche il pedone
+                 si muove solo restando sulla linea (spinta su colonna
+                 inchiodata / cattura sulla diagonale inchiodata).
+                 Solo i pezzi scorrevoli si spostano lungo la linea. */
+              (pin.pinned.type === 'n'
+                ? 'un cavallo inchiodato non puo\' muoversi affatto: ' +
+                  'ogni salto abbandonerebbe la linea.'
+                : pin.pinned.type === 'p'
+                  ? 'puo\' muoversi solo se resta sulla linea ' +
+                    'dell\'inchiodatura, o catturare il pezzo inchiodante.'
+                  : pinCanSlide
+                    ? 'al massimo puo\' spostarsi lungo di essa ' +
+                      'o catturare il pezzo inchiodante.'
+                    : 'non puo\' muoversi affatto: le sue mosse ' +
+                      'abbandonerebbero la linea.')
             : ': dietro c\'e\' ' + PIECE_IT[pin.behind.type] + ' in ' + pin.behind.square + '.');
         return result('inchiodatura', playedIsBest ? 'Inchiodatura' : 'Inchiodatura mancata', pinBody);
       }
@@ -1760,8 +1828,8 @@
   var THEME_HINT = {
     fork: 'Cerca una mossa che attacca due pezzi contemporaneamente.',
     forchetta: 'Cerca una mossa che attacca due pezzi contemporaneamente.',
-    pin: 'Cerca un pezzo vincolato sulla linea del re o di un pezzo più prezioso: può muoversi solo lungo quella linea, o a caro prezzo.',
-    inchiodatura: 'Cerca un pezzo vincolato sulla linea del re o di un pezzo più prezioso: può muoversi solo lungo quella linea, o a caro prezzo.',
+    pin: 'Cerca un pezzo vincolato sulla linea del re o di un pezzo più prezioso: muoverlo espone il pezzo dietro: un cavallo inchiodato non si muove affatto, gli altri solo restando sulla linea, o a caro prezzo.',
+    inchiodatura: 'Cerca un pezzo vincolato sulla linea del re o di un pezzo più prezioso: muoverlo espone il pezzo dietro: un cavallo inchiodato non si muove affatto, gli altri solo restando sulla linea, o a caro prezzo.',
     skewer: 'Cerca una linea in cui un pezzo prezioso e\' davanti a uno meno prezioso.',
     infilata: 'Cerca una linea in cui un pezzo prezioso e\' davanti a uno meno prezioso.',
     hangingPiece: 'C\'e\' un pezzo indifeso da catturare.',

@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+c587f20b6f32';
+var APP_VERSION = '1.0.0+eb51c91fca6e';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -65,7 +65,7 @@ var PRECACHE = [
 
 /* Risorse che esistono solo in UNA delle due distribuzioni, quindi
  * precaricate singolarmente con catch: un 404 qui non deve far
- * fallire l'installazione (cache.addAll è tutto-o-niente).
+ * fallire l'installazione (i mandatory invece sì: vedi install).
  * - PWA zip/locale: .wasm binario + icone PNG vere, niente .b64.txt
  * - GitHub Pages: .wasm.b64.txt (engine.js lo decodifica in Blob),
  *   niente binari; le PNG le sintetizziamo da ICON_B64 qui sotto.
@@ -93,6 +93,185 @@ function iconResponse(name) {
   });
 }
 
+/* ---- Precache anti captive-portal (audit 2026-12-16) ----
+ * cache.addAll/add accettavano qualunque 200: un portale captive
+ * (o un proxy/errore con status 200 text/html) avvelenava l'intera
+ * generazione, e verifyPrecache controllava solo la PRESENZA, quindi
+ * la cache avvelenata restava "ok" per sempre (cache-first).
+ * Ora ogni asset precache passa da fetch + validazione + put:
+ * - status ok, niente opaque;
+ * - niente redirect verso un URL diverso (portali/login);
+ * - asset non-HTML: rifiutato Content-Type text/html/xhtml e body
+ *   che inizia come HTML anche con CT mentito;
+ * - index.html: body con marker dell'app (Scacchi Coach / js/app.js);
+ * - magic bytes PNG/WASM, charset base64 per .wasm.b64.txt (Pages),
+ *   <svg per l'icona vettoriale, { per il manifest.
+ * Niente whitelist rigida di Content-Type: server locali/Pages
+ * servono wasm/manifest con CT variabili (octet-stream, text/plain)
+ * e non vanno rotti; il tipo lo provano magic/sniff, non il CT.
+ * Un mandatory invalido fa FALLIRE l'install: la vecchia generazione
+ * resta attiva, la nuova non si attiva mai avvelenata. Gli optional
+ * invalidi vengono scartati come un 404 (forma assente in questa
+ * distribuzione). Le icone da ICON_B64 sono generate dalla build
+ * (byte-verificate) e restano put diretti. */
+function precacheUrlMatches(url, response) {
+  if (!response || !response.url) return true; /* sintetizzata: niente
+    URL da confrontare, decide la validazione del contenuto */
+  try {
+    var expected = new URL(url, self.location.href);
+    var actual = new URL(response.url);
+    return actual.origin === expected.origin &&
+      actual.pathname === expected.pathname &&
+      actual.search === expected.search;
+  } catch (e) { return false; }
+}
+
+function readResponsePrefix(response, maxBytes) {
+  var clone;
+  try { clone = response.clone(); } catch (e) {
+    return Promise.resolve(null);
+  }
+  if (clone.body && clone.body.getReader) {
+    var reader = clone.body.getReader();
+    var chunks = [], total = 0;
+    var step = function () {
+      return reader.read().then(function (res) {
+        if (res.done || total >= maxBytes) {
+          var done = function () {
+            var out = new Uint8Array(Math.min(total, maxBytes));
+            var off = 0;
+            chunks.forEach(function (c) {
+              var take = Math.min(c.length, out.length - off);
+              if (take > 0) out.set(c.subarray(0, take), off);
+              off += take;
+            });
+            return out;
+          };
+          /* Cancella il clone: l'originale da mettere in cache non
+             viene toccato. */
+          var cancel = null;
+          try { cancel = reader.cancel(); } catch (e) {}
+          return Promise.resolve(cancel).then(done, done);
+        }
+        if (res.value && res.value.length) {
+          chunks.push(res.value);
+          total += res.value.length;
+        }
+        return step();
+      });
+    };
+    return step().catch(function () { return null; });
+  }
+  if (clone.arrayBuffer) {
+    return clone.arrayBuffer().then(function (buf) {
+      return new Uint8Array(buf.slice(0, maxBytes));
+    }).catch(function () { return null; });
+  }
+  return Promise.resolve(null);
+}
+
+function prefixText(prefix) {
+  var s = '';
+  for (var i = 0; i < prefix.length; i += 128) {
+    s += String.fromCharCode.apply(null,
+      Array.prototype.slice.call(prefix, i, i + 128));
+  }
+  return s;
+}
+
+function validatePrecacheResponse(url, response) {
+  function bad(why) {
+    throw new Error('precache rifiutato ' + url + ': ' + why);
+  }
+  if (!response || !response.ok) bad('status ' +
+    (response ? response.status : 'assente'));
+  if (response.type === 'opaque') bad('risposta opaque');
+  if (!precacheUrlMatches(url, response)) {
+    bad('redirect a ' + response.url);
+  }
+  var ct = '';
+  try {
+    ct = (response.headers.get('content-type') || '').toLowerCase();
+  } catch (e) {}
+  var isHtmlCt = ct.indexOf('text/html') >= 0 ||
+    ct.indexOf('application/xhtml+xml') >= 0;
+  if (/index\.html$/.test(url)) {
+    return response.clone().text().then(function (body) {
+      if (body.indexOf('Scacchi Coach') < 0 &&
+          body.indexOf('js/app.js') < 0) {
+        bad('index senza marker app (captive portal?)');
+      }
+      return response;
+    });
+  }
+  if (isHtmlCt) bad('Content-Type HTML per asset non-HTML (' + ct + ')');
+  return readResponsePrefix(response, 512).then(function (prefix) {
+    if (!prefix || !prefix.length) bad('body vuoto o illeggibile');
+    var text = prefixText(prefix);
+    var trimmed = text.replace(/^\uFEFF/, '').replace(/^\s+/, '');
+    if (/^<!doctype\s+html/i.test(trimmed) ||
+        /^<html[\s>]/i.test(trimmed)) {
+      bad('body HTML per asset non-HTML');
+    }
+    if (/\.png$/.test(url)) {
+      var magic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+      for (var i = 0; i < magic.length; i++) {
+        if (prefix[i] !== magic[i]) bad('magic PNG assente');
+      }
+    } else if (/\.wasm$/.test(url)) {
+      if (!(prefix[0] === 0x00 && prefix[1] === 0x61 &&
+            prefix[2] === 0x73 && prefix[3] === 0x6d)) {
+        bad('magic WASM assente');
+      }
+    } else if (/\.wasm\.b64\.txt$/.test(url)) {
+      if (!/^[A-Za-z0-9+/=\s]+$/.test(trimmed)) {
+        bad('wasm base64: charset invalido');
+      }
+    } else if (/\.svg$/.test(url)) {
+      if (text.indexOf('<svg') < 0) bad('svg senza <svg');
+    } else if (/\.webmanifest$/.test(url)) {
+      if (trimmed.charAt(0) !== '{') bad('manifest non JSON');
+    } else if (text.indexOf('\u0000') >= 0) {
+      /* js/css/txt veri non contengono NUL nel prefisso. */
+      bad('byte NUL in asset testuale');
+    }
+    return response;
+  });
+}
+
+function fetchValidatedPut(cache, url, cacheMode) {
+  var req = url;
+  try {
+    req = new Request(url, { cache: cacheMode || 'no-cache' });
+  } catch (e) {}
+  return fetch(req).then(function (response) {
+    return validatePrecacheResponse(url, response);
+  }).then(function (response) {
+    return cache.put(url, response);
+  });
+}
+
+/* Presenza NON basta (vecchia generazione avvelenata con lo stesso
+ * nome cache): il contenuto in cache deve superare la stessa
+ * validazione, altrimenti viene cancellato e trattato come assente
+ * (il retry di verifyPrecache lo riscarica validato). */
+function cachedValid(cache, url) {
+  return cache.match(url).then(function (hit) {
+    if (!hit) return false;
+    /* validate puo' lanciare in sincrono (CT HTML, redirect): senza
+       Promise.resolve().then il throw sfuggiva a cachedValid e
+       verifyPrecache moriva senza scrivere lo status. */
+    return Promise.resolve().then(function () {
+      return validatePrecacheResponse(url, hit);
+    }).then(function () {
+      return true;
+    }, function () {
+      return cache.delete(url).then(function () { return false; },
+        function () { return false; });
+    });
+  }, function () { return false; });
+}
+
 /* Il motore ha bisogno di UNA delle due forme del WASM: binario
  * (PWA zip/locale) o base64 testuale (GitHub Pages). Se mancano
  * entrambe l'app si installa lo stesso (core offline intatto,
@@ -106,30 +285,34 @@ var WASM_URLS = [
 var PRECACHE_STATUS_URL = './precache-status.json';
 
 function wasmInCache(cache) {
+  /* Contenuto validato, non solo presenza: un .wasm HTML da portale
+   * in cache non conta come motore presente. */
   return Promise.all(WASM_URLS.map(function (url) {
-    return cache.match(url).then(function (hit) { return !!hit; },
-      function () { return false; });
+    return cachedValid(cache, url);
   })).then(function (hits) { return hits.indexOf(true) >= 0; });
 }
 
 /* Anche le icone PNG vanno verificate post-install, come il WASM:
  * su Pages arrivano da ICON_B64 (put che può fallire in silenzio),
- * in locale da cache.add optional. Senza verifica, icona mancante =
+ * in locale dal precache optional. Senza verifica, icona mancante =
  * installazione/manifest degradati offline senza traccia. Retry
- * singolo: re-put da base64 se disponibile, altrimenti cache.add. */
+ * singolo validato: re-put da base64 se disponibile, altrimenti
+ * fetch+validate+put. */
 var ICON_URLS = ['./icons/icon-192.png', './icons/icon-512.png'];
 
 function verifyIcons(cache) {
   return Promise.all(ICON_URLS.map(function (url) {
-    return cache.match(url).then(function (hit) {
-      if (hit) return null;
+    return cachedValid(cache, url).then(function (valid) {
+      if (valid) return null;
       var name = url.split('/').pop();
+      /* Retry validato come il precache: mai cache.add nudo, che
+         rimetteva in cache l'HTML di un portale come icona PNG. */
       var retry = ICON_B64[name]
         ? cache.put(url, iconResponse(name))
-        : cache.add(url);
+        : fetchValidatedPut(cache, url, 'reload');
       return retry.catch(function () {}).then(function () {
-        return cache.match(url);
-      }).then(function (hit2) { return hit2 ? null : url; },
+        return cachedValid(cache, url);
+      }).then(function (valid2) { return valid2 ? null : url; },
         function () { return url; });
     }, function () { return url; });
   })).then(function (results) {
@@ -143,9 +326,8 @@ function verifyPrecache(cache) {
     /* Un solo ritento: rete ballerina al primo install non deve
      * lasciare l'app senza motore fino al prossimo aggiornamento. */
     return Promise.all(WASM_URLS.map(function (url) {
-      var req = url;
-      try { req = new Request(url, { cache: 'reload' }); } catch (e) {}
-      return cache.add(req).catch(function () { /* assente in questa
+      return fetchValidatedPut(cache, url, 'reload')
+        .catch(function () { /* assente in questa
         distribuzione: è atteso per una delle due forme */ });
     })).then(function () { return wasmInCache(cache); });
   });
@@ -179,15 +361,19 @@ function verifyPrecache(cache) {
 self.addEventListener('install', function (event) {
   event.waitUntil(
     caches.open(CACHE).then(function (cache) {
-      /* cache:'no-cache': rivalida con il server (ETag/Last-Modified)
-         invece di riscaricare tutto come 'reload': niente copie
-         stantie dalla HTTP cache (URL senza hash, Pages max-age
-         ~600 s), ma 304 economici per gli asset invariati. */
-      var fresh = function (url) {
-        try { return new Request(url, { cache: 'no-cache' }); }
-        catch (e) { return url; }
-      };
-      return cache.addAll(PRECACHE.map(fresh)).then(function () {
+      /* cache:'no-cache' (in fetchValidatedPut): rivalida con il
+         server (ETag/Last-Modified) invece di riscaricare tutto come
+         'reload': niente copie stantie dalla HTTP cache (URL senza
+         hash, Pages max-age ~600 s), ma 304 economici per gli asset
+         invariati. Mandatory fetch+validate+put in parallelo: se uno
+         e' HTML da portale/redirect/invalido l'install FALLISCE e la
+         vecchia generazione resta attiva (niente addAll che accettava
+         qualunque 200). I put gia' riusciti sono tutti validati,
+         quindi la cache parziale non e' avvelenata e un retry la
+         sovrascrive asset per asset. */
+      return Promise.all(PRECACHE.map(function (url) {
+        return fetchValidatedPut(cache, url);
+      })).then(function () {
         var onPages = Object.keys(ICON_B64).length > 0;
         var jobs = PRECACHE_OPTIONAL.filter(function (url) {
           /* Icone da ICON_B64: niente race con cache.add 404/HTML. */
@@ -201,8 +387,12 @@ self.addEventListener('install', function (event) {
             return false;
           return true;
         }).map(function (url) {
-          return cache.add(fresh(url)).catch(function () { /* assente in
-            questa distribuzione: ok, vedi commento sopra */ });
+          /* Optional validati come i mandatory: un 200 HTML (404
+             Pages o portale) non entra in cache travestito da
+             wasm/png/txt; fallimento = assente in questa
+             distribuzione, install prosegue. */
+          return fetchValidatedPut(cache, url).catch(function () {
+            /* assente in questa distribuzione: ok, vedi sopra */ });
         });
         /* Icone PNG da base64 (solo GitHub Pages): in cache subito,
          * così manifest/installazione le trovano anche offline. */

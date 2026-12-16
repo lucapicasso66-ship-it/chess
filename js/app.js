@@ -124,7 +124,9 @@ function gameMovesUci(game) {
 }
 function pgnHeaderOf(game, name) {
   if (!game || !game.pgn) return null;
-  var m = String(game.pgn).match(new RegExp('^\\[' + name + '\\s+"([^"]*)"\\]', 'm'));
+  /* Header anche sulla stessa riga degli altri ('[White "A"] [Black "B"] 1. e4'):
+     ancorare a inizio riga perdeva Black (mostrato 'Nero') e teneva White. */
+  var m = String(game.pgn).match(new RegExp('(?:^|\\s)\\[' + name + '\\s+"([^"]*)"\\]'));
   if (!m) return null;
   var v = m[1].replace(/["\[\]\\]/g, '').trim().slice(0, 60);
   return v && v !== '?' ? v : null;
@@ -302,7 +304,7 @@ function heavyMismatchFlag() {
 }
 function hydrateGuard() {
   if (!hydratePending) return false;
-  toast('Sto ancora caricando partite e progressi dall’archivio del telefono: ' +
+  toast('Sto ancora caricando partite e progressi dall’archivio di questo dispositivo: ' +
     'aspetta qualche secondo, così export/reset/ripristino/cancellazioni/import ' +
     'non usano dati incompleti (la fusione dell’archivio li farebbe resuscitare).', 7000);
   return true;
@@ -630,6 +632,35 @@ function revealStart(root, focusSelector) {
       try { focusEl.focus({ preventScroll: true }); } catch (e) { focusEl.focus(); }
     }
   } catch (e) {}
+}
+/* Focus perso dopo un re-render (pulsante rimosso/disabilitato):
+   ripristinalo solo se era perso, mai rubarlo a un controllo vivo
+   (flussi touch: niente salti di focus/scroll a sorpresa). */
+function focusIsLost() {
+  var a = document.activeElement;
+  return !a || a === document.body || !a.isConnected || !!a.disabled;
+}
+function refocusAfterRender(root, selector) {
+  if (!root || !focusIsLost()) return;
+  var el = selector ? $(selector, root)
+    : root.querySelector('h1,h2,[aria-live="polite"]');
+  if (!el) return;
+  if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '-1');
+  try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+}
+function focusCtaIfLost(el) {
+  if (el && !el.disabled && focusIsLost()) {
+    try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
+  }
+}
+/* Barra di progresso: larghezza e aria-valuenow sempre insieme. */
+function setBarPct(bar, pct) {
+  if (!bar) return;
+  var v = clamp(Math.round(numOr(pct, 0)), 0, 100);
+  bar.style.width = v + '%';
+  var wrap = bar.parentElement;
+  if (wrap && wrap.getAttribute && wrap.getAttribute('role') === 'progressbar')
+    wrap.setAttribute('aria-valuenow', String(v));
 }
 /* 17: autoscroll liste solo se l’utente era già vicino al fondo. */
 function listNearBottom(el) {
@@ -1295,9 +1326,9 @@ function renderSwDiagnostics() {
     '<button class="btn block" id="pg-repair-stockfish" style="margin-top:8px">' +
     '🔧 Ripara Stockfish</button>' +
     '<p class="muted small">Gli aggiornamenti non cancellano partite, progressi o backup: ' +
-    'i dati restano sul telefono. Se una partita è in corso, l’aggiornamento aspetta la fine.</p>' +
+    'i dati restano su questo dispositivo. Se una partita è in corso, l’aggiornamento aspetta la fine.</p>' +
     '<p class="muted small">🔧 Ripara Stockfish cancella solo le cache dell’app ' +
-    '(non il modello Maia, non partite/progressi nell’archivio del telefono), forza il controllo ' +
+    '(non il modello Maia, non partite/progressi nell’archivio di questo dispositivo), forza il controllo ' +
     'aggiornamenti e ricarica: serve se resta “motore di riserva”. Richiede connessione.</p>';
   var btn = $('#pg-sw-check', el);
   if (btn) btn.onclick = function () {
@@ -1480,7 +1511,7 @@ function confirmLongAnalysis(estSec, what) {
   if (estSec <= 300) return Promise.resolve(true);
   return confirmModal('Analisi molto lunga ⏳',
     (what || 'Questa analisi') + ' durerà circa <strong>' + fmtDuration(estSec) + '</strong> ' +
-    'con la profondità scelta. Tieni l’app aperta e il telefono in carica: ' +
+    'con la profondità scelta. Tieni l’app aperta e il dispositivo in carica: ' +
     'se chiudi o cambi schermata, l’analisi si interrompe senza voto.<br><br>Parto comunque?',
     'Parto comunque');
 }
@@ -2040,7 +2071,7 @@ function recoveredBannerHtml() {
   var hasRaw = false;
   try { hasRaw = !!(CC.store && CC.store.CORRUPT_KEY && localStorage.getItem(CC.store.CORRUPT_KEY)); } catch (e) {}
   return '<div class="feedback bad"><div class="fb-title">⚠ Dati salvati non leggibili</div>' +
-    'All’avvio i dati sul telefono erano corrotti o di una versione non supportata: ' +
+    'All’avvio i dati su questo dispositivo erano corrotti o di una versione non supportata: ' +
     'l’app è ripartita da zero senza cancellare la copia grezza.' +
     (hasRaw ? '<button class="btn block" id="recovered-export" style="margin-top:10px">Scarica copia grezza dei dati</button>' : '') +
     '</div>';
@@ -2127,7 +2158,7 @@ function startSession(min) {
     }
     var type = queue[idx];
     view.innerHTML = '<div class="row spread"><strong>Sessione ' + min + ' min</strong><span class="muted">' + (idx + 1) + ' di ' + queue.length + '</span></div>' +
-      '<div class="progress" style="margin:8px 0 4px"><i style="width:' + Math.round(idx / queue.length * 100) + '%"></i></div><div id="sess-slot"></div>' +
+      '<div class="progress" role="progressbar" aria-label="Avanzamento sessione" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(idx / queue.length * 100) + '" style="margin:8px 0 4px"><i style="width:' + Math.round(idx / queue.length * 100) + '%"></i></div><div id="sess-slot"></div>' +
       '<button class="btn ghost block" id="sess-skip">Salta esercizio</button><button class="btn ghost block" id="sess-quit">Termina sessione</button>';
     var slot = $('#sess-slot', view);
     /* Idempotenza per step: doppio tap su Salta/Avanti (anche quello
@@ -2201,6 +2232,10 @@ function renderPuzzle(container, opts) {
     errors = Math.max(0, Math.floor(numOr(opts.carryErrors, 0))),
     finished = false, busy = true, outcome = null;
   var practice = !!opts.practice;
+  /* Soluzione vista (anche solo in playback, prima della fine):
+     Riprova non azzera l'esito. Il tentativo conta una volta sola
+     come non risolto (rating/SRS), poi Riprova diventa pratica. */
+  var solutionSeen = !!opts.solutionSeen;
   var ct = compToken(container);
   container.innerHTML = (opts.compact ? '' : header('Puzzle tattico', 'Trova la mossa migliore. Il tema si scopre dopo.')) +
     '<div class="row spread"><span class="chip">Rating puzzle ' + esc(puzzle.rating || '—') + '</span><span class="chip" id="pz-my-rating">Tu: ' + Math.round(state.profile.puzzleRating || 1300) + '</span></div>' +
@@ -2217,7 +2252,12 @@ function renderPuzzle(container, opts) {
   onCleanup(function () { board.destroy(); });
   function say(title, body, cls) { msg.className = 'feedback ' + (cls || ''); msg.innerHTML = '<div class="fb-title">' + esc(title) + '</div>' + (body ? '<div>' + body + '</div>' : ''); }
   function finish(solved, note) {
-    if (finished || !ct.alive()) return; finished = true; busy = false; outcome = solved;
+    if (finished || !ct.alive()) return;
+    if (solutionSeen && !practice) {
+      solved = false;
+      note = note || 'Avevi visto la soluzione: questo tentativo conta come non risolto (una sola volta), il puzzle torna nel ripasso.';
+    }
+    finished = true; busy = false; outcome = solved;
     if (!practice) {
       /* Formati canonici dello store: seen {at,success,hints}, review con
          snapshot completo. I vecchi formati venivano scartati a ogni save. */
@@ -2225,6 +2265,10 @@ function renderPuzzle(container, opts) {
       if (solved) state.puzzles.solved = (state.puzzles.solved || 0) + 1;
       if (!isObj(state.puzzles.seen)) state.puzzles.seen = {};
       state.puzzles.seen[puzzle.id] = { at: now(), success: !!solved, hints: hints };
+      /* Un solo addebito a fine tentativo: gli errori non scalano
+         il rating uno a uno (score 0 se non risolto, errori/indizi
+         riducono solo il punteggio di un successo). finish e'
+         idempotente (guard finished): niente doppio penalty. */
       updatePuzzleRating(puzzle, solved, hints, errors);
       if (!Array.isArray(state.puzzles.review)) state.puzzles.review = [];
       state.puzzles.review = state.puzzles.review.filter(function (r) {
@@ -2266,11 +2310,12 @@ function renderPuzzle(container, opts) {
       } else {
         var o2 = {}; for (var k in opts) o2[k] = opts[k];
         delete o2.puzzle; delete o2.practice; delete o2.practiceOutcome;
-        delete o2.carryHints; delete o2.carryErrors;
+        delete o2.carryHints; delete o2.carryErrors; delete o2.solutionSeen;
         renderPuzzle(container, o2);
       }
     };
     board.render();
+    focusCtaIfLost(next);
   }
   function solutionLine(p) {
     var c = tryChess(p.fen); if (!c) return '';
@@ -2341,6 +2386,7 @@ function renderPuzzle(container, opts) {
   };
   $('#pz-solution', container).onclick = function () {
     if (finished || busy || !ct.alive()) return;
+    solutionSeen = true; /* da subito: Riprova durante il playback non aggira */
     busy = true;
     var step = function () {
       if (!ct.alive() || finished) return;
@@ -2358,7 +2404,13 @@ function renderPuzzle(container, opts) {
     if (finished || practice) {
       o2.practice = true;
       if (o2.practiceOutcome == null) o2.practiceOutcome = outcome;
-      delete o2.carryHints; delete o2.carryErrors;
+      delete o2.carryHints; delete o2.carryErrors; delete o2.solutionSeen;
+    } else if (solutionSeen) {
+      /* Playback interrotto con Riprova: l'esito resta 'soluzione
+         vista' e verra' contato una volta alla fine del riprova. */
+      o2.solutionSeen = true;
+      o2.carryHints = hints; o2.carryErrors = errors;
+      toast('Hai visto la soluzione: questo tentativo conta come non risolto, poi riprovi in pratica libera.');
     } else if (hints > 0 || errors > 0 || idx > 1) {
       /* Riprova a meta' tentativo: indizi/errori/progresso non si
          azzerano, altrimenti rating e ripasso si aggirano gratis. */
@@ -2373,6 +2425,10 @@ function renderPuzzle(container, opts) {
 function checkAlternative(fenBefore, fenAfter, userColor) {
   /* true = alternativa valida, false = non valida,
      null = dati assenti (cancelled/timeout/linee vuote): non giudicare. */
+  /* Matto alternativo (mateIn1 con piu' matti possibili): fatto
+     locale, accettato senza motore anche se non e' la mossa registrata. */
+  var afterProbe = (typeof tryChess === 'function') ? tryChess(fenAfter) : null;
+  if (afterProbe && afterProbe.isCheckmate()) return Promise.resolve(true);
   if (!engineReady()) return Promise.resolve(null);
   return Promise.all([
     analyze(fenBefore, { movetime: 500, multipv: 1 }),
@@ -2486,6 +2542,7 @@ function renderMistake(container, mistake, opts) {
       else { var due = dueMistakes(); if (due.length) renderMistake(container, due[0], opts); else go('allenati'); }
     };
     board.render();
+    focusCtaIfLost(next);
   }
   $('#mk-hint', container).onclick = function () {
     if (finished || busy || !ct.alive()) return; hints++;
@@ -2499,6 +2556,7 @@ function renderMistake(container, mistake, opts) {
     board.setArrows([{ from: mistake.bestUci.slice(0, 2), to: mistake.bestUci.slice(2, 4), color: 'rgba(80,160,255,.9)' }]);
     complete(false);
   };
+  refocusAfterRender(container, '#mk-msg');
 }
 
 /* ---------- STRATEGIA ---------- */
@@ -2527,6 +2585,7 @@ function renderStrategy(container, item, opts) {
       $('#st-msg', container).innerHTML = '<div class="feedback ' + (o.correct ? 'good' : 'bad') + '"><div class="fb-title">' + (o.correct ? 'Piano giusto ✓' : 'Non è il piano migliore') + '</div>' + esc(o.why || '') + '</div>';
       feedback(o.correct ? 'good' : 'bad');
       var next = $('#st-next', container); next.disabled = false;
+      focusCtaIfLost(next);
       var stNextClicked = false;
       next.onclick = function () {
         if (stNextClicked) return; stNextClicked = true; next.disabled = true;
@@ -2535,6 +2594,7 @@ function renderStrategy(container, item, opts) {
     };
     optsEl.appendChild(btn);
   });
+  refocusAfterRender(container, 'h1');
 }
 
 /* ---------- APERTURE ---------- */
@@ -2789,6 +2849,7 @@ function renderEndgame(container, eg, opts) {
       if (opts.onDone) opts.onDone(ok); else go('finali');
     };
     board.render();
+    focusCtaIfLost(next);
   }
   function checkEnd() {
     if (chess.isCheckmate()) {
@@ -2868,6 +2929,7 @@ function renderEndgame(container, eg, opts) {
     }).catch(function () { busy = false; if (ct.alive() && !finished) msg.textContent = 'Verifica non riuscita.'; });
   };
   $('#eg-retry', container).onclick = function () { renderEndgame(container, eg, opts); };
+  refocusAfterRender(container, '#eg-msg');
   if (chess.turn() !== userColor) engineTurn();
 }
 
@@ -3160,11 +3222,11 @@ function screenStudio(view) {
       progressBadge(s.id, (s.movesUci || []).length) + '<br><span class="li-sub">' +
       esc(players) + (s.year ? ' · ' + esc(s.year) : '') + (s.result && s.result !== '*' ? ' · ' + esc(s.result) : '') +
       ' · ' + Math.ceil((s.movesUci || []).length / 2) + ' mosse</span></button>' +
-      '<button type="button" class="btn small danger" data-del aria-label="Elimina studio">🗑</button>';
+      '<button type="button" class="btn small danger" data-del aria-label="Elimina studio ' + esc(s.title || 'Studio') + '">🗑</button>';
     row.querySelector('.li-main').onclick = function () { go('studioPartita', { kind: 'imported', id: s.id }); };
     row.querySelector('[data-del]').onclick = function () {
       if (hydrateGuard()) return; /* mergeHeavy farebbe resuscitare lo studio */
-      confirmModal('Eliminare lo studio?', '«' + esc(s.title || 'Studio') + '» verrà rimosso dal telefono.', 'Elimina').then(function (ok) {
+      confirmModal('Eliminare lo studio?', '«' + esc(s.title || 'Studio') + '» verrà rimosso da questo dispositivo.', 'Elimina').then(function (ok) {
         if (!ok) return;
         state.studies = state.studies.filter(function (x) { return x.id !== s.id; });
         delete studyProgress().games[s.id];
@@ -3184,11 +3246,11 @@ function screenStudio(view) {
     row.innerHTML = '<button type="button" class="li-main"><span class="li-title">' + esc(p.title || 'Puzzle personale') + '</span><br>' +
       '<span class="li-sub">' + (direct ? 'Trova la mossa vincente' :
         'Soluzione in ' + Math.ceil(((p.moves || []).length - 1) / 2) + ' mosse tue') + '</span></button>' +
-      '<button type="button" class="btn small danger" data-del aria-label="Elimina puzzle">🗑</button>';
+      '<button type="button" class="btn small danger" data-del aria-label="Elimina puzzle ' + esc(p.title || 'Puzzle personale') + '">🗑</button>';
     row.querySelector('.li-main').onclick = function () { go('puzzlePersonale', { id: p.id }); };
     row.querySelector('[data-del]').onclick = function () {
       if (hydrateGuard()) return;
-      confirmModal('Eliminare il puzzle?', '«' + esc(p.title || 'Puzzle personale') + '» verrà rimosso dal telefono.', 'Elimina').then(function (ok) {
+      confirmModal('Eliminare il puzzle?', '«' + esc(p.title || 'Puzzle personale') + '» verrà rimosso da questo dispositivo.', 'Elimina').then(function (ok) {
         if (!ok) return;
         state.personalPuzzles = state.personalPuzzles.filter(function (x) { return x.id !== p.id; });
         save(true); toast('Puzzle eliminato.'); go('studio');
@@ -3590,6 +3652,13 @@ function renderPersonalPuzzle(container, puzzle) {
         else { say('Giusto ✓', 'Continua la combinazione…', 'good'); playOpponent(); }
         return Promise.resolve(true);
       }
+      /* Matto alternativo: accettato come risolto anche se diverso
+         dalla mossa registrata (stesso percorso del puzzle tattico). */
+      if (clone.isCheckmate()) {
+        applyUci(chess, uci); board.setPosition(chess, mv); board.setArrows([]);
+        feedback('capture'); finish(true, 'Scacco matto con una mossa diversa dalla linea registrata: conta lo stesso. ');
+        return Promise.resolve(true);
+      }
       errors++; feedback('bad');
       say('Non è questa', errors >= 2
         ? 'Usa un indizio o guarda la soluzione, poi riprovalo da capo.'
@@ -3608,17 +3677,18 @@ function renderPersonalPuzzle(container, puzzle) {
     try { moves.forEach(function (u) { out.push(sanIt(applyUci(c, u).san)); }); } catch (e) {}
     return out.join(' ');
   }
-  function finish(solved) {
+  function finish(solved, note) {
     if (finished || !ct.alive()) return;
     finished = true; busy = false;
     say(solved ? 'Risolto ✓' : 'Soluzione',
-      (solved ? 'Combinazione trovata. ' : 'Guardarla va bene: l’importante è capire il motivo. ') +
+      (note || (solved ? 'Combinazione trovata. ' : 'Guardarla va bene: l’importante è capire il motivo. ')) +
       'Linea: ' + solutionSan(), solved ? 'good' : 'warn');
     feedback(solved ? 'good' : 'bad');
     var back = $('#pp-back', container);
     back.disabled = false;
     back.onclick = function () { go('studio'); };
     board.render();
+    focusCtaIfLost(back);
   }
   function playOpponent() {
     if (idx >= moves.length) { finish(true); return; }
@@ -3660,6 +3730,7 @@ function renderPersonalPuzzle(container, puzzle) {
     step();
   };
   $('#pp-retry', container).onclick = function () { renderPersonalPuzzle(container, puzzle); };
+  refocusAfterRender(container, '#pp-msg');
   if (!direct) playOpponent();
 }
 
@@ -3998,7 +4069,7 @@ function screenAmico(view, arg) {
         (mine ? ' <span class="chip good">tocca a te</span>' : '') + '</div>' +
         '<div class="li-sub">' + esc(st.text) + ' · ' + g.moves.length + ' semimosse · ' +
         esc(fmtDateTime(g.updatedAt)) + '</div></button>' +
-        '<button type="button" class="btn small danger" data-del="' + esc(g.id) + '" aria-label="Elimina partita">✕</button></div>';
+        '<button type="button" class="btn small danger" data-del="' + esc(g.id) + '" aria-label="Elimina partita ' + esc(g.names.w) + ' contro ' + esc(g.names.b) + '">✕</button></div>';
     }).join('')
       : '<div class="card"><p class="muted" style="margin:0">Nessuna partita ancora: creane una e manda il link a un amico.</p></div>');
   bindBack(view);
@@ -4038,7 +4109,7 @@ function screenAmico(view, arg) {
     b.onclick = function () {
       if (hydrateGuard()) return;
       confirmModal('Eliminare la partita?',
-        'La copia salvata su questo telefono viene rimossa. I link già mandati all’amico continuano a funzionare.',
+        'La copia salvata su questo dispositivo viene rimossa. I link già mandati all’amico continuano a funzionare.',
         'Elimina').then(function (ok) {
         if (!ok) return;
         state.friendGames = friendGames().filter(function (x) { return x.id !== b.dataset.del; });
@@ -4160,7 +4231,7 @@ function renderFriendGame(view, fg) {
       '<button class="btn" id="amico-flip">⇅ Capovolgi</button>' +
       (!st.over && fg.myColor && (!sent || sentWhat === 'offer')
         ? '<button class="btn" id="amico-offer" ' +
-          (fg.offerDraw || !fg.moves.length ? 'disabled title="Disponibile dopo la prima mossa"' : '') + '>½ Proponi patta</button>' +
+          (fg.offerDraw ? 'disabled title="Patta già proposta"' : !fg.moves.length ? 'disabled title="Disponibile dopo la prima mossa"' : '') + '>½ Proponi patta</button>' +
           '<button class="btn danger" id="amico-resign" ' +
           (!fg.moves.length ? 'disabled title="Disponibile dopo la prima mossa"' : '') + '>🏳 Abbandona</button>' : '') +
       (st.over ? '<button class="btn primary" id="amico-rematch"' +
@@ -4413,7 +4484,7 @@ function importUsernames() {
   return s.importUsernames;
 }
 function pgnMetaHeader(game, name) {
-  var m = String((game && game.pgn) || '').match(new RegExp('^\\[' + name + '\\s+"([^"]*)"\\]', 'm'));
+  var m = String((game && game.pgn) || '').match(new RegExp('(?:^|\\s)\\[' + name + '\\s+"([^"]*)"\\]'));
   return m ? m[1] : null;
 }
 function importedSource(g) {
@@ -4843,11 +4914,11 @@ function screenImporta(view) {
   var downloading = false;
   onCleanup(function () { cancelled = true; });
   view.innerHTML = backBtn('progressi', 'Progressi') +
-    header('Importa partite', 'Scarica le tue partite da Chess.com e Lichess e analizzale tutte: pattern, fasi deboli, aperture e temi di errore. Privacy: lo username viene inviato solo al sito scelto per scaricare le partite pubbliche; analisi e dati restano sul telefono.') +
+    header('Importa partite', 'Scarica le tue partite da Chess.com e Lichess e analizzale tutte: pattern, fasi deboli, aperture e temi di errore. Privacy: lo username viene inviato solo al sito scelto per scaricare le partite pubbliche; analisi e dati restano su questo dispositivo.') +
     '<div class="card"><label class="field"><span>Username Chess.com</span>' +
-    '<input type="text" id="imp-cc" autocomplete="off" placeholder="es. hikaru" value="' + esc(names.chesscom) + '"></label>' +
+    '<input type="text" id="imp-cc" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="es. hikaru" value="' + esc(names.chesscom) + '"></label>' +
     '<label class="field"><span>Username Lichess</span>' +
-    '<input type="text" id="imp-li" autocomplete="off" placeholder="es. DrNykterstein" value="' + esc(names.lichess) + '"></label>' +
+    '<input type="text" id="imp-li" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="es. DrNykterstein" value="' + esc(names.lichess) + '"></label>' +
     '<label class="field"><span>Quante partite recenti</span></label><div class="seg" id="imp-n">' +
     [10, 25, 50].map(function (n) { return '<button type="button" data-v="' + n + '"' + (n === 25 ? ' class="on"' : '') + '>' + n + '</button>'; }).join('') +
     '</div><button class="btn primary block" id="imp-go">⬇ Scarica partite</button>' +
@@ -4880,7 +4951,7 @@ function screenImporta(view) {
           }).join('') + '</div>' +
           '<p class="muted small">Stima a profondità ' + analysisOption(depthMs).label + ': circa <strong>' +
           fmtDuration(analysisEstimateSec(positions, depthMs)) + '</strong> per ' + positions +
-          ' posizioni. Tieni l’app aperta e il telefono in carica.</p>' +
+          ' posizioni. Tieni l’app aperta e il dispositivo in carica.</p>' +
           '<button class="btn primary block" id="imp-analyze">📊 Analizza importate (' + todo.length + ')</button>' : '') +
         '<div id="imp-progress" style="margin-top:10px"></div></div>'
       : '';
@@ -4890,6 +4961,9 @@ function screenImporta(view) {
         if (batchRunning) return;
         settings().analysisMs = validAnalysisMs(Number(b.dataset.v)); save();
         renderActions();
+        /* renderActions ricrea i pulsanti: focus sul nuovo selezionato */
+        var nb = $('#imp-depth button[data-v="' + b.dataset.v + '"]', view);
+        if (nb) nb.focus();
       };
     });
     var btn = $('#imp-analyze', view);
@@ -4903,7 +4977,7 @@ function screenImporta(view) {
       var est = analysisEstimateSec(positions, frozenDepthMs);
       confirmLongAnalysis(est, 'L’analisi batch di ' + todo.length + ' partite').then(function (ok) {
         if (ok) batchAnalyze(todo, frozenDepthMs);
-        else batchRunning = false;
+        else { batchRunning = false; var ab = $('#imp-analyze', view); if (ab) { ab.disabled = false; ab.focus(); } }
       });
     };
     renderSummary(list);
@@ -4951,7 +5025,7 @@ function screenImporta(view) {
     }
     var prog = $('#imp-progress', view);
     var idx = 0, done = 0, failed = 0;
-    if (prog) prog.innerHTML = '<div class="progress"><i id="imp-bar" style="width:0%"></i></div>' +
+    if (prog) prog.innerHTML = '<div class="progress" role="progressbar" aria-label="Avanzamento analisi batch" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="imp-bar" style="width:0%"></i></div>' +
       '<p class="muted" id="imp-prog-txt"></p><button class="btn danger block" id="imp-cancel">Annulla analisi</button>';
     var cancelBtn = $('#imp-cancel', view);
     if (cancelBtn) cancelBtn.onclick = function () { cancelled = true; if (CC.engine.stop) CC.engine.stop(); };
@@ -4961,18 +5035,22 @@ function screenImporta(view) {
         releaseWake();
         var goBtn2 = $('#imp-go', view);
         if (goBtn2 && !downloading) goBtn2.disabled = false;
-        status(cancelled ? 'Analisi annullata: ' + done + ' partite completate e salvate.'
-          : 'Analisi completata: ' + done + ' partite' + (failed ? ', ' + failed + ' fallite' : '') + '.', cancelled ? 'warn' : 'good');
-        renderActions(); return;
+        var endMsg = cancelled ? 'Analisi annullata: ' + done + ' partite completate e salvate.'
+          : 'Analisi completata: ' + done + ' partite' + (failed ? ', ' + failed + ' fallite' : '') + '.';
+        status(endMsg, cancelled ? 'warn' : 'good');
+        announce(endMsg);
+        renderActions();
+        refocusAfterRender(view, '#imp-status .feedback');
+        return;
       }
       var game = todo[idx];
       var bar = $('#imp-bar', view), txt = $('#imp-prog-txt', view);
-      if (bar) bar.style.width = Math.round(idx / todo.length * 100) + '%';
+      if (bar) setBarPct(bar, idx / todo.length * 100);
       if (txt) txt.textContent = 'Partita ' + (idx + 1) + ' di ' + todo.length + '…';
       analyzeOneGame(game, depthMs, function () { return cancelled; },
         function (pos, total) {
           var b2 = $('#imp-bar', view), t2 = $('#imp-prog-txt', view);
-          if (b2) b2.style.width = Math.round(((idx + pos / Math.max(1, total)) / todo.length) * 100) + '%';
+          if (b2) setBarPct(b2, ((idx + pos / Math.max(1, total)) / todo.length) * 100);
           if (t2) t2.textContent = 'Partita ' + (idx + 1) + ' di ' + todo.length +
             ' · posizione ' + (pos + 1) + ' di ' + total + '…';
         })
@@ -5721,11 +5799,11 @@ function screenLive(view, arg) {
           '<button type="button" data-v="w" class="' + (lobbyHostColor === 'w' ? 'on' : '') + '">♔ Bianco</button><button type="button" data-v="b" class="' + (lobbyHostColor === 'b' ? 'on' : '') + '">♚ Nero</button></div>' +
           '<button class="btn primary block" id="live-create">Crea stanza</button></div>' +
           '<div class="card"><label class="field"><span>Codice stanza dell’amico</span>' +
-          '<input type="text" id="live-join-code" maxlength="10" style="text-transform:uppercase" placeholder="Es. K7QX2M" value="' + esc(lobbyTypedCode || joinCode) + '"></label>' +
+          '<input type="text" id="live-join-code" maxlength="10" autocapitalize="characters" autocorrect="off" spellcheck="false" style="text-transform:uppercase" placeholder="Es. K7QX2M" value="' + esc(lobbyTypedCode || joinCode) + '"></label>' +
           '<button class="btn primary block" id="live-join">' +
           (joinCode ? 'Entra nella stanza ' + esc(joinCode) : 'Entra nella stanza') + '</button>' +
           (joinCode ? '<p class="muted small">Invito rilevato dal link: mi collego da solo tra un attimo, oppure premi il pulsante.</p>' : '') +
-          '<p class="muted small">Serve connessione per entrambi. Privacy: il broker gratuito PeerJS vede codice stanza e dati di connessione, e con WebRTC i due telefoni si scambiano gli indirizzi IP (i server STUN/TURN gratuiti di Google, Cloudflare, Mozilla e PeerJS vedono IP e metadati di connessione). L’identificativo guest è generato per questa stanza e non ti segue nelle altre. Le mosse passano anche da un relay pubblico gratuito (ntfy.sh) su topic derivati dal codice stanza: chi conosce il codice può leggerle e anche scrivere sul topic, fingendosi un giocatore (impersonare mosse/chat: l’app filtra per ID, ma il codice è l’unica chiave, tienilo segreto). ntfy conserva inoltre i messaggi in cache sul suo server per un po’ (non è un canale effimero né cifrato end-to-end). Se la connessione cade, si ricollega da sola e la posizione si risincronizza.</p></div>');
+          '<p class="muted small">Serve connessione per entrambi. Privacy: il broker gratuito PeerJS vede codice stanza e dati di connessione, e con WebRTC i due dispositivi si scambiano gli indirizzi IP (i server STUN/TURN gratuiti di Google, Cloudflare, Mozilla e PeerJS vedono IP e metadati di connessione). L’identificativo guest è generato per questa stanza e non ti segue nelle altre. Le mosse passano anche da un relay pubblico gratuito (ntfy.sh) su topic derivati dal codice stanza: chi conosce il codice può leggerle e anche scrivere sul topic, fingendosi un giocatore (impersonare mosse/chat: l’app filtra per ID, ma il codice è l’unica chiave, tienilo segreto). ntfy conserva inoltre i messaggi in cache sul suo server per un po’ (non è un canale effimero né cifrato end-to-end). Se la connessione cade, si ricollega da sola e la posizione si risincronizza.</p></div>');
     if (!peerAvailable() && !relayAvailable()) return;
     var hostColor = lobbyHostColor;
     $$('#live-color button', root).forEach(function (b) {
@@ -6300,7 +6378,7 @@ function screenLive(view, arg) {
           var st = String(pc.iceConnectionState || '');
           if (st === 'failed') {
             if (relayAlive()) { draw(); scheduleReconnect(4000); return; }
-            statusMsg = 'Rete bloccata tra i due telefoni (ICE failed): ' +
+            statusMsg = 'Rete bloccata tra i due dispositivi (ICE failed): ' +
               'provo il canale di riserva, o cambia rete / usa la modalità link. Riprovo…';
             draw();
             scheduleReconnect(1500);
@@ -6486,9 +6564,9 @@ function maiaCardHtml(sel) {
     'che Maia sta considerando e valutazione umana W/D/L.</p>' +
     '<p class="muted small">Download al primo uso: modello da <strong>Hugging Face</strong> ' +
     'e runtime ONNX da <strong>jsDelivr</strong> (entrambi vedono indirizzo IP e tipo di browser, ' +
-    'come ogni sito). Dopo il download Maia gira sul telefono, anche offline.</p>' +
+    'come ogni sito). Dopo il download Maia gira su questo dispositivo, anche offline.</p>' +
     '<p class="muted small" id="g-maia-status">Controllo il modello Maia…</p>' +
-    '<div class="progress maia-progress" id="g-maia-progress" hidden><i style="width:0%"></i></div>' +
+    '<div class="progress maia-progress" id="g-maia-progress" role="progressbar" aria-label="Download modello Maia" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><i style="width:0%"></i></div>' +
     '<button class="btn primary block" id="g-maia-start" style="margin-top:12px">🧠 Gioca contro Maia ' + sel.maiaElo + '</button></div>';
 }
 function bindMaiaCard(view, sel) {
@@ -6508,7 +6586,7 @@ function bindMaiaCard(view, sel) {
         cached = isCached;
         setStatus(cached
           ? '✓ Modello Maia già scaricato: gioca anche offline.'
-          : 'Primo uso: scarico il modello (~22 MB, meglio in Wi-Fi). Dopo resta sul telefono e funziona offline.');
+          : 'Primo uso: scarico il modello (~22 MB, meglio in Wi-Fi). Dopo resta su questo dispositivo e funziona offline.');
         refreshStartLabel();
       })
       .catch(function (e) {
@@ -6546,7 +6624,8 @@ function bindMaiaCard(view, sel) {
   });
   if (startBtn) startBtn.onclick = function () {
     if (busy) return;
-    busy = true; startBtn.disabled = true;
+    busy = true; /* NON disabilitare prima della conferma: il pulsante
+       disabilitato perde il focus e la modale non puo' ripristinarlo */
     /* Token schermata: se durante il download cambi schermata (o parti
        con un'altra partita) il completamento non deve dirottarti né
        sovrascrivere currentGame: solo un toast. */
@@ -6556,7 +6635,8 @@ function bindMaiaCard(view, sel) {
         startBtn.isConnected !== false;
     }
     confirmOverwriteCurrentGame().then(function (ok) {
-      if (!ok) { busy = false; startBtn.disabled = false; return; }
+      if (!ok) { busy = false; startBtn.disabled = false; startBtn.focus(); return; }
+      startBtn.disabled = true;
       var color = sel.maiaColor === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : sel.maiaColor;
       var elo = validMaiaElo(sel.maiaElo);
       settings().maiaElo = elo; save(true);
@@ -6567,7 +6647,7 @@ function bindMaiaCard(view, sel) {
       }
       ensureMaiaReady(function (pct) {
         if (!stillHere()) return;
-        if (progBar) progBar.style.width = pct + '%';
+        if (progBar) setBarPct(progBar, pct);
         setStatus('Scarico il modello Maia… ' + pct + '%');
         startBtn.textContent = '⬇ Download Maia… ' + pct + '%';
       }).then(function () {
@@ -6617,7 +6697,7 @@ function screenGioca(view, arg) {
     '<button class="list-item" id="g-history"><span><span class="li-title">🕘 Cronologia partite</span><br>' +
     '<span class="li-sub">Rivedi le mosse e analizza qualsiasi partita passata</span></span><span>›</span></button>' +
     '<div class="card max-card"><h3 style="margin-top:0">🔥 Stockfish al massimo</h3>' +
-    '<p class="muted">Piena forza, nessuno sconto: Stockfish 19 lite single-thread sul telefono, ' +
+    '<p class="muted">Piena forza, nessuno sconto: Stockfish 19 lite single-thread su questo dispositivo, ' +
     'livello sovrumano. Più secondi gli dai a mossa, più a fondo calcola — e più consuma batteria.</p>' +
     ((CC.engine && CC.engine.bestMoveFull) ? '' :
       '<p class="muted small">Nota: in questa build la piena forza dedicata non è ancora disponibile: ' +
@@ -6638,7 +6718,9 @@ function screenGioca(view, arg) {
     maiaCardHtml(sel) +
     botLadderHtml() +
     (state.currentGame ? '<div class="card"><h3 style="margin-top:0">Hai una partita in corso</h3><div class="grid2"><button class="btn primary" id="g-resume">Riprendi</button><button class="btn danger" id="g-discard">Scarta e ricomincia</button></div></div>' : '') +
-    '<div class="card"><label class="field"><span>Colore</span></label><div class="seg" id="g-color">' +
+    '<div class="card"><h3 style="margin-top:0">♟ Livello libero</h3>' +
+    '<p class="muted">Scegli colore, livello dell’avversario, tempo e modalità.</p>' +
+    '<label class="field"><span>Colore</span></label><div class="seg" id="g-color">' +
     '<button type="button" data-v="w" class="on">♔ Bianco</button><button type="button" data-v="random">Casuale</button><button type="button" data-v="b">♚ Nero</button></div>' +
     '<label class="field"><span>Livello avversario: <strong id="g-level-label">' + sel.level + '</strong> <span class="muted small">(stima interna)</span></span>' +
     '<input type="range" id="g-level" min="600" max="2800" step="100" value="' + sel.level + '"></label>' +
@@ -6692,11 +6774,11 @@ function screenGioca(view, arg) {
   });
   $('#g-max-start').onclick = function () {
     if (startGameBusy) return;
-    startGameBusy = true;
-    $('#g-max-start').disabled = true;
+    startGameBusy = true; /* disabilita solo dopo la conferma (focus modale) */
     confirmOverwriteCurrentGame().then(function (ok) {
       startGameBusy = false;
-      if (!ok) { var mb = $('#g-max-start', view); if (mb) mb.disabled = false; return; }
+      if (!ok) { var mb = $('#g-max-start', view); if (mb) { mb.disabled = false; mb.focus(); } return; }
+      var mb2 = $('#g-max-start', view); if (mb2) mb2.disabled = true;
       sel.maxMs = validEngineMaxMs(Number(sel.maxMs));
       settings().engineMaxMs = sel.maxMs; save(true);
       var color = sel.maxColor === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : sel.maxColor;
@@ -6712,11 +6794,11 @@ function screenGioca(view, arg) {
   };
   $('#g-start').onclick = function () {
     if (startGameBusy) return;
-    startGameBusy = true;
-    $('#g-start').disabled = true;
+    startGameBusy = true; /* disabilita solo dopo la conferma (focus modale) */
     confirmOverwriteCurrentGame().then(function (ok) {
       startGameBusy = false;
-      if (!ok) { var sb = $('#g-start', view); if (sb) sb.disabled = false; return; }
+      if (!ok) { var sb = $('#g-start', view); if (sb) { sb.disabled = false; sb.focus(); } return; }
+      var sb2 = $('#g-start', view); if (sb2) sb2.disabled = true;
       settings().level = sel.level; save(true);
       var color = sel.color === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : sel.color;
       var tc = TIME_CONTROLS[sel.tc];
@@ -7408,7 +7490,7 @@ function isTheoreticalDraw(chess) {
 function classifySafe(m) {
   if (CC.coach && CC.coach.classifyMove) { try { return CC.coach.classifyMove(m); } catch (e) {} }
   var loss = m.wpLoss || 0;
-  var key = m.isBest || loss <= 1 ? 'migliore' : loss <= 5 ? 'buona' : loss <= 10 ? 'imprecisione' : loss <= 20 ? 'errore' : 'blunder';
+  var key = (m.isBest && !(m.bestUci && m.uci && m.bestUci !== m.uci)) ? 'migliore' : loss <= 1 ? 'buona' : loss <= 5 ? 'buona' : loss <= 10 ? 'imprecisione' : loss <= 20 ? 'errore' : 'blunder';
   var labels = { migliore: 'Migliore', buona: 'Buona', imprecisione: 'Imprecisione', errore: 'Errore', blunder: 'Blunder' };
   var symbols = { migliore: '★', buona: '✓', imprecisione: '?!', errore: '?', blunder: '??' };
   return { key: key, label: labels[key], symbol: symbols[key], wpLoss: loss };
@@ -7778,12 +7860,12 @@ function screenAnalisi(view, arg) {
     if (analysisStarted) return;
     analysisStarted = true;
     var startBtn = $('#an-start', view);
-    if (startBtn) startBtn.disabled = true;
+    /* NON disabilitare prima della conferma lunga: focus modale */
     var est = analysisEstimateSec(positions.length, depthMs);
     confirmLongAnalysis(est, 'L’analisi ' + analysisOption(depthMs).label.toLowerCase() +
       ' di ' + positions.length + ' posizioni').then(function (ok) {
-      if (ok) startAnalysisNow();
-      else { analysisStarted = false; var sb = $('#an-start', view); if (sb) sb.disabled = false; if (!needsSetup) go('progressi'); }
+      if (ok) { var sb0 = $('#an-start', view); if (sb0) sb0.disabled = true; startAnalysisNow(); }
+      else { analysisStarted = false; var sb = $('#an-start', view); if (sb) { sb.disabled = false; sb.focus(); } if (!needsSetup) go('progressi'); }
     });
   }
   function startAnalysisNow() {
@@ -7808,7 +7890,7 @@ function screenAnalisi(view, arg) {
       analysisOption(depthMs).label.toLowerCase() + ', ' + analysisOption(depthMs).per +
       ' a posizione, stima totale ≈ ' + fmtDuration(analysisEstimateSec(positions.length, depthMs)) +
       '): il voto sarà onesto.') +
-      '<div class="card"><div class="progress"><i id="an-bar" style="width:0%"></i></div>' +
+      '<div class="card"><div class="progress" role="progressbar" aria-label="Avanzamento analisi" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="an-bar" style="width:0%"></i></div>' +
       '<p class="muted" id="an-status">Posizione 0 di ' + positions.length + '</p>' +
       '<button class="btn danger block" id="an-cancel">Annulla analisi</button></div>';
     $('#an-cancel', view).onclick = function () {
@@ -7827,7 +7909,7 @@ function screenAnalisi(view, arg) {
       var elapsed = (now() - analysisStartedAt) / 1000;
       var inPos = Math.min(1, (now() - posStartedAt) / Math.max(1, depthMs));
       var frac = Math.min(1, (i + inPos) / positions.length);
-      bar.style.width = Math.round(frac * 100) + '%';
+      setBarPct(bar, frac * 100);
       var remain = Math.max(0, (positions.length - i) * depthMs / 1000 -
         (now() - posStartedAt) / 1000);
       st.textContent = 'Posizione ' + Math.min(i + 1, positions.length) + ' di ' +
@@ -7879,7 +7961,7 @@ function screenAnalisi(view, arg) {
     if (cancelled) return;
     if (i >= positions.length) { buildReport(); return; }
     var bar = $('#an-bar', view), st = $('#an-status', view);
-    if (bar) bar.style.width = Math.round(i / positions.length * 100) + '%';
+    if (bar) setBarPct(bar, i / positions.length * 100);
     if (st) st.textContent = 'Posizione ' + (i + 1) + ' di ' + positions.length;
     posStartedAt = now();
     var fen = positions[i];
@@ -7940,6 +8022,8 @@ function screenAnalisi(view, arg) {
       '<div class="grid2"><button class="btn primary" id="an-retry">Riprova analisi</button><button class="btn" id="an-exit-prog">Progressi</button></div>';
     $('#an-retry', view).onclick = function () { go('analisi', { game: game, reanalyze: true, side: side }); };
     $('#an-exit-prog', view).onclick = function () { go('progressi'); };
+    announce('Analisi interrotta: il motore si è fermato a metà.');
+    refocusAfterRender(view, 'h1');
   }
   function sacrificedValueOf(m) {
     var val = { p: 100, n: 300, b: 300, r: 500, q: 900, k: 0 };
@@ -7977,6 +8061,7 @@ function screenAnalisi(view, arg) {
   }
   function buildReport() {
     stopAnalysisTimer(); releaseAnalysisWakeLock();
+    announce('Analisi completata: pagella pronta.');
     var analyses = moves.map(function (m, ply) {
       var before = evals[ply], after = evals[ply + 1];
       /* Posizione saltata (motore muto anche dopo retry): la mossa
@@ -8461,7 +8546,7 @@ function mountReview(rootEl, ctx) {
     if (payloadBytes > REVIEW_BYTE_BUDGET && !persistWarned) {
       persistWarned = true;
       toast('Varianti e note di questa revisione sono molto grandi: ' +
-        'potrebbero non salvarsi tutte sul telefono. Esporta il PGN con varianti.', 8000);
+        'potrebbero non salvarsi tutte su questo dispositivo. Esporta il PGN con varianti.', 8000);
       var savedEl = $('.rv-saved', rootEl);
       if (savedEl) savedEl.textContent =
         '⚠ Revisione oltre il budget di salvataggio: esporta il PGN con varianti.';
@@ -8495,7 +8580,7 @@ function mountReview(rootEl, ctx) {
       try {
         writePersist();
         var el = $('.rv-saved', rootEl);
-        if (el && hasReviewContent()) el.textContent = 'Varianti e note salvate sul telefono ✓';
+        if (el && hasReviewContent()) el.textContent = 'Varianti e note salvate su questo dispositivo ✓';
       } catch (e) {
         var el2 = $('.rv-saved', rootEl);
         if (el2) el2.textContent = 'Salvataggio varianti non riuscito (spazio?)';
@@ -8550,7 +8635,7 @@ function mountReview(rootEl, ctx) {
         '<p class="kbd-hint">Probabilità di vittoria del Bianco. Tocca un punto: vai a quella mossa e la scacchiera si centra.</p>'
       : '') +
     '<div class="card"><label class="field"><span>Nota su questa posizione / mossa</span>' +
-    '<textarea class="rv-note" rows="2" placeholder="Scrivi qui: si salva da sola sul telefono"></textarea></label>' +
+    '<textarea class="rv-note" rows="2" placeholder="Scrivi qui: si salva da sola su questo dispositivo"></textarea></label>' +
     '<p class="small muted rv-saved"></p>' +
     '<div class="grid2"><button class="btn" data-act="pgn-copy">📋 Copia PGN con varianti</button>' +
     '<button class="btn" data-act="pgn-download">⬇ Scarica PGN varianti</button></div></div>';
@@ -9328,7 +9413,7 @@ function mountReview(rootEl, ctx) {
   renderChart();
   renderAll();
   requestEval(currentFen(), {});
-  return { showPly: showPly, enterExplore: enterExplore, tree: RT };
+  return { showPly: showPly, enterExplore: enterExplore, stopAutoplay: stopAutoplay, tree: RT };
 }
 function screenRevisione(view, arg) {
   var game = arg && arg.game;
@@ -9595,6 +9680,9 @@ function renderReport(view, game, moves, analyses, graded, evals, opts) {
     initialPly: criticalIdx.length ? criticalIdx[0] : 0
   });
   function setTab(tab, focusTab) {
+    /* Sotto la Pagella l'autoplay non deve continuare a muovere la
+       revisione nascosta (e a chiedere eval) in background. */
+    if (tab !== 'review' && reviewApi && reviewApi.stopAutoplay) reviewApi.stopAutoplay();
     $$('.rv-tabs button', view).forEach(function (b) {
       var on = b.dataset.tab === tab;
       b.classList.toggle('on', on);
@@ -9624,6 +9712,8 @@ function renderReport(view, game, moves, analyses, graded, evals, opts) {
           degraded: opts.degraded, skippedPositions: opts.skippedPositions,
           gradedW: gradedW, gradedB: gradedB });
       setTab('grade');
+      var nb = $('#an-side-toggle button[data-v="' + b.dataset.v + '"]', view);
+      if (nb) nb.focus();
     };
   });
   var critEl = $('#an-critical', view);
@@ -9638,6 +9728,14 @@ function renderReport(view, game, moves, analyses, graded, evals, opts) {
     b.onclick = function () {
       setTab('review');
       reviewApi.showPly(i, { scrollBoard: true });
+      /* Il pulsante resta nel tab Pagella nascosto: focus sullo stato
+         della revisione, non perso su body. */
+      refocusAfterRender(view, '.rv-status');
+      var st = $('.rv-status', view);
+      if (st && document.activeElement !== st) {
+        if (!st.hasAttribute('tabindex')) st.setAttribute('tabindex', '-1');
+        try { st.focus({ preventScroll: true }); } catch (e) {}
+      }
     };
     critEl.appendChild(b);
   });
@@ -9693,6 +9791,7 @@ function renderReport(view, game, moves, analyses, graded, evals, opts) {
   };
   $('#an-again', view).onclick = function () { go('gioca'); };
   $('#an-home', view).onclick = function () { go('oggi'); };
+  refocusAfterRender(view, 'h1');
 }
 
 /* ---------- PROGRESSI / IMPOSTAZIONI / DATI ---------- */
@@ -9923,7 +10022,7 @@ function screenProgressi(view, arg) {
         'non sono caricati del tutto: un backup ora sarebbe incompleto.</div>' : '') +
     (heavyMismatchFlag()
       ? '<div class="feedback bad"><div class="fb-title">⚠ Archivio dati incoerente</div>' +
-        'I conteggi salvati non coincidono con l’archivio grande del telefono: ' +
+        'I conteggi salvati non coincidono con l’archivio grande di questo dispositivo: ' +
         'qualche partita potrebbe non essere visibile. Esporta subito un backup ' +
         'e non azzerare i dati finché non hai verificato.</div>' : '') +
     '<div class="card">' +
@@ -9934,11 +10033,11 @@ function screenProgressi(view, arg) {
     '<label class="field"><span>Ripristina backup (file JSON)</span><input type="file" id="io-backup-file" accept=".json,application/json"' +
     (hydratePending ? ' disabled' : '') + '></label>' +
     '<p class="small muted" id="pg-storage-info"></p>' +
-    '<p class="small muted">Partite, progressi e analisi restano sul telefono. Fanno eccezione le funzioni online: ' +
+    '<p class="small muted">Partite, progressi e analisi restano su questo dispositivo. Fanno eccezione le funzioni online: ' +
     'il controllo automatico degli aggiornamenti contatta il server che ospita l’app (vede indirizzo IP e tipo di browser, come ogni sito); ' +
     'il modello Maia si scarica solo su tua richiesta da Hugging Face (modello) e jsDelivr (runtime ONNX), che vedono IP e tipo di browser; ' +
     'import partite (username inviato a Chess.com/Lichess) e partita live (broker PeerJS, relay pubblico ntfy.sh e avversario vedono mosse, chat e dati di connessione/IP; chi ha il codice stanza può anche scrivere sul relay fingendosi un giocatore, e ntfy conserva i messaggi in cache sul suo server) partono solo se le avvii tu. ' +
-    'Il backup è l’unico modo per non perdere i progressi se cambi telefono, ma è un file <strong>JSON in chiaro, non cifrato</strong>: chiunque abbia il file può leggerne partite, progressi e note, conservalo come un documento privato.</p></div>' +
+    'Il backup è l’unico modo per non perdere i progressi se cambi dispositivo, ma è un file <strong>JSON in chiaro, non cifrato</strong>: chiunque abbia il file può leggerne partite, progressi e note, conservalo come un documento privato.</p></div>' +
     '<button class="list-item" id="pg-licenses"><span><span class="li-title">Licenze open source</span><br><span class="li-sub">Stockfish, chess.js, puzzle Lichess, PeerJS, Maia, ONNX Runtime</span></span><span>›</span></button>';
   var gamesEl = $('#pg-games', view);
   bindRecoveredBanner(view);
@@ -10068,11 +10167,10 @@ function screenProgressi(view, arg) {
     });
     chunks.forEach(function (chunk, chunkIdx) {
       if (chunkIdx >= 200 || totalPlies > 20000) { skipped++; return; }
-      var headers = {};
-      chunk.split(/\n/).forEach(function (line) {
-        var m = line.match(/^\[(\w+)\s+"([^"]*)"\]\s*$/);
-        if (m) headers[m[1]] = m[2];
-      });
+      /* parsePgnHeaders: header anche sulla stessa riga/movetext
+         ('[White "Audit Bianco1"] [Black "Audit Nero2"] 1. e4'),
+         altrimenti Black si perdeva e restava il fallback 'Nero'. */
+      var headers = parsePgnHeaders(chunk);
       var c = newChess();
       try { loadPgnSmart(c, chunk); } catch (e) { invalid++; return; }
       var hist = c.history({ verbose: true });
@@ -10128,6 +10226,9 @@ function screenProgressi(view, arg) {
       return;
     }
     save(true);
+    /* Aggiorna subito la cronologia dietro la conferma: conteggio e
+       lista non devono restare stantii finche' non scegli. */
+    allHistory = historyEntries(); renderGamesList();
     var note = imported.length + (imported.length === 1 ? ' partita importata' : ' partite importate') +
       (duplicates ? ', ' + duplicates + ' duplicati saltati' : '') +
       (skipped + invalid ? ', ' + (skipped + invalid) + ' saltate' : '') + '.';
@@ -10249,7 +10350,7 @@ function renderSettings(el) {
   });
   $('#set-reset', el).onclick = function () {
     if (hydrateGuard()) return;
-    confirmModal('Azzerare tutto?', 'Partite, progressi ed errori verranno cancellati dal telefono. Esporta prima un backup se vuoi conservarli.', 'Azzera').then(function (ok) {
+    confirmModal('Azzerare tutto?', 'Partite, progressi ed errori verranno cancellati da questo dispositivo. Esporta prima un backup se vuoi conservarli.', 'Azzera').then(function (ok) {
       if (ok) {
         state = fallbackDefault();
         /* clear() prima del save: via archivio pesante IndexedDB,
@@ -10376,6 +10477,17 @@ function requestPersistentStorage() {
     }
   } catch (e) {}
 }
+/* Byte leggibili: mai '146484 MB', quota grande in GB. */
+function formatBytesIt(bytes) {
+  var b = numOr(bytes, 0);
+  if (b < 1024) return Math.round(b) + ' B';
+  if (b < 1024 * 1024) return Math.round(b / 1024) + ' KB';
+  if (b < 1024 * 1024 * 1024)
+    return (b / (1024 * 1024)).toFixed(1).replace('.', ',') + ' MB';
+  if (b < 1024 * 1024 * 1024 * 1024)
+    return (b / (1024 * 1024 * 1024)).toFixed(1).replace('.', ',') + ' GB';
+  return (b / (1024 * 1024 * 1024 * 1024)).toFixed(1).replace('.', ',') + ' TB';
+}
 function storageInfoText() {
   var bits = [];
   try {
@@ -10393,13 +10505,14 @@ function storageInfoText() {
   if (storagePersisted === true) bits.push('archiviazione persistente attiva ✓');
   else if (storagePersisted === false) bits.push('archiviazione non persistente: il browser potrebbe cancellare i dati, esporta backup regolari');
   if (storageEstimate && isFinite(storageEstimate.usage)) {
-    bits.push('spazio usato ≈ ' + (storageEstimate.usage / (1024 * 1024)).toFixed(1).replace('.', ',') + ' MB' +
+    bits.push('spazio usato ≈ ' + formatBytesIt(storageEstimate.usage) +
       (isFinite(storageEstimate.quota) && storageEstimate.quota > 0
-        ? ' su ≈ ' + Math.round(storageEstimate.quota / (1024 * 1024)) + ' MB disponibili' : ''));
+        ? ' su ≈ ' + formatBytesIt(storageEstimate.quota) + ' disponibili' : ''));
   }
   var lastBackup = state.stats && state.stats.lastBackupAt;
   bits.push(lastBackup ? 'ultimo backup: ' + fmtDateTime(lastBackup) : 'nessun backup esportato finora');
-  return bits.join(' · ') + '.';
+  var text = bits.join(' · ') + '.';
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 function init() {
   loadState();
@@ -10508,7 +10621,7 @@ function init() {
           if (el) el.disabled = false;
         });
       if (info && info.migrated) {
-        toast('Dati spostati nell’archivio grande del telefono: ' +
+        toast('Dati spostati nell’archivio grande di questo dispositivo: ' +
           ((info.counts && info.counts.games) || 0) +
           ' partite in cronologia, niente perso ✓', 6000);
       } else if (info && info.mode === 'localstorage' &&

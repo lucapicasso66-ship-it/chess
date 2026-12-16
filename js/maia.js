@@ -243,9 +243,11 @@
   }
 
   function isCached() {
-    if (Object.keys(memoryAssets).length === ASSETS.length)
-      return Promise.resolve(true);
-    if (!cacheAvailable()) return Promise.resolve(false);
+    /* Solo Cache Storage conta: asset completi in memoria (put
+       fallito per quota, o download di questa sessione) NON sono
+       offline dopo un reload e non devono dichiararsi cached,
+       in linea con state.cached di download(). */
+    if (!cacheAvailable()) { state.cached = false; return Promise.resolve(false); }
     /* Stessi timeout di download(): una Cache Storage appesa non
        deve lasciare isCached() pending per sempre (open/match
        scaduti = non in cache, false onesto). */
@@ -617,6 +619,7 @@
     var idleMs = isNum(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs : PREDICT_IDLE_MS;
     var gen = generation;
+    var started = false; /* run() partito davvero (non solo in coda) */
     var timer = null, rejectIdle = null, settled = false;
     function arm() {
       if (settled) return;
@@ -636,6 +639,7 @@
          e' scattato mentre eravamo in coda, il nostro eventuale
          timeout deve poter schedulare il suo reset. */
       gen = generation;
+      started = true;
       arm();
       return predictRun(fen, self, oppo, encoded, opts, onProgress);
     }
@@ -667,7 +671,14 @@
          si aggancia alla stessa Promise. Se lo zombie non si
          assesta mai, i watchdog in coda chiudono comunque i
          chiamanti con un errore (anti-blocco UI preservato). */
-      if (e && /Maia: (nessuna risposta|in attesa)/.test(String(e.message||e)) &&
+      /* Niente reset per un timeout da watchdog in coda (mai partito):
+         quando il suo lavoro parte davvero puo' creare una sessione
+         sana, e il reset differito la ucciderebbe a lavoro assestato
+         (doppio timeout: il reset del primo libera la strada, quello
+         del secondo in coda colpisce la sessione nuova). Se invece
+         il lavoro partito si appende, il suo timeout idle schedula. */
+      if (started &&
+          e && /Maia: (nessuna risposta|in attesa)/.test(String(e.message||e)) &&
           gen === generation) {
         /* Solo il timeout della generazione corrente schedula: il
            watchdog di un predict in coda di prima del reset non deve
@@ -679,9 +690,15 @@
         var loadAtTimeout = loadPromise;
         var downloadAtTimeout = downloadPromise;
         var epochAtTimeout = resetEpoch;
+        var generationAtTimeout = generation;
+        var sessionAtTimeout = session;
         var timeoutMessage = String(e.message || e);
         var resetAfterSettle = function () {
           if (epochAtTimeout !== resetEpoch) return;
+          /* Un altro reset e' gia' scattato dopo questo timeout
+             (doppio timeout): la sessione presente puo' essere
+             quella nuova e sana del retry, non va uccisa. */
+          if (generationAtTimeout !== generation) return;
           generation++;
           if (predictChain === chainAtTimeout)
             predictChain = Promise.resolve();
@@ -691,8 +708,12 @@
             downloadListeners = [];
           }
           /* La sessione presente ora e' quella del lavoro scaduto
-             (o creata da lui in ritardo): il retry in coda non e'
-             ancora partito, la ricrea lui da zero. */
+             (o creata da lui in ritardo, sessionAtTimeout null): il
+             retry in coda non e' ancora partito, la ricrea lui da
+             zero. Se invece e' cambiata rispetto al timeout, e'
+             di qualcun altro: non rilasciarla ne' azzerarla. */
+          if (session && sessionAtTimeout && session !== sessionAtTimeout)
+            return;
           if (session && session.release) {
             try { session.release(); } catch (e2) {}
           }
