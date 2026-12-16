@@ -10,7 +10,7 @@
       id: "italiana",
       name: "Partita Italiana (Bianco)",
       color: "w",
-      eco: "C50-C54, C57",
+      eco: "C50-C57",
       idea: "Sviluppo naturale: l'alfiere in c4 punta sul pedone f7, il punto più debole del Nero perché difeso solo dal re. Controlli il centro con e4 e d4 senza indebolirti, arrochi presto e poi attacchi sul lato di re o spingi al centro.",
       plan: "Mediogioco: completa lo sviluppo (Cc3 o Cbd2, Te1, a4 o h3), prepara la rottura d4 o il trasferimento del cavallo via f1-g3/h2. Se il Nero arroca corto, l'alfiere c4 e la spinta d4-d5 aprono linee verso il suo re. Non avere fretta di attaccare: prima pezzi attivi, poi rottura centrale.",
       traps: [
@@ -69,7 +69,7 @@
       id: "e5",
       name: "Contro 1.e4: 1...e5 (Nero)",
       color: "b",
-      eco: "C50-C99",
+      eco: "C45, C50-C99",
       idea: "Risposta classica e formativa: occupi il centro, sviluppi i pezzi sulle case naturali e lotti per la rottura ...d5. Impari le strutture più importanti degli scacchi aperti: sviluppo rapido, re arroccato, controllo del centro.",
       plan: "Mediogioco: completa lo sviluppo (Ae7 o Ac5, 0-0, Te8, c6, Af8-g7 o h6), poi prepara ...d5 per liberarti. Se il Bianco chiude il centro, manovra con i cavalli e attacca sul lato dove hai più spazio. Non restare passivo: la rottura centrale è la tua liberazione.",
       traps: [
@@ -448,7 +448,7 @@
       options: [
         { uci: "g5h4", text: "Ah4 — conservo l'alfiere", correct: false, why: "Ah4 Cxe4 vince un pezzo intero: il cavallo e4 non era difeso e ritirando l'alfiere gli hai lasciato il tempo di catturarlo gratis." },
         { uci: "g1f3", text: "Cf3 — completo lo sviluppo", correct: false, why: "Cf3 Cxe4 perde lo stesso pezzo: sviluppare senza guardare le minacce è come non sviluppare affatto." },
-        { uci: "d1d3", text: "Dd3 — difendo il cavallo e attacco h7", correct: false, why: "Dd3 Cxe4 Dxe4 Db4+ Rd1 Dxb2: la posizione è persa, il Nero vince materiale e il tuo re resta al centro. Difendere il cavallo con la donna non basta: c'era lo scambio Axf6 prima del tempo avversario." },
+        { uci: "d1d3", text: "Dd3 — difendo il cavallo", correct: false, why: "Dd3 difende e4, ma non attacca h7: il cavallo in e4 blocca la diagonale d3-h7. E non risolve il problema: dopo ...Cxe4 Dxe4 il Nero gioca ...Dxd4, vince il pedone d4 e resta in vantaggio. Difendere con la donna non basta: c'era lo scambio Axf6 prima del tempo avversario." },
         { uci: "g5f6", text: "Axf6 — scambio prima che mi cacci con tempo", correct: true, why: "Axf6 elimina il cavallo che attacca e4 prima che ...Cxe4 lo vinca con tempo. La ricattura naturale è ...Axf6 con l'alfiere e7 (non gxf6: la struttura pedonale resta intatta), ma il cavallo e4 è salvo e l'inchiodatura è sparita. Scambiare al momento giusto vale più che conservare la coppia degli alfieri a ogni costo." }
       ] }
   ];

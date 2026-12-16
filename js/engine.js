@@ -1662,8 +1662,13 @@
     var outDepth = lines.reduce(function (a, l) {
       return Math.max(a, l.depth || 0);
     }, 0);
+    /* Depth diverse tra slot MultiPV sono la normale fine ricerca
+       (linea 1 a d20, linee 2/3 ancora a d19): le profondita' vere
+       restano su ogni linea, ma non e' un degrado. Degradato solo
+       per punteggio bound o bestmove senza punteggio; fallback e
+       incomplete sono marcati dai rispettivi percorsi. */
     var degraded = bestmoveUnscored || lines.some(function (l) {
-      return l.bound || (l.depth || 0) < outDepth;
+      return l.bound;
     });
     var out = { bestmove: bestmove, lines: lines, engine: 'stockfish',
                 depth: outDepth, degraded: degraded };

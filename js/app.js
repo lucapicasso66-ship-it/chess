@@ -212,6 +212,62 @@ function normalizeItalianSanPgn(text) {
       .replace(/(^|[\s.])([RDTAC])(?=[a-h1-8x])/g, function (m, pre, p) { return pre + map[p]; });
   }).join('\n');
 }
+/* Cap PRIMA del parser (chess.js PEG): conta le semimosse della linea
+   principale senza farsi ingannare da header, commenti {} e ;,
+   varianti () anche annidate, NAG e numeri di mossa attaccati
+   ('1.e4', '12...Qh4+'). Conteggio prudente: varianti/commenti non
+   contano verso le 600 semimosse (un PGN annotato normale non viene
+   rifiutato), ma un tetto alto sui token totali e sulla profondita'
+   delle varianti ferma gli input patologici prima del parser. */
+var PGN_MAX_PLIES = 600;
+function pgnExceedsPlyCap(text, maxPlies) {
+  var cap = maxPlies || PGN_MAX_PLIES;
+  var str = String(text == null ? '' : text);
+  var plies = 0, totalTokens = 0, varDepth = 0, braceDepth = 0;
+  var i = 0, n = str.length;
+  function isMoveToken(tok) {
+    if (!tok) return false;
+    if (tok === '1-0' || tok === '0-1' || tok === '1/2-1/2' || tok === '*') return false;
+    if (/^\$\d+$/.test(tok)) return false; /* NAG */
+    var m = tok.match(/^\d+\.(\.\.)?(.*)$/);
+    if (m) tok = m[2] || '';
+    if (!tok || tok === '...' || tok === '..') return false;
+    return true;
+  }
+  while (i < n) {
+    var ch = str[i];
+    if (braceDepth > 0) {
+      if (ch === '{') braceDepth++;
+      else if (ch === '}') braceDepth--;
+      i++; continue;
+    }
+    if (ch === '{') { braceDepth = 1; i++; continue; }
+    if (ch === ';') { while (i < n && str[i] !== '\n') i++; continue; }
+    if (ch === '[' && varDepth === 0) {
+      /* Header [Tag "valore"]: salta fino a ] fuori dalle virgolette. */
+      i++;
+      var inQuote = false;
+      while (i < n) {
+        if (str[i] === '"' && str[i - 1] !== '\\') inQuote = !inQuote;
+        else if (str[i] === ']' && !inQuote) { i++; break; }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '(') { varDepth++; if (varDepth > 100) return true; i++; continue; }
+    if (ch === ')') { if (varDepth > 0) varDepth--; i++; continue; }
+    if (/\s/.test(ch)) { i++; continue; }
+    var j = i;
+    while (j < n && !/[\s(){};\[\]]/.test(str[j])) j++;
+    var tok = str.slice(i, j); i = j;
+    if (isMoveToken(tok)) {
+      totalTokens++;
+      if (totalTokens > 20000) return true;
+      if (varDepth === 0) { plies++; if (plies > cap) return true; }
+    }
+  }
+  return false;
+}
 function loadPgnSmart(chess, chunk) {
   try { chess.loadPgn(chunk); return; }
   catch (e) { chess.loadPgn(normalizeItalianSanPgn(chunk)); }
@@ -1352,6 +1408,12 @@ function renderSwDiagnostics() {
   };
   var repairBtn = $('#pg-repair-stockfish', el);
   if (repairBtn) repairBtn.onclick = function () {
+    /* Offline la riparazione cancellerebbe le cache senza poter
+       riscaricare nulla: blocca PRIMA di disabilitare/purgare. */
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      toast('Sei offline: Ripara Stockfish richiede connessione. Riconnettiti e riprova.', 6000);
+      return;
+    }
     repairBtn.disabled = true;
     repairBtn.textContent = '🔧 Riparazione in corso…';
     /* Dati prima di tutto: salva e svuota la coda di scrittura;
@@ -2230,7 +2292,7 @@ function renderPuzzle(container, opts) {
   var userColor = chess.turn() === 'w' ? 'b' : 'w'; /* prima mossa = avversario */
   var idx = 0, hints = Math.max(0, Math.floor(numOr(opts.carryHints, 0))),
     errors = Math.max(0, Math.floor(numOr(opts.carryErrors, 0))),
-    finished = false, busy = true, outcome = null;
+    finished = false, busy = true, outcome = null, checkingAlt = false;
   var practice = !!opts.practice;
   /* Soluzione vista (anche solo in playback, prima della fine):
      Riprova non azzera l'esito. Il tentativo conta una volta sola
@@ -2350,10 +2412,14 @@ function renderPuzzle(container, opts) {
       return Promise.resolve(true);
     }
     /* alternativa: accettata se il motore la valuta (quasi) altrettanto vincente */
-    busy = true; say('Controllo col motore…', 'Verifico se anche questa mossa vince.');
+    busy = true; checkingAlt = true;
+    var retryBtn = $('#pz-retry', container);
+    if (retryBtn) retryBtn.disabled = true; /* niente Riprova durante il controllo */
+    say('Controllo col motore…', 'Verifico se anche questa mossa vince.');
     return checkAlternative(fenBefore, clone.fen(), userColor).then(function (okAlt) {
       if (!ct.alive() || finished) return false;
-      busy = false;
+      busy = false; checkingAlt = false;
+      var rb = $('#pz-retry', container); if (rb) rb.disabled = false;
       if (okAlt == null) {
         say('Controllo non riuscito', 'Il motore non ha risposto: riprova la mossa, non conta come errore.', 'warn');
         board.render();
@@ -2397,6 +2463,7 @@ function renderPuzzle(container, opts) {
     say('Soluzione', 'Segui la sequenza sulla scacchiera…', 'warn'); step();
   };
   $('#pz-retry', container).onclick = function () {
+    if (checkingAlt) return; /* controllo alternativa in corso: aspetta il verdetto */
     var o2 = {}; for (var k in opts) o2[k] = opts[k];
     o2.puzzle = puzzle;
     /* Riprova dopo aver finito (risolto o soluzione vista) = pratica libera:
@@ -2419,7 +2486,17 @@ function renderPuzzle(container, opts) {
     }
     renderPuzzle(container, o2);
   };
-  revealStart(container, '#pz-msg');
+  if (opts.compact) revealStart(container, '#pz-msg');
+  else {
+    /* Puzzle standalone: in cima alla view, cosi' '‹ Allenati' e il
+       titolo restano visibili (revealStart scrollava alla board e
+       spingeva il back sopra il viewport, a ingresso e dopo Avanti). */
+    try { window.scrollTo(0, 0); } catch (e) {}
+    if (msg) {
+      if (!msg.hasAttribute('tabindex')) msg.setAttribute('tabindex', '-1');
+      try { msg.focus({ preventScroll: true }); } catch (e) { try { msg.focus(); } catch (e2) {} }
+    }
+  }
   playOpponent();
 }
 function checkAlternative(fenBefore, fenAfter, userColor) {
@@ -3055,6 +3132,7 @@ function importStudies(text) {
     if (chunkIdx >= 200) { out.skipped++; return; } /* cap come Progressi */
     if (state.studies.length >= 100) { out.skipped++; return; }
     var headers = parsePgnHeaders(chunk);
+    if (pgnExceedsPlyCap(chunk, PGN_MAX_PLIES)) { out.skipped++; return; }
     var c = newChess();
     try { loadPgnSmart(c, chunk); } catch (e) { out.invalid++; return; }
     var hist = c.history({ verbose: true });
@@ -3126,6 +3204,7 @@ function importPersonalPuzzles(text) {
     if (chunkIdx >= 200) { out.skipped++; return; } /* cap come Progressi */
     var headers = parsePgnHeaders(chunk);
     if (!headers.FEN || !tryChess(headers.FEN)) { out.invalid++; return; }
+    if (pgnExceedsPlyCap(chunk, PGN_MAX_PLIES)) { out.skipped++; return; }
     var c = newChess();
     try { loadPgnSmart(c, chunk); } catch (e) { out.invalid++; return; }
     var hist = c.history({ verbose: true });
@@ -3358,7 +3437,7 @@ function screenStudioPartita(view, arg) {
     header(game.title || players || 'Partita di studio', subtitle) +
     (game.intro ? '<div class="card"><p style="margin:0">' + esc(game.intro) + '</p></div>' : '') +
     '<div class="switch-row"><span><strong>Modalità indovina</strong><br><span class="muted small">Ai momenti chiave scegli tu la mossa prima di vederla</span></span>' +
-    '<label class="switch"><input type="checkbox" id="sg-guess" checked><i></i></label></div>' +
+    '<label class="switch"><input type="checkbox" id="sg-guess" checked aria-label="Modalità indovina"><i></i></label></div>' +
     '<div class="board-wrap"><div id="sg-board"></div></div>' +
     '<div class="progress" aria-hidden="true"><i id="sg-progress" style="width:0%"></i></div>' +
     '<div id="sg-note" class="feedback"></div><div id="sg-quiz"></div>' +
@@ -4549,6 +4628,7 @@ function fetchJson(url, opts) {
   });
 }
 function gameFromImportedPgn(pgn, meta) {
+  if (pgnExceedsPlyCap(pgn, PGN_MAX_PLIES)) return null;
   var c = newChess();
   try { loadPgnSmart(c, pgn); } catch (e) { return null; }
   var hist = c.history({ verbose: true });
@@ -4746,6 +4826,14 @@ function repetitionFlags(positions) {
     return counts[key] >= 3;
   });
 }
+/* Patta per ripetizione SOLO se e' l'esito finale: ultima posizione
+   e risultato dichiarato patta. Se la partita prosegue oltre la
+   terza occorrenza (o finisce decisiva), la posizione va analizzata
+   col motore normalmente: cp=0 forzato falsava voto ed errori. */
+function isFinalRepetitionDraw(repeated, i, positions, result) {
+  return !!(repeated && repeated[i] && positions &&
+    i === positions.length - 1 && result === '1/2-1/2');
+}
 /* Analisi batch: riusa motore/classificazione/cache della pagella. */
 function analyzeOneGame(game, ms, isCancelled, onPos) {
   var built = chessFromGame(game), moves = built.moves;
@@ -4770,8 +4858,8 @@ function analyzeOneGame(game, ms, isCancelled, onPos) {
       evals.push({ cp: probe.isCheckmate() ? (probe.turn() === 'w' ? -1500 : 1500) : 0, bestmove: null, pv: [] });
       i++; return step();
     }
-    if (repeated[i]) {
-      /* Terza occorrenza: patta reclamabile, eval 0 senza motore. */
+    if (isFinalRepetitionDraw(repeated, i, positions, game.result)) {
+      /* Ultima posizione, patta per ripetizione come esito finale. */
       consecutiveSkips = 0;
       evals.push({ cp: 0, bestmove: null, pv: [] });
       i++; return step();
@@ -6690,6 +6778,7 @@ function screenGioca(view, arg) {
     maxMs: validEngineMaxMs(s.engineMaxMs), maxColor: 'w', maxMode: 'seria',
     maiaElo: validMaiaElo(s.maiaElo), maiaColor: 'w', maiaMode: 'allenamento' };
   view.innerHTML = header('Gioca', 'Contro il motore, offline. In allenamento hai consigli e avvisi; in partita seria, nessun aiuto fino alla fine.') +
+    (state.currentGame ? '<div class="card"><h3 style="margin-top:0">Hai una partita in corso</h3><div class="grid2"><button class="btn primary" id="g-resume">Riprendi</button><button class="btn danger" id="g-discard">Scarta e ricomincia</button></div></div>' : '') +
     '<div class="card"><h3 style="margin-top:0">👥 Con un amico (link)</h3>' +
     '<p class="muted">Partita a turni senza server: fai una mossa e manda il link aggiornato su WhatsApp. Funziona Android e iOS.</p>' +
     '<button class="btn primary block" id="g-friend">Gioca con un amico</button>' +
@@ -6717,7 +6806,6 @@ function screenGioca(view, arg) {
     '<button class="btn primary block" id="g-max-start" style="margin-top:12px">🔥 Sfida Stockfish 19 Max</button></div>' +
     maiaCardHtml(sel) +
     botLadderHtml() +
-    (state.currentGame ? '<div class="card"><h3 style="margin-top:0">Hai una partita in corso</h3><div class="grid2"><button class="btn primary" id="g-resume">Riprendi</button><button class="btn danger" id="g-discard">Scarta e ricomincia</button></div></div>' : '') +
     '<div class="card"><h3 style="margin-top:0">♟ Livello libero</h3>' +
     '<p class="muted">Scegli colore, livello dell’avversario, tempo e modalità.</p>' +
     '<label class="field"><span>Colore</span></label><div class="seg" id="g-color">' +
@@ -7971,8 +8059,8 @@ function screenAnalisi(view, arg) {
       var cp = probe.isCheckmate() ? (probe.turn() === 'w' ? -1500 : 1500) : 0;
       evals.push({ cp: cp, bestmove: null, pv: [] }); i++; next(); return;
     }
-    if (repeated[i]) {
-      /* Terza occorrenza: patta reclamabile, eval 0 senza motore. */
+    if (isFinalRepetitionDraw(repeated, i, positions, game.result)) {
+      /* Ultima posizione, patta per ripetizione come esito finale. */
       consecutiveSkips = 0;
       evals.push({ cp: 0, bestmove: null, pv: [] }); i++; next(); return;
     }
@@ -8599,7 +8687,7 @@ function mountReview(rootEl, ctx) {
     '<div class="controls rv-nav">' +
     '<button class="btn" data-act="start" title="Inizio">⏮ Inizio</button>' +
     '<button class="btn" data-act="prev" title="Mossa precedente">‹ Prec</button>' +
-    '<button class="btn" data-act="auto" title="Riproduzione automatica">▶ Auto</button>' +
+    '<button class="btn" data-act="auto" title="Riproduzione automatica" aria-pressed="false">▶ Auto</button>' +
     '<button class="btn" data-act="next" title="Mossa successiva">Succ ›</button>' +
     '<button class="btn" data-act="end" title="Fine partita">Fine ⏭</button>' +
     '<button class="btn" data-act="error" title="Prossimo errore">⚠ Errore</button>' +
@@ -8676,7 +8764,7 @@ function mountReview(rootEl, ctx) {
   function stopAutoplay() {
     if (autoplayTimer) { clearInterval(autoplayTimer); autoplayTimer = null; }
     var b = $('[data-act="auto"]', rootEl);
-    if (b) b.textContent = '▶ Auto';
+    if (b) { b.textContent = '▶ Auto'; b.setAttribute('aria-pressed', 'false'); }
   }
   function showPly(ply, opts) {
     opts = opts || {};
@@ -9318,7 +9406,7 @@ function mountReview(rootEl, ctx) {
         if (autoplayTimer) { stopAutoplay(); return; }
         mode = 'review'; showBefore = false;
         if (reviewPly >= moves.length - 1) reviewPly = 0;
-        b.textContent = '⏸ Pausa';
+        b.textContent = '⏸ Pausa'; b.setAttribute('aria-pressed', 'true');
         renderAll();
         autoplayTimer = setInterval(function () {
           if (destroyed || reviewPly >= moves.length - 1) { stopAutoplay(); return; }
@@ -10171,6 +10259,7 @@ function screenProgressi(view, arg) {
          ('[White "Audit Bianco1"] [Black "Audit Nero2"] 1. e4'),
          altrimenti Black si perdeva e restava il fallback 'Nero'. */
       var headers = parsePgnHeaders(chunk);
+      if (pgnExceedsPlyCap(chunk, PGN_MAX_PLIES)) { skipped++; return; }
       var c = newChess();
       try { loadPgnSmart(c, chunk); } catch (e) { invalid++; return; }
       var hist = c.history({ verbose: true });

@@ -174,7 +174,7 @@
           "7": "Rf1: il re rinuncia all'arrocco ma resta relativamente coperto; Anderssen pensa solo ad attaccare.",
           "9": "Axb5: Anderssen recupera il pedone e tiene l'iniziativa, il Nero è indietro nello sviluppo.",
           "15": "Ch4 e poi Cf5: il cavallo punta alle case g7 ed e7, vicino al re nero.",
-          "19": "g4! Anderssen scaccia la donna e apre altre linee, senza curarsi dei pedoni.",
+          "19": "g4! Anderssen scaccia il cavallo in h5 (la donna nera in g5 resta dov'è) e apre altre linee, senza curarsi dei pedoni.",
           "23": "h4-h5: i pedoni avanzano come arieti contro la donna nera.",
           "27": "Df3: la donna entra in gioco e minaccia Dxf4 e l'invasione sulle case chiare.",
           "33": "Cd5! Il cavallo si piazza al centro e minaccia Cc7 e Cf6; il Nero prende in b2, lontano dal re.",
@@ -1069,7 +1069,7 @@
               {
                 "uci": "h3f1",
                 "label": "Af1",
-                "why": "L'alfiere copre le case di fuga e non può essere preso: poi Td7 decide."
+                "why": "L'alfiere copre le case di fuga e non può essere preso gratis: ...Dxf1 è legale, ma dopo Db3+ il re nero resta intrappolato in mezzo alla scacchiera, con la donna tagliata fuori in f1, e l'attacco bianco resta decisivo. In partita Topalov rifiutò la cattura e Kasparov continuò con Td7."
               },
               {
                 "uci": "b2c1",
@@ -1204,17 +1204,22 @@
         ],
         "exercise": {
           "fen": "8/8/8/8/1k6/p7/5K2/7R w - - 0 1",
-          "question": "Il pedone nero a3 è passato e sostenuto dal re. Dove va la torre bianca?",
+          "question": "Il pedone nero a3 è passato e sostenuto dal re, ma il Bianco può vincere, non solo pattare. Qual è la mossa vincente?",
           "options": [
             {
               "uci": "h1a1",
               "label": "Ta1",
-              "why": "Davanti al pedone, sulla casa di promozione: lo blocca e lo cattura se avanza in a2."
+              "why": "Ta1 blocca il pedone sulla casa di promozione e tiene la patta, ma non vince: il re nero resta vicino a difenderlo e la torre resta inchiodata a guardarlo."
+            },
+            {
+              "uci": "h1b1",
+              "label": "Tb1+",
+              "why": "Tb1+! Lo scacco allontana il re dal pedone: 1...Ra4 2.Tb3 a2 3.Re2 a1=D 4.Ta3+ Rb4 5.Txa1 e la torre cattura la donna appena promossa. Se invece il re si allontana dal pedone, questo resta indifeso e cade."
             },
             {
               "uci": "h1h3",
               "label": "Th3",
-              "why": "Di lato attacca il pedone, ma il re nero lo difende e la torre resta inchiodata a guardarlo."
+              "why": "Di lato attacca il pedone, ma il re nero lo difende e la torre resta inchiodata a guardarlo: al massimo patta."
             },
             {
               "uci": "f2e2",
@@ -1222,8 +1227,8 @@
               "why": "Perdi un tempo: il pedone arriva in a2 e la torre deve tornare indietro in fretta."
             }
           ],
-          "correctUci": "h1a1",
-          "why": "Ta1! Torre davanti al passato avversario, sulla casa di promozione: il pedone è bloccato e la patta è sotto controllo."
+          "correctUci": "h1b1",
+          "why": "Tb1+! Non bloccare passivamente il pedone: lo scacco costringe il re nero ad allontanarsi dal suo pedone. Dopo 1...Ra4 2.Tb3 a2 3.Re2 a1=D 4.Ta3+ Rb4 5.Txa1 il Bianco resta con torre contro re e vince; se il re si allontana, il pedone indifeso cade."
         }
       },
       {

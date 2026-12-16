@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+eb51c91fca6e';
+var APP_VERSION = '1.0.0+58392b96b0e8';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -179,23 +179,34 @@ function prefixText(prefix) {
   return s;
 }
 
-function validatePrecacheResponse(url, response) {
+/* contentOnly: solo per la navigazione runtime, dove l'URL richiesto
+ * puo' essere '/' o con query mentre il contenuto da validare e'
+ * quello di './index.html' (marker app): il confronto URL esatto
+ * rifiuterebbe ogni navigazione legittima non su /index.html.
+ * Precache/verify/runtime-asset NON lo passano: redirect = rifiuto. */
+function validatePrecacheResponse(url, response, contentOnly) {
   function bad(why) {
     throw new Error('precache rifiutato ' + url + ': ' + why);
   }
   if (!response || !response.ok) bad('status ' +
     (response ? response.status : 'assente'));
   if (response.type === 'opaque') bad('risposta opaque');
-  if (!precacheUrlMatches(url, response)) {
+  if (!contentOnly && !precacheUrlMatches(url, response)) {
     bad('redirect a ' + response.url);
   }
+  /* Runtime repair Stockfish: fetch con ?sf-repair=... sullo stesso
+   * asset precache. L'estensione si giudica sul pathname, non sulla
+   * query (altrimenti .wasm?sf-repair cadeva nel ramo testuale e il
+   * NUL binario lo rifiutava); il confronto redirect sopra resta
+   * esatto, query inclusa. */
+  var path = url.split('?')[0];
   var ct = '';
   try {
     ct = (response.headers.get('content-type') || '').toLowerCase();
   } catch (e) {}
   var isHtmlCt = ct.indexOf('text/html') >= 0 ||
     ct.indexOf('application/xhtml+xml') >= 0;
-  if (/index\.html$/.test(url)) {
+  if (/index\.html$/.test(path)) {
     return response.clone().text().then(function (body) {
       if (body.indexOf('Scacchi Coach') < 0 &&
           body.indexOf('js/app.js') < 0) {
@@ -213,23 +224,23 @@ function validatePrecacheResponse(url, response) {
         /^<html[\s>]/i.test(trimmed)) {
       bad('body HTML per asset non-HTML');
     }
-    if (/\.png$/.test(url)) {
+    if (/\.png$/.test(path)) {
       var magic = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
       for (var i = 0; i < magic.length; i++) {
         if (prefix[i] !== magic[i]) bad('magic PNG assente');
       }
-    } else if (/\.wasm$/.test(url)) {
+    } else if (/\.wasm$/.test(path)) {
       if (!(prefix[0] === 0x00 && prefix[1] === 0x61 &&
             prefix[2] === 0x73 && prefix[3] === 0x6d)) {
         bad('magic WASM assente');
       }
-    } else if (/\.wasm\.b64\.txt$/.test(url)) {
+    } else if (/\.wasm\.b64\.txt$/.test(path)) {
       if (!/^[A-Za-z0-9+/=\s]+$/.test(trimmed)) {
         bad('wasm base64: charset invalido');
       }
-    } else if (/\.svg$/.test(url)) {
+    } else if (/\.svg$/.test(path)) {
       if (text.indexOf('<svg') < 0) bad('svg senza <svg');
-    } else if (/\.webmanifest$/.test(url)) {
+    } else if (/\.webmanifest$/.test(path)) {
       if (trimmed.charAt(0) !== '{') bad('manifest non JSON');
     } else if (text.indexOf('\u0000') >= 0) {
       /* js/css/txt veri non contengono NUL nel prefisso. */
@@ -249,6 +260,24 @@ function fetchValidatedPut(cache, url, cacheMode) {
   }).then(function (response) {
     return cache.put(url, response);
   });
+}
+
+/* Runtime (audit 2026-12-16 sera): quale entry precache corrisponde
+ * a questo URL same-origin? Confronto sul solo pathname: la query
+ * (?sf-repair= del repair Stockfish) non crea un asset diverso.
+ * null = non precaricato: il fetch handler NON lo mette in cache
+ * (vedi putInCache per la giustificazione). */
+function runtimePrecacheEntry(url) {
+  var lists = [PRECACHE, PRECACHE_OPTIONAL];
+  for (var i = 0; i < lists.length; i++) {
+    for (var j = 0; j < lists[i].length; j++) {
+      try {
+        if (new URL(lists[i][j], self.location.href).pathname ===
+            url.pathname) return lists[i][j];
+      } catch (e) {}
+    }
+  }
+  return null;
 }
 
 /* Presenza NON basta (vecchia generazione avvelenata con lo stesso
@@ -485,25 +514,59 @@ self.addEventListener('fetch', function (event) {
   }
 
   function putInCache(response, isNavigation) {
-    /* Metti in cache le risposte same-origin riuscite, così anche
-     * eventuali risorse non precaricate restano disponibili offline.
-     * Per le navigazioni solo HTML vero: una pagina di captive
-     * portal (o un errore) non deve avvelenare la copia offline.
-     * L'index di navigazione va anche sotto './index.html', la
-     * chiave che la navigazione cache-first cerca per prima
-     * (la richiesta può essere su '/' o su un percorso con query). */
-    if (response && response.ok && response.type === 'basic' &&
-        (isNavigation ? isHtml(response) : !isHtml(response))) {
-      var copy = response.clone();
-      var indexCopy = isNavigation ? response.clone() : null;
-      caches.open(CACHE).then(function (cache) {
-        var jobs = [cache.put(request, copy)];
-        if (indexCopy) jobs.push(cache.put('./index.html', indexCopy));
-        return Promise.all(jobs);
-      }).then(cacheWriteDone, cacheWriteDone);
-    } else {
+    /* Runtime cache VALIDATA come il precache (audit 2026-12-16
+     * sera): prima bastava same-origin ok non-HTML, quindi un
+     * portale/proxy con 200 e CT mentito (o body HTML con CT js)
+     * avvelenava in cache-first un asset mancante dal precache
+     * (cache svuotata, optional fallito, repair Stockfish) e ci
+     * restava per tutta la generazione. Ora:
+     * - asset in PRECACHE/PRECACHE_OPTIONAL: stessa
+     *   validatePrecacheResponse del precache (redirect, CT/sniff
+     *   HTML, magic PNG/WASM, charset b64, marker index), put sotto
+     *   la chiave canonica dell'entry, mai sotto l'URL con query
+     *   (?sf-repair= casuale accumulerebbe copie e il match
+     *   ignoreSearch potrebbe pescare quella sbagliata);
+     * - asset NON precaricati: mai cachati. Tutto cio' che serve
+     *   offline e' in precache; Maia modello/ORT e import
+     *   Chess.com/Lichess sono cross-origin (handler uscito prima,
+     *   Maia ha la sua cache maia3-*), precache-status.json lo
+     *   scrive solo verifyPrecache e una copia da rete (404 Pages
+     *   o portale) non deve mai sostituirlo. Cachare il resto era
+     *   solo superficie di avvelenamento/quota senza beneficio.
+     * - navigazione: contenuto validato come index (marker app,
+     *   contentOnly perche' l'URL puo' essere '/'), put su richiesta
+     *   e su './index.html', la chiave cercata per prima.
+     * La risposta viene comunque servita com'e': la validazione
+     * decide solo la cache, non blocca la pagina. */
+    if (!response || !response.ok || response.type !== 'basic' ||
+        (isNavigation ? !isHtml(response) : isHtml(response))) {
       cacheWriteDone();
+      return response;
     }
+    var entry = isNavigation ? './index.html'
+      : runtimePrecacheEntry(url);
+    if (!entry) { cacheWriteDone(); return response; }
+    var copy, indexCopy = null;
+    try {
+      copy = response.clone();
+      if (isNavigation) indexCopy = response.clone();
+    } catch (e) { cacheWriteDone(); return response; }
+    /* validate puo' lanciare in sincrono (CT HTML, redirect): wrap
+       come in cachedValid, altrimenti il throw sfugge al fetch.
+       Valida l'originale (clona lei per leggere il body, e il suo
+       response.url e' quello vero per il check redirect); in cache
+       va la copia presa sopra. */
+    Promise.resolve().then(function () {
+      return validatePrecacheResponse(
+        isNavigation ? entry : entry + url.search, response,
+        isNavigation);
+    }).then(function () {
+      return caches.open(CACHE);
+    }).then(function (cache) {
+      var jobs = [cache.put(isNavigation ? request : entry, copy)];
+      if (indexCopy) jobs.push(cache.put('./index.html', indexCopy));
+      return Promise.all(jobs);
+    }).then(cacheWriteDone, cacheWriteDone);
     return response;
   }
 
