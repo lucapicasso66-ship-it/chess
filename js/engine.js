@@ -1647,6 +1647,26 @@
       });
     }
     lines = lines.slice(0, want);
+    /* Incoerenza da iterazioni miste: la linea della bestmove puo'
+       essere dell'iterazione precedente (d19) mentre una linea
+       non-best ha gia' chiuso la successiva (d20) con punteggio
+       migliore di lines[0]. Lasciarla cosi' rompe l'invariante
+       secondBest <= best (altGap/onlyMove/pickWeakMove leggono
+       lines[1] come alternativa peggiore). Cap conservativo al
+       punteggio della prima linea: la bestmove scelta dal motore
+       implica che a parita' di iterazione l'alternativa non la
+       superava; altGap va a 0, niente onlyMove/brillante inventati.
+       Non e' un degrado (stessa semantica sera 16/12: il mismatch
+       di profondita' da solo non degrada) e lo slot MultiPV resta. */
+    if (lines.length > 1) {
+      var headKey = lineKey(lines[0]);
+      for (var li = 1; li < lines.length; li++) {
+        if (lineKey(lines[li]) > headKey) {
+          lines[li].cp = lines[0].cp;
+          lines[li].mate = lines[0].mate;
+        }
+      }
+    }
     lines.forEach(function (l, i) {
       l.multipv = i + 1;
       l.engine = 'stockfish';
@@ -2529,7 +2549,12 @@
       var fbDepth = level < 1100 ? 2 : (level >= 2000 ? 4 : 3);
       noteEngine('fallback', lastEngineErr || engineError('worker', 'Stockfish non disponibile'));
       try {
-        weak = fallbackAnalyzeSync(fen, { multipv: legalCount, depth: fbDepth });
+        /* movetime esplicito: senza, il default sincrono e' 1200 ms
+           di freeze UI. La selezione a fasce non richiede precisione
+           da analisi: 400 ms bastano a ordinare le candidate. */
+        weak = fallbackAnalyzeSync(fen, {
+          multipv: legalCount, depth: fbDepth, movetime: 400
+        });
       } catch (e) {
         return null;
       }
@@ -2553,9 +2578,11 @@
           if (!legalCount) return null;
           var level = clamp(Math.round(isNum(levelElo) ? levelElo : 1300),
                             600, 2800);
+          /* Deadline gia' scaduta: 400 ms sincroni, non 1000, o il
+             recupero dal timeout congela la UI un altro secondo. */
           var weak = fallbackAnalyzeSync(fen, {
             multipv: legalCount, depth: level < 1100 ? 2 : 3,
-            movetime: 1000
+            movetime: 400
           });
           return pickWeakMove(weak, fen, level, validStyle(style)) ||
                  weak.bestmove || null;

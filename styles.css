@@ -69,8 +69,8 @@ p{margin:.45rem 0}
 .chip{display:inline-block;border:1px solid var(--border);background:var(--card2);border-radius:999px;padding:.15rem .65rem;font-size:.84rem;margin:.12rem .15rem .12rem 0}
 .chip.good{border-color:var(--accent);color:var(--accent2)} .chip.bad{border-color:var(--danger);color:var(--danger)}
 .chip.warn{border-color:var(--warn);color:var(--warn)}
-label.field{display:block;margin:.8rem 0}
-label.field>span{display:block;font-weight:650;margin-bottom:.35rem}
+.field{display:block;margin:.8rem 0}
+.field>span{display:block;font-weight:650;margin-bottom:.35rem}
 select,input[type="text"],input[type="number"],textarea{width:100%;background:var(--card);border:1px solid var(--border);
   border-radius:12px;padding:.75rem .85rem;min-height:52px}
 textarea{min-height:110px;resize:vertical;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:16px}
@@ -124,6 +124,8 @@ input[type="range"]{width:100%;accent-color:var(--accent);height:44px}
 .arrows{position:absolute;inset:0;width:100%;height:100%;z-index:5;pointer-events:none}
 .evalbar{width:20px;border-radius:8px;overflow:hidden;border:1px solid var(--border);background:#222;position:relative;flex:0 0 auto}
 .evalbar .white-part{position:absolute;left:0;right:0;bottom:0;background:#f2f2ea;transition:height .5s}
+.evalbar.flipped .white-part{top:0;bottom:auto}
+.evalbar.flipped .eval-label{top:auto;bottom:6px;transform:translateX(-50%)}
 .evalbar .eval-label{position:absolute;left:50%;transform:translateX(-50%) rotate(180deg);writing-mode:vertical-rl;
   font-size:.68rem;font-weight:800;color:#888;z-index:2;top:6px;mix-blend-mode:difference}
 .player-row{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:6px 2px;min-height:34px}

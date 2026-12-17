@@ -71,6 +71,27 @@
    * record di ciascun tipo sono caduti in quel taglio (0 se nessuno). */
   var lastSaveInfo = null;
   var recoveredFlag = false; // true se l'ultimo load() ha trovato dati corrotti
+  /* Esito copia grezza in CORRUPT_KEY all'ultimo load(): true = copia
+   * integrale salvata (o già presente identica), false = corruzione
+   * rilevata ma copia integrale NON salvata, null = nessuna corruzione
+   * rilevata. La UI lo legge via corruptCopySaved(): senza, il banner
+   * prometteva una copia scaricabile anche quando la quota l'aveva
+   * impedita. */
+  var corruptCopyFlag = null;
+  /* Anti-conflitto multi-scheda: revisione (_savedAt sul blob, in
+   * fallback _heavy.savedAt dei blob leggeri vecchi) dell'ultimo blob
+   * che QUESTA istanza ha letto (load) o scritto con successo.
+   * null = mai letto/scritto (primo save senza load: si procede);
+   * 0 = load senza marcatore (vuoto/legacy/corrotto). In save(), se
+   * su disco c'è una revisione più nuova, un'altra scheda/PWA ha
+   * salvato dopo di noi: scrivere sopra cancellerebbe le sue
+   * partite/progressi con la nostra copia stantia, quindi si rifiuta
+   * (reason 'conflitto-altra-scheda') finché load/import/clear non
+   * riallineano. Blob su disco illeggibile o senza marcatore:
+   * controllo non determinabile, si procede come prima. */
+  var knownSavedAt = null;
+  var savedAtFloor = 0;     // max revisione vista/coniata: mint monotono
+  var lastMintedSavedAt = 0; // revisione dell'ultimo serialize*()
   var pendingTimer = null;
   var pendingState = null;
 
@@ -1574,8 +1595,82 @@
 
   /* ---------------- load / save ---------------- */
 
+  /* Revisione di un blob parsato: _savedAt (blob pieni e leggeri
+   * nuovi) o _heavy.savedAt (blob leggeri di versioni precedenti).
+   * null se assente/non valida: controllo non determinabile. */
+  function blobSavedAt(parsed) {
+    var best = 0;
+    var candidates = [parsed && parsed._savedAt,
+      parsed && parsed._heavy && parsed._heavy.savedAt];
+    candidates.forEach(function (v) {
+      if (typeof v === 'number' && isFinite(v) && v > best) best = v;
+    });
+    return best > 0 ? best : null;
+  }
+
+  /* Revisione del blob su disco: 0 se assente/vuoto, null se presente
+   * ma illeggibile o senza marcatore (legacy/corrotto). */
+  function diskSavedAt() {
+    var raw;
+    try { raw = storageGet(); } catch (e) { return null; }
+    if (raw === null || raw === undefined || raw === '') return 0;
+    var parsed;
+    try { parsed = JSON.parse(raw); } catch (e) { return null; }
+    if (!isPlainObject(parsed)) return null;
+    var rev = blobSavedAt(parsed);
+    if (rev !== null && rev > savedAtFloor) savedAtFloor = rev;
+    return rev;
+  }
+
+  /* true se un'altra scheda ha salvato dopo l'ultimo blob noto a
+   * questa istanza. Le scritture proprie aggiornano knownSavedAt
+   * (commitSavedAt), quindi save ravvicinati stessa scheda — anche
+   * nello stesso millisecondo — non danno mai falso positivo. */
+  function hasNewerDiskSavedAt() {
+    /* Legge il disco anche con knownSavedAt null (mai load): alza il
+     * floor, così la revisione coniata dal save che procede è comunque
+     * più nuova di quella su disco e l'altra scheda la rileva. */
+    var disk = diskSavedAt();
+    if (knownSavedAt === null) return false;
+    return disk !== null && disk > knownSavedAt;
+  }
+
+  /* Conia la revisione per il prossimo blob: monotona anche a parità
+   * di millisecondo o con orologio indietro/futuro (mai <= revisione
+   * nota, vista su disco o già coniata). reuseRev (solo hydrate
+   * senza cambiamenti) riusa la revisione nota: riscrivere il blob
+   * leggero identico a ogni avvio non deve invalidare l'altra
+   * scheda aperta. */
+  function mintSavedAt(reuseRev) {
+    if (typeof reuseRev === 'number' && isFinite(reuseRev) && reuseRev > 0) {
+      lastMintedSavedAt = reuseRev;
+      if (reuseRev > savedAtFloor) savedAtFloor = reuseRev;
+      return reuseRev;
+    }
+    var rev = Math.max(Date.now(), savedAtFloor + 1, (knownSavedAt || 0) + 1);
+    savedAtFloor = rev;
+    lastMintedSavedAt = rev;
+    return rev;
+  }
+
+  /* Da chiamare solo dopo uno storageSet del blob principale riuscito:
+   * la revisione coniata dall'ultimo serialize*() è ora quella nota. */
+  function commitSavedAt() {
+    if (lastMintedSavedAt > 0) knownSavedAt = lastMintedSavedAt;
+  }
+
+  function noteTabConflict(storage) {
+    lastError = new Error('Dati aggiornati in un’altra scheda: ' +
+      'salvataggio rifiutato per non sovrascriverli, ricarica la pagina.');
+    lastSaveInfo = Object.assign({ ok: false, trimmed: false },
+      noDropped(), { reason: 'conflitto-altra-scheda',
+        storage: storage || (idbMode === 'idb' ? 'indexeddb' : 'localstorage'),
+        at: Date.now() });
+  }
+
   function load() {
     recoveredFlag = false;
+    corruptCopyFlag = null;
     heavyExpectedInIdb = false;
     expectedHeavyCounts = null;
     expectedHeavySig = null;
@@ -1586,11 +1681,16 @@
     } catch (e) {
       lastError = e;
       recoveredFlag = true;
+      corruptCopyFlag = false; // nessun raw leggibile: nessuna copia salvata
+      knownSavedAt = 0;
       var d0 = defaultState();
       d0.recovered = true;
       return d0;
     }
-    if (raw === null || raw === undefined || raw === '') return defaultState();
+    if (raw === null || raw === undefined || raw === '') {
+      knownSavedAt = 0;
+      return defaultState();
+    }
     try {
       var parsed = JSON.parse(raw);
       if (!isPlainObject(parsed)) throw new Error('stato non valido');
@@ -1610,19 +1710,47 @@
         typeof parsed._heavy.sig === 'string' && parsed._heavy.sig)
         ? parsed._heavy.sig : null;
       legacyHeavyInLs = !heavyExpectedInIdb && !heavyIsEmpty(extractHeavy(state));
+      /* Revisione nota per l'anti-conflitto: marcatore del blob letto,
+       * 0 per i blob legacy senza marcatore. */
+      var rev = blobSavedAt(parsed);
+      knownSavedAt = rev || 0;
+      if (rev !== null && rev > savedAtFloor) savedAtFloor = rev;
       return state;
     } catch (e) {
       /* JSON corrotto o versione non supportata: default senza crash.
        * Il dato grezzo viene copiato in CORRUPT_KEY PRIMA che un save
        * possa sovrascrivere la chiave principale, così la UI può avvisare
-       * (state.recovered / store.recovered()) e il dato resta recuperabile. */
+       * (state.recovered / store.recovered()) e il dato resta recuperabile.
+       * L'esito va in corruptCopyFlag: se la copia fallisce (quota) la
+       * UI deve dirlo, non promettere un download inesistente. */
       lastError = e;
       recoveredFlag = true;
-      try {
-        if (typeof raw === 'string' && raw && storageGet(CORRUPT_KEY) !== raw) {
-          storageSet(raw.slice(0, MAX_IMPORT_CHARS), CORRUPT_KEY);
+      knownSavedAt = 0;
+      corruptCopyFlag = false;
+      if (typeof raw === 'string' && raw) {
+        var alreadySaved = false;
+        try { alreadySaved = storageGet(CORRUPT_KEY) === raw; } catch (e2) {}
+        if (alreadySaved) {
+          corruptCopyFlag = true;
+        } else {
+          try {
+            storageSet(raw.slice(0, MAX_IMPORT_CHARS), CORRUPT_KEY);
+            /* Oltre il cap la copia è troncata: non è integrale. */
+            corruptCopyFlag = raw.length <= MAX_IMPORT_CHARS;
+          } catch (e2) {
+            corruptCopyFlag = false;
+            /* Copia ridotta best-effort (solo raw grandi, tipico quota
+             * piena per duplicazione del blob): preserva almeno la
+             * testa dei dati per un recupero manuale. Il flag resta
+             * false: la copia integrale NON è stata salvata e la UI
+             * non deve presentarla come scaricabile/recuperabile. */
+            if (raw.length > 262144) {
+              try { storageSet(raw.slice(0, 262144), CORRUPT_KEY); }
+              catch (e3) { /* best effort: non bloccare l'avvio */ }
+            }
+          }
         }
-      } catch (e2) { /* backup best-effort: non bloccare l'avvio */ }
+      }
       var d = defaultState();
       d.recovered = true;
       return d;
@@ -1649,13 +1777,17 @@
      * per load/import. Lo stato in memoria non viene toccato. */
     var copy = sanitize(state);
     delete copy.recovered; // flag transitorio, non va persistito
+    /* Marcatore anti-conflitto anche nel blob pieno (fallback senza
+     * IndexedDB): campo extra, sanitize delle versioni vecchie lo
+     * ignora. */
+    copy._savedAt = mintSavedAt();
     return JSON.stringify(copy);
   }
 
   /* Versione leggera per localStorage quando i pesanti sono in
    * IndexedDB: collezioni svuotate + marcatore con conteggi, così un
    * load() sa che deve idratare e un backup grezzo resta leggibile. */
-  function serializeLight(state) {
+  function serializeLight(state, reuseRev) {
     /* Niente sanitize dei pesanti: con 500 partite/300 cache costava
      * ~200ms a ogni save sincrono, per poi buttare le collezioni.
      * Copia shallow con collezioni già vuote (sanitize valida solo i
@@ -1676,8 +1808,12 @@
     });
     var copy = sanitize(lightSrc);
     delete copy.recovered;
+    /* Stessa revisione in _savedAt e _heavy.savedAt: un'unica
+     * revisione per blob, leggibile anche dalle versioni vecchie. */
+    var rev = mintSavedAt(reuseRev);
+    copy._savedAt = rev;
     copy._heavy = { v: 1, where: 'indexeddb', counts: counts,
-      sig: heavyMarkerSignature(state), savedAt: Date.now() };
+      sig: heavyMarkerSignature(state), savedAt: rev };
     return JSON.stringify(copy);
   }
 
@@ -1727,6 +1863,16 @@
   function writeHeavyNow(state) {
     var adapter = getIdbAdapter();
     if (!adapter) return Promise.reject(new Error('IndexedDB non disponibile'));
+    /* La scrittura pesanti è async/debounced: se nel frattempo
+     * un'altra scheda ha salvato (revisione su disco più nuova della
+     * nota), il nostro payload è stantio e sovrascriverebbe le sue
+     * collezioni in IndexedDB. Rifiuta come il save sincrono. */
+    if (hasNewerDiskSavedAt()) {
+      var conflictErr = new Error('Dati aggiornati in un’altra scheda: ' +
+        'scrittura pesanti rifiutata per non sovrascriverli.');
+      conflictErr.conflictAltTab = true;
+      return Promise.reject(conflictErr);
+    }
     var heavy = sanitizeHeavy(extractHeavy(state));
     var payload = { v: 1, savedAt: Date.now(), counts: heavyCounts(heavy), data: heavy };
     var payloadSig = heavySignature(heavy);
@@ -1835,7 +1981,8 @@
       }).catch(function (e) {
         lastError = e;
         var info = Object.assign({ ok: false, trimmed: false }, noDropped(), {
-          reason: isQuotaError(e) ? 'quota-indexeddb' : 'indexeddb-error',
+          reason: (e && e.conflictAltTab) ? 'conflitto-altra-scheda'
+            : isQuotaError(e) ? 'quota-indexeddb' : 'indexeddb-error',
           storage: 'indexeddb', at: Date.now()
         });
         lastSaveInfo = info;
@@ -2060,9 +2207,25 @@
         lastHeavySig = heavySignature(state);
         /* Solo ora localStorage può alleggerirsi: i pesanti sono
          * verificati in IndexedDB. Se questa scrittura fallisce, il
-         * vecchio blob pieno resta e la prossima hydrate riunisce. */
-        try { storageSet(serializeLight(state)); } catch (e) { lastError = e; }
-        if (mergedLate) queueHeavyWrite(state, true);
+         * vecchio blob pieno resta e la prossima hydrate riunisce.
+         * Anti-conflitto: se un'altra scheda ha salvato durante
+         * hydrate (revisione su disco più nuova), non alleggerire
+         * sopra il suo blob né accodare i nostri pesanti stantii:
+         * il prossimo save verrà rifiutato e un reload riallinea.
+         * Senza migrazione/unione tardiva la riscrittura è identica
+         * a ciò che abbiamo letto: riusa la revisione nota, così
+         * aprire una seconda scheda non invalida la prima. */
+        if (hasNewerDiskSavedAt()) {
+          noteTabConflict('indexeddb');
+        } else {
+          var reuseRev = (!migrated && !mergedLate && knownSavedAt > 0)
+            ? knownSavedAt : null;
+          try {
+            storageSet(serializeLight(state, reuseRev));
+            commitSavedAt();
+          } catch (e) { lastError = e; }
+          if (mergedLate) queueHeavyWrite(state, true);
+        }
         markHeavyMismatch(mismatchInfo);
         migrationInfo = { mode: 'indexeddb', migrated: migrated,
           counts: heavyCounts(finalHeavy),
@@ -2106,6 +2269,14 @@
 
   var prunedExplorations = 0;
   function writeNow(state) {
+    /* Anti-conflitto multi-scheda PRIMA di qualsiasi mutazione
+     * (prune cache inclusa) o scrittura leggera/pesante: se un'altra
+     * scheda ha salvato dopo il nostro load/ultimo save, rifiuta e
+     * lascia disco e memoria intatti. */
+    if (hasNewerDiskSavedAt()) {
+      noteTabConflict();
+      return false;
+    }
     prunedExplorations = 0;
     /* Sfratto LRU cache oltre tetto, in entrambi i modi: allinea la
      * memoria e viene riportato in lastSaveInfo (mai silenzioso). */
@@ -2115,6 +2286,7 @@
        * solo se cambiati (impronta). Un errore pesanti arriva via
        * onHeavyError/lastSaveInfo, non come crash del save. */
       var lightSaved = function (trimmedQuota, droppedSeenReview) {
+        commitSavedAt(); // blob leggero scritto: revisione ora nota
         lastError = null;
         var sig = heavySignature(state);
         var heavyPending = sig !== lastHeavySig;
@@ -2150,6 +2322,9 @@
          * l'ultimo tentativo fallisce, seen/review in memoria
          * vengono ripristinati (niente perdita silenziosa). */
         try { storageRemove(CORRUPT_KEY); } catch (e0) {}
+        /* La copia grezza non c'è più: il flag non deve dire il
+         * contrario (null = nessuna corruzione rilevata, resta). */
+        if (corruptCopyFlag !== null) corruptCopyFlag = false;
         try {
           storageSet(serializeLight(state));
           return lightSaved(true, 0);
@@ -2236,6 +2411,7 @@
         }
       }
       storageSet(payload);
+      commitSavedAt();
       lastError = null;
       lastSaveInfo = Object.assign(
         { ok: true, trimmed: prunedCache > 0 }, noDropped(), {
@@ -2344,6 +2520,7 @@
               keepRecent(trimmed.friendGames, 'friendGames', a.friendGames);
           }
           storageSet(serialize(trimmed));
+          commitSavedAt();
           // Allinea la memoria a ciò che è davvero su disco.
           if (Array.isArray(state.games)) state.games = trimmed.games;
           if (Array.isArray(state.mistakes)) state.mistakes = trimmed.mistakes;
@@ -2450,6 +2627,11 @@
         }
       } catch (e) { /* sessionStorage negato: best effort */ }
       recoveredFlag = false;
+      corruptCopyFlag = null;
+      /* Reset esplicito: disco vuoto = revisione nota 0. Se un'altra
+       * scheda scrive dopo il clear, il prossimo save la rileva come
+       * più nuova e non la sovrascrive in silenzio. */
+      knownSavedAt = 0;
       lastSaveInfo = null;
       lastHeavySig = null;
       expectedHeavyCounts = null;
@@ -2596,6 +2778,12 @@
      * riscritto in IndexedDB e al reload hydrate riportava i vecchi
      * pesanti: restore parzialmente revertito in silenzio. */
     lastHeavySig = null;
+    /* Restore esplicito: allinea la revisione nota a quella su disco
+     * ora, così il save post-import sovrascrive il blob corrente ma
+     * un salvataggio di un'altra scheda DOPO l'import viene ancora
+     * rilevato come conflitto invece di essere cancellato. */
+    var diskRev = diskSavedAt();
+    knownSavedAt = diskRev === null ? 0 : diskRev;
     return state;
   }
 
@@ -2760,6 +2948,10 @@
     /* true se l'ultimo load() ha trovato dati corrotti (copia grezza in
      * CORRUPT_KEY): la UI può avvisare prima del primo save. */
     recovered: function () { return recoveredFlag; },
+    /* true = copia grezza integrale in CORRUPT_KEY, false = corruzione
+     * rilevata ma copia integrale non salvata, null = nessuna
+     * corruzione rilevata all'ultimo load(). */
+    corruptCopySaved: function () { return corruptCopyFlag; },
     /* Dati corrotti grezzi per export di recupero su richiesta
      * esplicita dell'utente; null se assenti. Mai loggarli. */
     getCorruptRaw: getCorruptRaw,
@@ -2767,7 +2959,11 @@
     sanitize: sanitize,
     isPersistent: function () { return !!backend; },
     // Solo per i test: inietta un backend compatibile con localStorage.
-    _setStorageForTests: function (fake) { backend = fake || null; },
+    _setStorageForTests: function (fake) {
+      backend = fake || null;
+      knownSavedAt = null;
+      corruptCopyFlag = null;
+    },
     /* Solo per i test: adapter IndexedDB finto {get,put,del} (o null
      * per simulare IndexedDB assente) e reset dello stato idbMode. */
     _setIdbAdapterForTests: function (adapter) {

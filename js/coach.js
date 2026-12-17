@@ -181,8 +181,29 @@
     var mateAfterForMover = isNum(input.mateAfter) && input.mateAfter !== 0 &&
       ((color === 'w' && input.mateAfter > 0) ||
        (color === 'b' && input.mateAfter < 0));
-    var wasMateMissed = !!input.wasMateMissed ||
-      (mateForMover && !mateAfterForMover && !isBestMove);
+    /* Matto DAVVERO dato dalla mossa giocata, anche se non e' la
+       bestmove del motore (due matti in 1: ne giochi uno, il motore
+       ne preferiva un altro) e mateAfter non e' riportato (la
+       posizione dopo e' terminale, cpAfter clampato a +-1500):
+       non e' un'occasione mancata. Prove, in ordine: mateAfter a
+       favore di chi muove; cpAfter a livello matto per chi muove
+       (>=1400: mateToCp vale 1490 per matto in 1, 1400 = matto
+       in 10); fenBefore+uci che e' scacco matto sulla scacchiera.
+       Sovrascrive anche un wasMateMissed dichiarato dal chiamante
+       con la stessa logica incompleta. Il vero mate-missed (matto
+       in 1 disponibile, giocata una mossa non matto con cpAfter
+       sotto soglia) resta marcato. */
+    var playedMate = mateAfterForMover;
+    if (!playedMate && isNum(input.cpAfter)) {
+      var cpAfterForMover = color === 'w' ? input.cpAfter : -input.cpAfter;
+      if (cpAfterForMover >= 1400) playedMate = true;
+    }
+    if (!playedMate && input.fenBefore && playedUciCls) {
+      var mateRes = applyUci(input.fenBefore, playedUciCls);
+      if (mateRes && mateRes.chess.isCheckmate()) playedMate = true;
+    }
+    var wasMateMissed = !playedMate && (!!input.wasMateMissed ||
+      (mateForMover && !mateAfterForMover && !isBestMove));
 
     var key;
     if (wpLoss === null) {

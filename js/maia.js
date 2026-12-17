@@ -620,6 +620,8 @@
       ? opts.timeoutMs : PREDICT_IDLE_MS;
     var gen = generation;
     var started = false; /* run() partito davvero (non solo in coda) */
+    var abandoned = false; /* watchdog in coda scattato: chiamante gia'
+                              sbloccato con errore, lavoro da saltare */
     var timer = null, rejectIdle = null, settled = false;
     function arm() {
       if (settled) return;
@@ -635,6 +637,13 @@
       if (typeof opts.onProgress === 'function') opts.onProgress(p);
     }
     function run() {
+      /* Scaduto in coda per watchdog: il chiamante ha gia' ricevuto
+         l'errore, eseguire ora predictRun sarebbe inferenza (e
+         onProgress) per nessuno, e ritarderebbe la coda sana.
+         Salta tutto: started resta false, quindi niente reset
+         differito da questo timeout (vedi sotto). */
+      if (abandoned) return Promise.reject(new Error(
+        'Maia: in attesa da troppo tempo (inferenza precedente bloccata)'));
       /* Generazione aggiornata all'avvio vero: se un reset differito
          e' scattato mentre eravamo in coda, il nostro eventuale
          timeout deve poter schedulare il suo reset. */
@@ -653,6 +662,7 @@
        coda devono comunque chiudersi con un errore, non restare
        pending in eterno. run() riarma il timer corto normale. */
     timer = setTimeout(function () {
+      abandoned = true; /* se run() non e' ancora partito, saltera' */
       if (rejectIdle) rejectIdle(new Error(
         'Maia: in attesa da troppo tempo (inferenza precedente bloccata)'));
     }, idleMs * 4);
@@ -672,11 +682,10 @@
          assesta mai, i watchdog in coda chiudono comunque i
          chiamanti con un errore (anti-blocco UI preservato). */
       /* Niente reset per un timeout da watchdog in coda (mai partito):
-         quando il suo lavoro parte davvero puo' creare una sessione
-         sana, e il reset differito la ucciderebbe a lavoro assestato
-         (doppio timeout: il reset del primo libera la strada, quello
-         del secondo in coda colpisce la sessione nuova). Se invece
-         il lavoro partito si appende, il suo timeout idle schedula. */
+         run() saltera' predictRun (flag abandoned), quindi questo
+         predict non crea sessioni e un suo reset differito potrebbe
+         solo uccidere quella sana del retry. Se invece il lavoro
+         partito si appende, il suo timeout idle schedula. */
       if (started &&
           e && /Maia: (nessuna risposta|in attesa)/.test(String(e.message||e)) &&
           gen === generation) {

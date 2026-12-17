@@ -556,7 +556,10 @@ function persistNow() {
   warnNotPersistent();
   if (now() - lastSaveErrorToast > 10000) {
     var droppedCache = info ? (info.droppedCache || info.droppedAnalysisCaches || 0) : 0;
-    if (info && info.trimmed && info.ok &&
+    if (info && info.reason === 'conflitto-altra-scheda') {
+      lastSaveErrorToast = now();
+      toast('Dati aggiornati in un\'altra scheda: ricarica la pagina per non perdere le modifiche.', 8000);
+    } else if (info && info.trimmed && info.ok &&
         ((info.droppedGames || 0) > 0 || (info.droppedMistakes || 0) > 0 ||
          (info.droppedStudies || 0) > 0 || (info.droppedPuzzles || 0) > 0 ||
          (info.droppedFriend || 0) > 0 || droppedCache > 0 ||
@@ -603,8 +606,10 @@ function flushSave(force) {
     persistNow();
   }
   try {
-    if (CC.store && CC.store.flushHeavy) CC.store.flushHeavy();
+    if (CC.store && CC.store.flushHeavy)
+      return Promise.resolve(CC.store.flushHeavy()).catch(function () {});
   } catch (e) {}
+  return Promise.resolve();
 }
 function settings() { return state.settings || (state.settings = fallbackDefault().settings); }
 function boardThemeName() {
@@ -726,6 +731,27 @@ function autoscrollList(el, wasNearBottom) {
   if (el && wasNearBottom) el.scrollTop = el.scrollHeight;
 }
 var modalOnClose = null, modalPrevFocus = null, modalFocusStack = [];
+var modalScrollLockDepth = 0, modalPrevBodyOverflow = null;
+function lockModalScroll() {
+  if (modalScrollLockDepth > 0) { modalScrollLockDepth++; return; }
+  modalScrollLockDepth = 1;
+  try {
+    if (document.body) {
+      modalPrevBodyOverflow = document.body.style.overflow || '';
+      document.body.style.overflow = 'hidden';
+    }
+  } catch (e) {}
+}
+function unlockModalScroll(force) {
+  if (force) modalScrollLockDepth = 0;
+  else if (modalScrollLockDepth > 0) modalScrollLockDepth--;
+  if (modalScrollLockDepth > 0) return;
+  try {
+    if (document.body && modalPrevBodyOverflow != null)
+      document.body.style.overflow = modalPrevBodyOverflow;
+  } catch (e) {}
+  modalPrevBodyOverflow = null;
+}
 function modalTrapKeydown(e) {
   var root = $('#modal-root');
   var box = root && root.querySelector ? root.querySelector('.modal') : null;
@@ -757,6 +783,7 @@ function modal(html, onClose) {
   modalFocusStack.push(active || null);
   modalPrevFocus = active || null;
   modalOnClose = onClose || null;
+  if (!(root && root.firstChild) && modalScrollLockDepth === 0) lockModalScroll(); /* sostituzione: lock gia' attivo, niente doppio conteggio */
   document.addEventListener('keydown', modalTrapKeydown, true);
   root.innerHTML = '<div class="modal-back"><div class="modal" role="dialog" aria-modal="true">' + html + '</div></div>';
   var back = root.firstChild, box = back.querySelector('.modal');
@@ -775,8 +802,9 @@ function closeModal() {
   var r = $('#modal-root'), h = modalOnClose;
   var wasOpen = !!(r && r.firstChild) || modalFocusStack.length > 0;
   modalOnClose = null;
-  if (!wasOpen) { if (h) h(); return; } /* nessuna modale: niente furto di focus */
+  if (!wasOpen) { unlockModalScroll(true); if (h) h(); return; } /* nessuna modale: niente furto di focus */
   if (r) r.innerHTML = '';
+  unlockModalScroll(); /* ultima modale chiusa: scroll ripristinato */
   document.removeEventListener('keydown', modalTrapKeydown, true);
   /* Ripristina l’ultimo focus ancora connesso dello stack; elementi
      disconnessi (board ridisegnata) si saltano, con fallback alla
@@ -1109,10 +1137,26 @@ function createServiceWorkerUpdateManager(deps) {
     if (reloading) return false;
     reloading = true;
     storageRemove(localStore, PENDING_KEY);
-    try { flushFn(); } catch (e) {}
+    /* save PRIMA del flush: save(true) riaccoda i pesanti (800 ms),
+       il flush subito dopo li forza: l'ultimo persist e' su disco
+       prima del reload. Se flushFn non ritorna una Promise (test/
+       vecchi caller) il comportamento resta sincrono come prima. */
     try { saveFn(true); } catch (e) {}
+    var flushed = null;
+    try { flushed = flushFn(); } catch (e) {}
     setStatus('reloading', 'Aggiornamento applicato: ricarico l’app…');
-    reloadFn();
+    if (flushed && typeof flushed.then === 'function') {
+      var done = false;
+      var goReload = function () { if (!done) { done = true; reloadFn(); } };
+      var timer = setTimeoutFn(goReload, 2500); /* mai bloccati sul flush */
+      Promise.resolve(flushed).then(function () {
+        if (timer) clearTimeoutFn(timer);
+        goReload();
+      }, function () {
+        if (timer) clearTimeoutFn(timer);
+        goReload();
+      });
+    } else reloadFn();
     return true;
   }
   function applyWaiting(manual) {
@@ -1139,8 +1183,8 @@ function createServiceWorkerUpdateManager(deps) {
     storageSet(sessionStore, RELOAD_GUARD_KEY, nowFn());
     storageRemove(localStore, PENDING_KEY);
     setStatus('applying', 'Applico l’aggiornamento…');
-    try { flushFn(); } catch (e) {}
     try { saveFn(true); } catch (e) {}
+    try { flushFn(); } catch (e) {}
     try { waitingWorker.postMessage({ type: 'SKIP_WAITING' }); }
     catch (e) {
       applying = false;
@@ -1807,6 +1851,7 @@ function pvSanList(fen, pv, max) {
   return out;
 }
 function evalText(cp, mate) {
+  if (mate === 0) return 'Matto'; /* lato mattato non deducibile da mate=0 */
   if (mate != null) return (mate > 0 ? 'Matto in ' : 'Matto subito in ') + Math.abs(mate) + (mate > 0 ? ' per il Bianco' : ' per il Nero');
   if (cp == null) return '';
   return (cp >= 0 ? '+' : '−') + Math.abs(cp / 100).toFixed(2).replace('.', ',') + ' (Bianco)';
@@ -1823,19 +1868,26 @@ function glyphFor(color, type) {
   return GLYPH[color + type] || '?';
 }
 var PIECE_IT = { k: 'Re', q: 'Donna', r: 'Torre', b: 'Alfiere', n: 'Cavallo', p: 'Pedone' };
+function pieceLabelIt(piece) {
+  if (!piece) return 'vuota';
+  var fem = piece.type === 'q' || piece.type === 'r'; /* Donna/Torre femminili */
+  return PIECE_IT[piece.type] + ' ' + (piece.color === 'w'
+    ? (fem ? 'bianca' : 'bianco') : (fem ? 'nera' : 'nero'));
+}
 function Board(container, opts) {
   opts = opts || {};
   this.el = container;
   this.chess = opts.chess || newChess(opts.fen);
   this.orientation = opts.orientation || 'w';
   this.interactive = opts.interactive === undefined ? true : opts.interactive; /* bool o funzione(): NON collassare a true */
+  this.staticNonInteractive = opts.interactive === false; /* solo false statico: funzione che torna false resta navigabile */
   this.movableColor = opts.movableColor || null;     /* 'w'|'b'|null=turno */
   this.onMove = opts.onMove || function () { return true; }; /* async(from,to,promo)->bool: true se applicata dall'esterno */
   this.arrows = []; this.selected = null; this.lastMove = opts.lastMove || null; this.hintSquare = null;
   this.drag = null; this.destroyed = false;
   this.focusSq = this.orientation === 'w' ? 'e2' : 'e7';
   container.innerHTML = '<div class="board theme-' + esc(boardThemeName()) + ' pieces-' + esc(pieceSetName()) + '"><div class="squares"></div>' +
-    '<svg class="arrows" viewBox="0 0 8 8" preserveAspectRatio="none"><defs>' +
+    '<svg class="arrows" aria-hidden="true" viewBox="0 0 8 8" preserveAspectRatio="none"><defs>' +
     '<marker id="ah-' + uid() + '" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="3.2" markerHeight="3.2" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker>' +
     '</defs><g class="arrow-layer"></g></svg></div>';
   this.boardEl = container.querySelector('.board');
@@ -1883,6 +1935,22 @@ Board.prototype.render = function () {
   } catch (e) {}
   var hadFocus = this.squaresEl.contains(document.activeElement);
   var boardInteractive = this.isInteractive();
+  if (this.staticNonInteractive) {
+    var piecesW = [], piecesB = [];
+    for (var pr = 8; pr >= 1; pr--) for (var pf = 0; pf < 8; pf++) {
+      var psq = 'abcdefgh'[pf] + pr, pp = this.chess.get(psq);
+      if (pp) (pp.color === 'w' ? piecesW : piecesB)
+        .push(pieceLabelIt(pp) + ' ' + psq);
+    }
+    this.boardEl.setAttribute('role', 'img');
+    this.boardEl.setAttribute('aria-label', 'Scacchiera, turno del ' +
+      (this.chess.turn() === 'w' ? 'Bianco' : 'Nero') + '. Bianco: ' +
+      (piecesW.join(', ') || 'nessun pezzo') + '. Nero: ' +
+      (piecesB.join(', ') || 'nessun pezzo') + '.');
+  } else {
+    this.boardEl.removeAttribute('role');
+    this.boardEl.removeAttribute('aria-label');
+  }
   var html = '';
   for (var ri = 0; ri < 8; ri++) for (var fi = 0; fi < 8; fi++) {
     var sq = files[fi] + ranks[ri];
@@ -1893,16 +1961,21 @@ Board.prototype.render = function () {
     if (this.selected === sq) cls += ' selected';
     if (checkSq === sq) cls += ' check';
     if (this.hintSquare === sq) cls += ' hint-from';
-    html += '<div class="' + cls + '" data-sq="' + sq + '"' +
-      (boardInteractive ? ' role="button"' : '') +
-      ' tabindex="' + (boardInteractive && sq === this.focusSq ? '0' : '-1') +
-      '" aria-label="' + sq + (piece ? ' ' + PIECE_IT[piece.type] + (piece.color === 'w' ? ' bianco' : ' nero') : ' vuota') +
-      (this.selected === sq ? ', selezionata' : '') + '">';
+    if (this.staticNonInteractive) {
+      html += '<div class="' + cls + '" data-sq="' + sq + '" aria-hidden="true">';
+    } else {
+      html += '<div class="' + cls + '" data-sq="' + sq + '" role="button"' +
+        ' tabindex="' + (boardInteractive && sq === this.focusSq ? '0' : '-1') +
+        '" aria-pressed="' + (this.selected === sq ? 'true' : 'false') +
+        '" aria-label="' + sq + ' ' + pieceLabelIt(piece) +
+        (this.selected === sq ? ', selezionata' : '') +
+        (legalMap[sq] ? (legalMap[sq].captured ? ', cattura possibile' : ', mossa legale') : '') + '">';
+    }
     if (settings().coords) {
       if (fi === 0) html += '<span class="coord rank" aria-hidden="true">' + sq[1] + '</span>';
       if (ri === 7) html += '<span class="coord file" aria-hidden="true">' + sq[0] + '</span>';
     }
-    if (legalMap[sq]) html += legalMap[sq].captured ? '<span class="ring"></span>' : '<span class="dot"></span>';
+    if (legalMap[sq]) html += legalMap[sq].captured ? '<span class="ring" aria-hidden="true"></span>' : '<span class="dot" aria-hidden="true"></span>';
     if (piece) html += '<span class="piece ' + piece.color + (this.drag && this.drag.from === sq && this.drag.moved ? ' drag-src' : '') + '" aria-hidden="true">' + glyphFor(piece.color, piece.type) + '</span>';
     html += '</div>';
   }
@@ -2130,8 +2203,21 @@ function themeDesc(key) {
 
 function recoveredBannerHtml() {
   if (!storeRecovered) return '';
-  var hasRaw = false;
+  var hasRaw = false, copySaved = null;
   try { hasRaw = !!(CC.store && CC.store.CORRUPT_KEY && localStorage.getItem(CC.store.CORRUPT_KEY)); } catch (e) {}
+  try {
+    if (CC.store && CC.store.corruptCopySaved != null)
+      copySaved = typeof CC.store.corruptCopySaved === 'function'
+        ? CC.store.corruptCopySaved() : CC.store.corruptCopySaved;
+  } catch (e) { copySaved = null; }
+  if (copySaved === false) {
+    return '<div class="feedback bad"><div class="fb-title">⚠ Dati salvati non leggibili</div>' +
+      'All’avvio i dati su questo dispositivo erano corrotti o di una versione non supportata e ' +
+      'l’app è ripartita da zero. Attenzione: la copia grezza dei dati precedenti NON è stata salvata, ' +
+      'quindi non posso fartela scaricare e quei dati potrebbero non essere recuperabili. ' +
+      'Esporta subito un backup dei dati attuali da Progressi.' +
+      '</div>';
+  }
   return '<div class="feedback bad"><div class="fb-title">⚠ Dati salvati non leggibili</div>' +
     'All’avvio i dati su questo dispositivo erano corrotti o di una versione non supportata: ' +
     'l’app è ripartita da zero senza cancellare la copia grezza.' +
@@ -4131,7 +4217,7 @@ function screenAmico(view, arg) {
     '<div class="card"><h3 style="margin-top:0">Nuova partita</h3>' +
     '<label class="field"><span>Il tuo nome</span>' +
     '<input type="text" id="amico-name" maxlength="24" placeholder="Io" autocomplete="name"></label>' +
-    '<label class="field"><span>Giochi col</span></label><div class="seg" id="amico-color">' +
+    '<div class="field"><span>Giochi col</span></div><div class="seg" id="amico-color" role="group" aria-label="Colore partita con amico">' +
     '<button type="button" data-v="w" class="on">♔ Bianco</button>' +
     '<button type="button" data-v="random">Casuale</button>' +
     '<button type="button" data-v="b">♚ Nero</button></div>' +
@@ -5007,7 +5093,7 @@ function screenImporta(view) {
     '<input type="text" id="imp-cc" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="es. hikaru" value="' + esc(names.chesscom) + '"></label>' +
     '<label class="field"><span>Username Lichess</span>' +
     '<input type="text" id="imp-li" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="es. DrNykterstein" value="' + esc(names.lichess) + '"></label>' +
-    '<label class="field"><span>Quante partite recenti</span></label><div class="seg" id="imp-n">' +
+    '<div class="field"><span>Quante partite recenti</span></div><div class="seg" id="imp-n" role="group" aria-label="Quante partite recenti importare">' +
     [10, 25, 50].map(function (n) { return '<button type="button" data-v="' + n + '"' + (n === 25 ? ' class="on"' : '') + '>' + n + '</button>'; }).join('') +
     '</div><button class="btn primary block" id="imp-go">⬇ Scarica partite</button>' +
     '<div id="imp-status" style="margin-top:10px"></div></div>' +
@@ -5273,7 +5359,7 @@ function screenLive(view, arg) {
   var connTimeoutTimer = null, peerTimeoutTimer = null;
   var reconnectAttempts = 0, connectAttempts = 0, joinAttempts = 0, roomFull = false;
   var lastStateSentAt = 0, lastSyncCheckAt = 0, lastOppMoveText = '';
-  var chatMsgTimes = [], ctrlMsgTimes = [];
+  var chatMsgTimes = [], ctrlMsgTimes = [], critMsgTimes = [], pingMsgTimes = [], pongMsgTimes = [];
   /* --- trasporto relay ntfy (fallback) --- */
   var relayES = null, relayCode = '', lastRelaySeenAt = 0, relayEverSeen = false;
   var relayErrors = 0, relayHelloTimer = null, relayPingTimer = null;
@@ -5294,17 +5380,35 @@ function screenLive(view, arg) {
     return (h >>> 0).toString(36) + ':' + list.length;
   }
   function myHash() { return hashMoves(movesUci()); }
-  /* Rate limit separati: chat e controlli hanno il loro bucket;
-     i messaggi critici (move/ack/state/sync/ping/pong/hello) non
-     passano mai di qui, quindi non vengono mai scartati. */
+  /* Rate limit separati per bucket. Anche i critici hanno un tetto
+     anti-flood generoso per la partita normale: state/hello/
+     sync-request max 5 in 5 s (sync iniziale e riconnessioni ci
+     stanno), ping/pong coalescati a 1/s (heartbeat legittimo 5 s).
+     Move/ack non passano di qui: mosse legittime ~1/s max. */
   function rateOk(bucketName) {
     var n = now();
-    var bucket = bucketName === 'chat' ? chatMsgTimes : ctrlMsgTimes;
-    bucket = bucket.filter(function (t) { return n - t < 5000; });
-    if (bucketName === 'chat') chatMsgTimes = bucket; else ctrlMsgTimes = bucket;
-    if (bucket.length >= (bucketName === 'chat' ? 20 : 30)) return false;
+    var conf = {
+      chat: { list: chatMsgTimes, windowMs: 5000, max: 20 },
+      ctrl: { list: ctrlMsgTimes, windowMs: 5000, max: 30 },
+      crit: { list: critMsgTimes, windowMs: 5000, max: 5 },
+      ping: { list: pingMsgTimes, windowMs: 1000, max: 1 },
+      pong: { list: pongMsgTimes, windowMs: 1000, max: 1 }
+    }[bucketName] || { list: ctrlMsgTimes, windowMs: 5000, max: 30 };
+    var bucket = conf.list.filter(function (t) { return n - t < conf.windowMs; });
+    if (bucketName === 'chat') chatMsgTimes = bucket;
+    else if (bucketName === 'crit') critMsgTimes = bucket;
+    else if (bucketName === 'ping') pingMsgTimes = bucket;
+    else if (bucketName === 'pong') pongMsgTimes = bucket;
+    else ctrlMsgTimes = bucket;
+    if (bucket.length >= conf.max) return false;
     bucket.push(n);
     return true;
+  }
+  /* Cap dimensione: uno state legittimo (600 mosse) sta in ~5 KB;
+     oltre 16 KB serializzati e' flood/corruzione, si scarta. */
+  function liveMsgTooBig(m) {
+    try { return JSON.stringify(m).length > 16384; }
+    catch (e) { return true; }
   }
   function webrtcAlive() { return !!(conn && conn.open); }
   /* Relay vivo = abbiamo ricevuto qualcosa dall'avversario via ntfy
@@ -5424,6 +5528,7 @@ function screenLive(view, arg) {
   }
   function onRelayData(m) {
     if (!m || typeof m !== 'object' || Array.isArray(m)) return;
+    if (liveMsgTooBig(m)) return;
     if (m.srcId && m.srcId === myGuestId) return; /* eco proprio */
     if (seenMid(m.mid)) return; /* già arrivato via WebRTC */
     if (isHost) {
@@ -5442,6 +5547,7 @@ function screenLive(view, arg) {
     onData(m, null, 'relay');
   }
   function acceptRelayHello(m) {
+    if (!rateOk('crit')) return; /* hello relay: stesso tetto anti-flood */
     var guestId = m.guestId ? String(m.guestId).slice(0, 64) : '';
     if (!guestId) return;
     var sameGuest = oppGuestId && guestId === oppGuestId;
@@ -5883,7 +5989,7 @@ function screenLive(view, arg) {
         ? '<div class="feedback bad"><div class="fb-title">Live non disponibile</div>PeerJS non è caricato e manca anche il canale di riserva. Usa la modalità <strong>Con un amico (link)</strong>: funziona ovunque, anche offline a turni.</div>'
         : '<div class="card"><label class="field"><span>Il tuo nome</span>' +
           '<input type="text" id="live-name" maxlength="24" value="' + esc(myName) + '"></label>' +
-          '<label class="field"><span>Colore (se crei tu la stanza)</span></label><div class="seg" id="live-color">' +
+          '<div class="field"><span>Colore (se crei tu la stanza)</span></div><div class="seg" id="live-color" role="group" aria-label="Colore stanza live">' +
           '<button type="button" data-v="w" class="' + (lobbyHostColor === 'w' ? 'on' : '') + '">♔ Bianco</button><button type="button" data-v="b" class="' + (lobbyHostColor === 'b' ? 'on' : '') + '">♚ Nero</button></div>' +
           '<button class="btn primary block" id="live-create">Crea stanza</button></div>' +
           '<div class="card"><label class="field"><span>Codice stanza dell’amico</span>' +
@@ -5987,6 +6093,15 @@ function screenLive(view, arg) {
     var prevChatScroll = prevChatEl ? prevChatEl.scrollTop : 0;
     var prevChatInput = $('#live-chat-in', root);
     var prevChatText = prevChatInput ? prevChatInput.value : '';
+    var prevChatFocused = !!(prevChatInput &&
+      document.activeElement === prevChatInput);
+    var prevChatSelStart = null, prevChatSelEnd = null;
+    if (prevChatFocused) {
+      try {
+        prevChatSelStart = prevChatInput.selectionStart;
+        prevChatSelEnd = prevChatInput.selectionEnd;
+      } catch (e) {}
+    }
     var turnTxt = over ? esc(resultText || 'Partita finita')
       : !oppGuestId ? 'In attesa che l’amico entri in stanza…'
       : chess.turn() === myColor ? 'Tocca a te' : 'Tocca a ' + esc(oppName) + '…';
@@ -6077,7 +6192,20 @@ function screenLive(view, arg) {
     }
     var cl = $('#live-chat', root);
     if (cl) { if (chatWasNear2) autoscrollList(cl, true); else cl.scrollTop = prevChatScroll; }
-    var chatIn = $('#live-chat-in', root); if (chatIn && prevChatText) chatIn.value = prevChatText;
+    var chatIn = $('#live-chat-in', root);
+    if (chatIn && prevChatText) chatIn.value = prevChatText;
+    if (chatIn && prevChatFocused) {
+      try { chatIn.focus({ preventScroll: true }); }
+      catch (e) { try { chatIn.focus(); } catch (e2) {} }
+      if (prevChatSelStart != null) {
+        try {
+          chatIn.setSelectionRange(
+            Math.min(prevChatSelStart, chatIn.value.length),
+            Math.min(prevChatSelEnd == null ? prevChatSelStart : prevChatSelEnd,
+              chatIn.value.length));
+        } catch (e) {}
+      }
+    }
     $('#live-share', root).onclick = function () {
       var link = location.href.split('#')[0] + '#live=' + code;
       shareText('Partita live Scacchi Coach',
@@ -6281,16 +6409,24 @@ function screenLive(view, arg) {
   }
   function onData(m, c, via) {
     if (!m || typeof m !== 'object' || Array.isArray(m)) return;
+    if (liveMsgTooBig(m)) return;
     /* Sorgente verificata: solo la connessione corrente parla;
        un candidato host può solo presentarsi con hello. Il relay
        (c===null, via==='relay') è già filtrato in onRelayData. */
     if (via !== 'relay' && c !== conn) {
-      if (isHost && m.t === 'hello' && candidates.indexOf(c) >= 0) acceptCandidate(c, m);
+      if (isHost && m.t === 'hello' && candidates.indexOf(c) >= 0 &&
+          rateOk('crit')) acceptCandidate(c, m);
       return;
     }
     /* Dedupe doppio canale: stesso mid già processato via relay.
        (Il relay deduplica a sua volta in onRelayData.) */
     if (via !== 'relay' && seenMid(m.mid)) return;
+    /* Anti-flood anche sui critici, prima di toccare lastSeenAt/
+       connState: un flood non deve tenere viva la connessione. */
+    if ((m.t === 'state' || m.t === 'hello' || m.t === 'sync-request' ||
+        m.t === 'sync') && !rateOk('crit')) return;
+    if (m.t === 'ping' && !rateOk('ping')) return;
+    if (m.t === 'pong' && !rateOk('pong')) return;
     lastSeenAt = now();
     if (connState !== 'connected') { connState = 'connected'; everConnected = true; }
     var oppColor = myColor === 'w' ? 'b' : 'w';
@@ -6643,9 +6779,9 @@ function maiaCardHtml(sel) {
     '<label class="field"><span>Livello Maia: <strong id="g-maia-label">' + sel.maiaElo + '</strong> ' +
     '<span class="muted small">(umano stimato, 600–2600)</span></span>' +
     '<input type="range" id="g-maia-elo" min="600" max="2600" step="100" value="' + sel.maiaElo + '"></label>' +
-    '<label class="field"><span>Colore</span></label><div class="seg" id="g-maia-color">' +
+    '<div class="field"><span>Colore</span></div><div class="seg" id="g-maia-color" role="group" aria-label="Colore contro Maia">' +
     '<button type="button" data-v="w" class="on">♔ Bianco</button><button type="button" data-v="random">Casuale</button><button type="button" data-v="b">♚ Nero</button></div>' +
-    '<label class="field"><span>Modalità</span></label><div class="seg" id="g-maia-mode">' +
+    '<div class="field"><span>Modalità</span></div><div class="seg" id="g-maia-mode" role="group" aria-label="Modalità contro Maia">' +
     '<button type="button" data-v="allenamento" class="on">Allenamento con aiuti</button>' +
     '<button type="button" data-v="seria">Seria, senza aiuti</button></div>' +
     '<p class="muted small" id="g-maia-desc">Allenamento: consigli, anti-blunder, probabilità delle mosse umane ' +
@@ -6791,14 +6927,14 @@ function screenGioca(view, arg) {
     ((CC.engine && CC.engine.bestMoveFull) ? '' :
       '<p class="muted small">Nota: in questa build la piena forza dedicata non è ancora disponibile: ' +
       'userò un’analisi lunga senza indebolimento a livello.</p>') +
-    '<label class="field"><span>Tempo di calcolo a mossa</span></label><div class="seg" id="g-max-ms">' +
+    '<div class="field"><span>Tempo di calcolo a mossa</span></div><div class="seg" id="g-max-ms" role="group" aria-label="Tempo di calcolo Stockfish Max">' +
     ENGINE_MAX_OPTIONS.map(function (ms) {
       return '<button type="button" data-v="' + ms + '" aria-pressed="' + (sel.maxMs === ms) + '" class="' +
         (sel.maxMs === ms ? 'on' : '') + '">' + (ms / 1000) + ' s</button>';
     }).join('') + '</div>' +
-    '<label class="field"><span>Colore</span></label><div class="seg" id="g-max-color">' +
+    '<div class="field"><span>Colore</span></div><div class="seg" id="g-max-color" role="group" aria-label="Colore contro Stockfish Max">' +
     '<button type="button" data-v="w" class="on">♔ Bianco</button><button type="button" data-v="random">Casuale</button><button type="button" data-v="b">♚ Nero</button></div>' +
-    '<label class="field"><span>Modalità</span></label><div class="seg" id="g-max-mode">' +
+    '<div class="field"><span>Modalità</span></div><div class="seg" id="g-max-mode" role="group" aria-label="Modalità contro Stockfish Max">' +
     '<button type="button" data-v="seria" class="on">Seria, senza aiuti</button>' +
     '<button type="button" data-v="allenamento">Allenamento con aiuti</button></div>' +
     '<p class="muted small" id="g-max-desc">Seria: nessun consiglio, nessuna valutazione fino alla fine. ' +
@@ -6808,13 +6944,13 @@ function screenGioca(view, arg) {
     botLadderHtml() +
     '<div class="card"><h3 style="margin-top:0">♟ Livello libero</h3>' +
     '<p class="muted">Scegli colore, livello dell’avversario, tempo e modalità.</p>' +
-    '<label class="field"><span>Colore</span></label><div class="seg" id="g-color">' +
+    '<div class="field"><span>Colore</span></div><div class="seg" id="g-color" role="group" aria-label="Colore livello libero">' +
     '<button type="button" data-v="w" class="on">♔ Bianco</button><button type="button" data-v="random">Casuale</button><button type="button" data-v="b">♚ Nero</button></div>' +
     '<label class="field"><span>Livello avversario: <strong id="g-level-label">' + sel.level + '</strong> <span class="muted small">(stima interna)</span></span>' +
     '<input type="range" id="g-level" min="600" max="2800" step="100" value="' + sel.level + '"></label>' +
-    '<label class="field"><span>Tempo</span></label><div class="seg" id="g-tc">' +
+    '<div class="field"><span>Tempo</span></div><div class="seg" id="g-tc" role="group" aria-label="Tempo livello libero">' +
     ['nessuno', '10+5', '5+3', '3+2'].map(function (t) { return '<button type="button" data-v="' + t + '"' + (t === 'nessuno' ? ' class="on"' : '') + '>' + (t === 'nessuno' ? 'Nessuno' : t) + '</button>'; }).join('') + '</div>' +
-    '<label class="field"><span>Modalità</span></label><div class="seg" id="g-mode">' +
+    '<div class="field"><span>Modalità</span></div><div class="seg" id="g-mode" role="group" aria-label="Modalità livello libero">' +
     '<button type="button" data-v="allenamento" class="on">Allenamento</button><button type="button" data-v="seria">Partita seria</button></div>' +
     '<p class="muted small" id="g-mode-desc">Consigli progressivi, barra di valutazione e avviso anti-blunder attivi. Puoi annullare le mosse.</p>' +
     '<button class="btn primary block" id="g-start" style="margin-top:12px">Inizia partita</button></div>';
@@ -6981,7 +7117,7 @@ function renderGame(view, game) {
   view.innerHTML =
     '<div class="player-row"><span class="player-name" id="opp-name"></span><span class="clock" id="clock-opp">∞</span></div>' +
     '<div class="board-wrap"><div class="board-shell">' +
-    (training ? '<div class="evalbar" id="evalbar" title="Valutazione"><div class="white-part" style="height:50%"></div><span class="eval-label" id="eval-label">…</span></div>' : '') +
+    (training ? '<div class="evalbar' + (orientation === 'b' ? ' flipped' : '') + '" id="evalbar" title="Valutazione"><div class="white-part" style="height:50%"></div><span class="eval-label" id="eval-label">…</span></div>' : '') +
     '<div id="game-board" style="flex:1"></div></div></div>' +
     '<div class="player-row"><span class="player-name" id="my-name"></span><span class="clock" id="clock-me">∞</span></div>' +
     '<div id="game-msg" class="feedback"></div>' +
@@ -7053,7 +7189,13 @@ function renderGame(view, game) {
     lastTick = now();
     state.currentGame = game; save();
   }
+  function syncEvalbarOrientation() {
+    var bar = $('#evalbar', view);
+    if (bar) bar.classList.toggle('flipped',
+      (board ? board.orientation : orientation) === 'b');
+  }
   function refresh(last, evalOpts) {
+    syncEvalbarOrientation();
     board.setPosition(chess, last || null);
     names(); moveList(); drawClocks();
     if (typeof syncUndo === 'function') syncUndo();
@@ -7086,6 +7228,7 @@ function renderGame(view, game) {
   function updateEval(opts) {
     opts = opts || {};
     var bar = $('#evalbar', view); if (!bar || !engineReady()) return;
+    syncEvalbarOrientation();
     /* Eval profonda solo al tuo turno: non deve ritardare la mossa del motore
        nella coda seriale; si aggiorna appena tocca a te. Alla ripresa
        (opts.force) pero' ricalcola subito anche fuori turno, rapida:
@@ -7107,7 +7250,10 @@ function renderGame(view, game) {
       var wp = winPct(cpOfLine(line));
       var part = bar.querySelector('.white-part'), lab = $('#eval-label', view);
       if (part) part.style.height = wp + '%';
-      if (lab) lab.textContent = line.mate != null ? ((line.mate >= 0 ? '+M' : '\u2212M') + Math.abs(line.mate)) : ((line.cp >= 0 ? '+' : '−') + Math.abs(line.cp / 100).toFixed(1).replace('.', ','));
+      if (lab) lab.textContent = line.mate === 0 ? 'Matto'
+        : line.mate != null ? ((line.mate > 0 ? '+M' : '\u2212M') + Math.abs(line.mate))
+        : line.cp == null ? '…'
+        : ((line.cp >= 0 ? '+' : '−') + Math.abs(line.cp / 100).toFixed(1).replace('.', ','));
       var box = $('#eval-line', view);
       if (box) {
         if (evalMax && chess.turn() === game.playerColor) {
@@ -7193,6 +7339,15 @@ function renderGame(view, game) {
               !(res[1].lines && res[1].lines[0]) ||
               res[1].timeout || res[1].cancelled)))
           return commit(); /* timeout/dati assenti: lascia passare */
+        /* Motori diversi o una linea degraded/bound: il confronto
+           best-vs-after non e' affidabile, niente modale (come
+           timeout/cancelled): la mossa passa. */
+        var lineBefore = res[0].lines[0];
+        var lineAfter = terminalDraw ? null : res[1].lines[0];
+        if (res[0].degraded || res[0].degradedRetry || lineBefore.bound ||
+            (!terminalDraw && ((res[0].engine || null) !== (res[1].engine || null) ||
+              res[1].degraded || res[1].degradedRetry || lineAfter.bound)))
+          return commit();
         var bestCp = cpOfLine(res[0].lines && res[0].lines[0]);
         /* Stallo/patta regalata: nessuna linea dopo, eval 0 da
            confrontare con la migliore (prima passava in silenzio). */
@@ -7426,7 +7581,9 @@ function renderGame(view, game) {
   };
   var hintBtn = $('#btn-hint', view);
   if (hintBtn) hintBtn.onclick = function () {
-    if (over || busy || hintBusy || chess.turn() !== game.playerColor) return;
+    if (over) { toast('Partita finita: il consiglio non serve più.'); return; }
+    if (busy || hintBusy) { toast('Aspetta un attimo: il motore sta già calcolando.'); return; }
+    if (chess.turn() !== game.playerColor) { toast('Tocca al motore: il consiglio arriva al tuo turno.'); return; }
     hintBusy = true;
     if (!engineReady()) { hintBusy = false; toast('Motore non disponibile per i consigli.'); return; }
     /* Contato solo se davvero mostrato: livello/contatore salgono
@@ -7475,9 +7632,11 @@ function renderGame(view, game) {
     announce('Mossa annullata.' + (lastLeft ? ' Ultima mossa rimasta: ' + sanIt(lastLeft.san) + '.' : ' Nessuna mossa in partita.') +
       (chess.turn() === game.playerColor ? ' Tocca a te.' : ' Tocca al motore.'));
   };
-  $('#btn-flip', view).onclick = function () { board.flip(); orientation = board.orientation; persist(); names(); drawClocks(); };
+  $('#btn-flip', view).onclick = function () { board.flip(); orientation = board.orientation; syncEvalbarOrientation(); persist(); names(); drawClocks(); };
   $('#btn-draw', view).onclick = function () {
-    if (over || busy || !ct.alive()) return;
+    if (!ct.alive()) return;
+    if (over) { toast('Partita finita: niente patta da proporre.'); return; }
+    if (busy) { toast('Aspetta un attimo: il motore sta già calcolando.'); return; }
     if (chess.history().length < 20) { say('<div class="fb-title">Troppo presto per la patta</div>Il motore non accetta proposte prima della mossa 10: gioca la posizione.', 'warn'); return; }
     if (!engineReady()) { toast('Motore non disponibile per valutare la patta.'); return; }
     var drawFen = chess.fen();
@@ -7502,7 +7661,8 @@ function renderGame(view, game) {
     });
   };
   $('#btn-resign', view).onclick = function () {
-    if (over) return;
+    if (over) { toast('Partita già finita.'); return; }
+    if (busy) { toast('Aspetta un attimo: il motore sta già calcolando.'); return; }
     confirmModal('Abbandonare?', 'La partita verrà salvata come sconfitta e potrai comunque analizzarla.', 'Abbandona').then(function (ok) {
       if (ok && !over && ct.alive()) finish(game.playerColor === 'w' ? '0-1' : '1-0', 'Hai abbandonato. Analizziamo dove è girata la partita.');
     });
@@ -7794,8 +7954,9 @@ function analysesFromCache(game, moves) {
       analyses.some(function (a) { return a.degraded; }),
     engine: c.engine || null };
 }
-function evalText(cp, mate) {
+function evalTextShort(cp, mate) {
   if (cp == null && mate == null) return '—';
+  if (mate === 0) return 'Matto';
   if (mate != null && mate !== 0) return (mate > 0 ? '+M' : '−M') + Math.abs(mate);
   var v = (cp || 0) / 100;
   return (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(2).replace('.', ',');
@@ -8759,7 +8920,7 @@ function mountReview(rootEl, ctx) {
       return;
     }
     if (fill) fill.style.width = clamp(winPct(cp), 0, 100) + '%';
-    if (num) num.textContent = evalText(cp, mate);
+    if (num) num.textContent = evalTextShort(cp, mate);
   }
   function stopAutoplay() {
     if (autoplayTimer) { clearInterval(autoplayTimer); autoplayTimer = null; }
@@ -9031,7 +9192,7 @@ function mountReview(rootEl, ctx) {
       return;
     }
     var top = liveEval.lines[0];
-    liveEl.innerHTML = 'Eval <strong>' + evalText(cpOfLine(top), top.mate) + '</strong>' +
+    liveEl.innerHTML = 'Eval <strong>' + evalTextShort(cpOfLine(top), top.mate) + '</strong>' +
       (liveEval.depth ? ' · profondità ' + liveEval.depth : '') +
       ' · MultiPV 3 · tocca al ' + (c && c.turn() === 'w' ? 'Bianco' : 'Nero') +
       (liveEval.engine === 'fallback' ? ' · <span class="muted">(motore di riserva)</span>' : '');
@@ -9039,7 +9200,7 @@ function mountReview(rootEl, ctx) {
       var pvTxt = pvSanLine(fen, l.pv, 7);
       return '<div class="rv-line"><button type="button" class="btn small rv-line-play" data-line="' + i +
         '" title="Gioca la prima mossa di questa linea"><strong>' + (i + 1) + '. ' +
-        esc(sanOfUci(fen, l.pv[0])) + '</strong> ' + esc(evalText(cpOfLine(l), l.mate)) + '</button>' +
+        esc(sanOfUci(fen, l.pv[0])) + '</strong> ' + esc(evalTextShort(cpOfLine(l), l.mate)) + '</button>' +
         '<span class="pv-line small">' + esc(pvTxt) + '</span>' +
         '<button type="button" class="btn small ghost rv-line-insert" data-line="' + i +
         '" title="Inserisci tutta la linea come variante navigabile">🌿 Inserisci linea</button></div>';
@@ -9078,8 +9239,8 @@ function mountReview(rootEl, ctx) {
     if (mode === 'review' && analyses && analyses[reviewPly] && showBefore) {
       var a = analyses[reviewPly];
       playedTxt = '<p class="small">In partita: <strong>' + esc(sanIt(a.san)) + '</strong> → eval ' +
-        evalText(a.cpAfter, a.mateAfter) + ' · migliore qui: <strong>' +
-        esc(sanOfUci(fen, best.pv[0])) + '</strong> ' + evalText(cpOfLine(best), best.mate) +
+        evalTextShort(a.cpAfter, a.mateAfter) + ' · migliore qui: <strong>' +
+        esc(sanOfUci(fen, best.pv[0])) + '</strong> ' + evalTextShort(cpOfLine(best), best.mate) +
         (a.bestUci === best.pv[0] ? ' (confermata)' : '') + '.</p>';
     } else if (mode === 'review' && analyses && analyses[reviewPly]) {
       var a2 = analyses[reviewPly];
@@ -9088,7 +9249,7 @@ function mountReview(rootEl, ctx) {
           ? ' · migliore era <strong>' + esc(sanOfUci(a2.fenBefore, a2.bestUci)) + '</strong>'
           : ' · era la migliore') +
         '. Qui ora la migliore è <strong>' + esc(sanOfUci(fen, best.pv[0])) + '</strong> ' +
-        evalText(cpOfLine(best), best.mate) + '.</p>';
+        evalTextShort(cpOfLine(best), best.mate) + '.</p>';
     }
     out.innerHTML = '<h4>Approfondimento MultiPV 5' +
       (deepEval.depth ? ' · profondità ' + deepEval.depth : '') + '</h4>' + playedTxt +
@@ -9101,7 +9262,7 @@ function mountReview(rootEl, ctx) {
             '" data-step="' + (i + 1) + '" title="Vai a questa posizione della linea">' +
             esc(sanIt(mv.san)) + '</button>');
         });
-        return '<div class="rv-line"><strong>' + (li + 1) + '. ' + esc(evalText(cpOfLine(l), l.mate)) +
+        return '<div class="rv-line"><strong>' + (li + 1) + '. ' + esc(evalTextShort(cpOfLine(l), l.mate)) +
           '</strong> ' + tokens.join(' ') + '</div>';
       }).join('') +
       '<p class="small muted">Tocca una mossa della linea per entrarci come variante navigabile.</p>';
@@ -9137,7 +9298,7 @@ function mountReview(rootEl, ctx) {
         '</div>' +
         (j ? '<p class="small">Giudizio mossa: <span class="cls-' + esc(j.cls.key) + '">' +
           esc(j.cls.symbol || CLS_ICON[j.cls.key] || '') + ' ' + esc(j.cls.label) + '</span>' +
-          ' · eval ' + evalText(j.cpAfter, j.mateAfter) +
+          ' · eval ' + evalTextShort(j.cpAfter, j.mateAfter) +
           ' · probabilità persa ' + Math.round(j.loss) + '%' +
           (j.isBest ? ' · è la migliore del motore ✓'
             : j.bestUci ? ' · migliore: <strong>' + esc(sanOfUci(j.fenBefore, j.bestUci)) + '</strong>' : '') +
@@ -9166,7 +9327,7 @@ function mountReview(rootEl, ctx) {
       esc(cls.symbol || CLS_ICON[cls.key] || '') + ' ' + esc(cls.label || '') + '</span></div>' +
       (a.skipped
         ? '<p class="small muted">Mossa non valutata dal motore (esclusa dal voto).</p>'
-        : '<p class="small muted">Eval dopo: <strong>' + evalText(a.cpAfter, a.mateAfter) +
+        : '<p class="small muted">Eval dopo: <strong>' + evalTextShort(a.cpAfter, a.mateAfter) +
           '</strong> · probabilità persa: ' + Math.round(a.wpLoss) + '%' +
           (a.book ? ' · mossa di libro' : '') +
           (eco && eco.outPly === a.ply ? ' · <strong>prima mossa fuori teoria</strong>' : '') +
@@ -10486,7 +10647,7 @@ function screenPosizione(view, arg) {
       var lines = (r.lines || []).map(function (l, i) {
         var pvSan = [], c = tryChess(fenNow);
         try { (l.pv || []).slice(0, 6).forEach(function (u) { pvSan.push(sanIt(applyUci(c, u).san)); }); } catch (e) {}
-        var evalTxt = l.mate != null ? ('matto in ' + Math.abs(l.mate) + (l.mate > 0 ? ' per il Bianco' : ' per il Nero')) : ((l.cp >= 0 ? '+' : '−') + Math.abs(l.cp / 100).toFixed(2).replace('.', ','));
+        var evalTxt = l.mate === 0 ? 'matto' : l.mate != null ? ('matto in ' + Math.abs(l.mate) + (l.mate > 0 ? ' per il Bianco' : ' per il Nero')) : ((l.cp >= 0 ? '+' : '−') + Math.abs(l.cp / 100).toFixed(2).replace('.', ','));
         return '<p><strong>' + (i + 1) + '. ' + esc(pvSan[0] || '') + '</strong> <span class="muted">(' + evalTxt + ')</span><br><span class="small muted">' + esc(pvSan.join(' ')) + '</span></p>';
       }).join('');
       msg.innerHTML = '<div class="fb-title">Linee del motore</div>' + (lines || 'Nessuna linea disponibile.');
