@@ -400,13 +400,17 @@
       if (!key) key = ensureCls().key;
       var wp = isNum(m.wpLoss) ? m.wpLoss : ensureCls().wpLoss;
       var hit = false;
+      /* wasMateMissed: solo l'esito di classifyMove e' autoritativo.
+         Il flag dichiarato dal chiamante puo' essere un falso positivo
+         (matto dato ma non-best: classifyMove lo azzera, v. playedMate);
+         riaggiungerlo qui lo farebbe rientrare come occasione mancata. */
       if (f === 'all') hit = true;
       else if (f === 'critical')
         hit = !m.forced && !m.book && !m.skipped &&
           ((wp !== null && wp >= 10) || key === 'blunder' ||
-           key === 'brillante' || !!(m.wasMateMissed || ensureCls().wasMateMissed));
+           key === 'brillante' || !!ensureCls().wasMateMissed);
       else if (f === 'mateMissed')
-        hit = !!(m.wasMateMissed || ensureCls().wasMateMissed);
+        hit = !!ensureCls().wasMateMissed;
       else if (f === 'onlyMove') hit = !!(m.onlyMove || ensureCls().onlyMove);
       else if (f === 'book') hit = !!m.book;
       else if (f === 'skipped') hit = !!(m.skipped || m.skip);
@@ -509,7 +513,9 @@
       if (isNum(m.depth) && m.depth > 0) { depthSum += m.depth; depthN++; }
       if (!isForced && !isBook && key !== 'sconosciuta') {
         if (wpLoss > maxWpLoss) maxWpLoss = wpLoss;
-        if (cls.wasMateMissed || m.wasMateMissed) missedMates++;
+        // Solo cls.wasMateMissed: autoritativo (matto dato non-best
+        // azzerato da classifyMove anche se m.wasMateMissed dichiarato).
+        if (cls.wasMateMissed) missedMates++;
         if (cls.onlyMove || m.onlyMove) onlyMoves++;
       }
       var acc = isNum(m.accuracy) ? clamp(m.accuracy, 0, 100) : accuracyForWpLoss(wpLoss);
@@ -546,7 +552,7 @@
 
       if (!isForced && !isBook && key !== 'sconosciuta' &&
           (wpLoss >= 10 || key === 'blunder' || key === 'brillante' ||
-           m.wasMateMissed || cls.wasMateMissed)) {
+           cls.wasMateMissed)) {
         criticalCands.push({ idx: entry.idx, wpLoss: wpLoss, key: key });
       }
     });

@@ -690,7 +690,8 @@
         antiBlunder: true,
         showEval: false,
         analysisMs: 300,
-        engineMaxMs: 3000
+        engineMaxMs: 3000,
+        freeTc: 'nessuno'
       },
       profile: {
         puzzleRating: 1300,
@@ -1547,6 +1548,8 @@
           ? settings.analysisMs : 300,
         engineMaxMs: [1000, 3000, 5000, 10000].indexOf(settings.engineMaxMs) >= 0
           ? settings.engineMaxMs : 3000,
+        freeTc: ['nessuno', '10+5', '5+3', '3+2'].indexOf(settings.freeTc) >= 0
+          ? settings.freeTc : 'nessuno',
         maiaElo: Math.min(2600, Math.max(600,
           Math.round(clampInt(settings.maiaElo, 600, 2600, 1500) / 100) * 100))
       },
@@ -2679,8 +2682,15 @@
   }
 
   /* Ritorna il nuovo stato validato; NON tocca storage né lo stato corrente.
-   * In caso di problemi lancia Error con messaggio in italiano. */
-  function importBackup(json) {
+   * In caso di problemi lancia Error con messaggio in italiano.
+   * opts.preview === true: parse/validazione/conteggi PURI, zero effetti
+   * collaterali interni (epoch, firme pesanti, revisione nota): serve a
+   * mostrare i conteggi prima della conferma; se l'utente annulla,
+   * l'anti-conflitto multi-scheda resta armato com'era. Senza opts (o
+   * con opts.commit) è il commit: applica gli effetti collaterali qui
+   * sotto, come sempre. */
+  function importBackup(json, opts) {
+    var preview = !!(opts && opts.preview === true);
     if (typeof json !== 'string' || !json.trim()) {
       throw new Error('Backup vuoto: incolla o seleziona un file di backup valido.');
     }
@@ -2765,6 +2775,7 @@
      * tetti conteggio/byte LRU, senza aspettare il primo save (che
      * intanto terrebbe tutto in memoria e nel blob leggero/IDB). */
     pruneAnalysisCaches(state);
+    if (preview) return state;
     /* Restore in arrivo: invalida una hydrate() ancora pendente, che
      * altrimenti riscriverebbe i vecchi pesanti sopra il backup appena
      * ripristinato (l'app sostituisce lo stato e salva subito dopo).

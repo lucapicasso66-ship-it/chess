@@ -343,7 +343,7 @@ function slimGrade(graded) {
 
 /* ---------- stato ---------- */
 function fallbackDefault() {
-  return { version: 1, settings: { theme: { board: 'verde', pieces: 'classico' }, uiTheme: 'auto', boardTheme: 'verde', sound: true, vibrate: true, coords: true, level: 1300, sessionMin: 15, autoQueen: false, antiBlunder: true, analysisMs: 300, engineMaxMs: 3000, maiaElo: 1500 },
+  return { version: 1, settings: { theme: { board: 'verde', pieces: 'classico' }, uiTheme: 'auto', boardTheme: 'verde', sound: true, vibrate: true, coords: true, level: 1300, sessionMin: 15, autoQueen: false, antiBlunder: true, analysisMs: 300, engineMaxMs: 3000, maiaElo: 1500, freeTc: 'nessuno' },
     profile: { puzzleRating: 1300, themeRatings: {}, sessions: 0, lastDay: null, streak: 0 },
     games: [], puzzles: { attempts: 0, solved: 0, byTheme: {}, review: [], seen: {} },
     openings: { progress: {} }, endgames: { done: {} }, mistakes: [],
@@ -426,6 +426,7 @@ function repairState(st) {
   s.analysisMs = [300, 1000, 2000, 5000, 10000].indexOf(s.analysisMs) >= 0 ? s.analysisMs : 300;
   s.engineMaxMs = [1000, 3000, 5000, 10000].indexOf(s.engineMaxMs) >= 0 ? s.engineMaxMs : 3000;
   s.maiaElo = clamp(Math.round(numOr(s.maiaElo, 1500) / 100) * 100, 600, 2600);
+  s.freeTc = ['nessuno', '10+5', '5+3', '3+2'].indexOf(s.freeTc) >= 0 ? s.freeTc : 'nessuno';
   ['sound', 'vibrate', 'coords', 'autoQueen', 'antiBlunder'].forEach(function (k) { s[k] = !!s[k]; });
   var pr = st.profile;
   pr.puzzleRating = clamp(Math.round(numOr(pr.puzzleRating, 1300)), 400, 3200);
@@ -1934,7 +1935,6 @@ Board.prototype.render = function () {
     }
   } catch (e) {}
   var hadFocus = this.squaresEl.contains(document.activeElement);
-  var boardInteractive = this.isInteractive();
   if (this.staticNonInteractive) {
     var piecesW = [], piecesB = [];
     for (var pr = 8; pr >= 1; pr--) for (var pf = 0; pf < 8; pf++) {
@@ -1965,7 +1965,10 @@ Board.prototype.render = function () {
       html += '<div class="' + cls + '" data-sq="' + sq + '" aria-hidden="true">';
     } else {
       html += '<div class="' + cls + '" data-sq="' + sq + '" role="button"' +
-        ' tabindex="' + (boardInteractive && sq === this.focusSq ? '0' : '-1') +
+        /* Roving tabindex anche se non interattiva ora (turno motore/
+           partita finita): la board resta raggiungibile e navigabile
+           da tastiera; Enter/Space resta gated da isInteractive(). */
+        ' tabindex="' + (sq === this.focusSq ? '0' : '-1') +
         '" aria-pressed="' + (this.selected === sq ? 'true' : 'false') +
         '" aria-label="' + sq + ' ' + pieceLabelIt(piece) +
         (this.selected === sq ? ', selezionata' : '') +
@@ -2605,6 +2608,12 @@ function checkAlternative(fenBefore, fenAfter, userColor) {
     if (!bestLine || before.cancelled || before.timeout) return null;
     var afterCp;
     var afterLine = after.lines && after.lines[0];
+    /* Dati inaffidabili (degraded/bound) o motori diversi tra prima e
+       dopo: confronto non valido, non giudicare (null = riprova). */
+    if (before.degraded || before.degradedRetry || bestLine.bound ||
+        (afterLine && (after.degraded || after.degradedRetry ||
+          afterLine.bound || before.engine !== after.engine)))
+      return null;
     if (afterLine) {
       if (after.cancelled || after.timeout) return null;
       afterCp = cpOfLine(afterLine);
@@ -3077,7 +3086,8 @@ function renderEndgame(container, eg, opts) {
       /* Linee vuote/cancelled/timeout o senza cp/mate: nessuna prova,
          obiettivo NON completato (cpOfLine(null)=0 dava win% 50 e
          completava da solo l'obiettivo patta). */
-      if (!line || r.cancelled || r.timeout ||
+      if (!line || r.cancelled || r.timeout || r.degraded ||
+          r.degradedRetry || line.bound ||
           (line.cp == null && line.mate == null)) {
         msg.className = 'feedback warn';
         msg.innerHTML = '<div class="fb-title">Verifica non riuscita</div>' +
@@ -3579,7 +3589,14 @@ function screenStudioPartita(view, arg) {
       b.onclick = function () { goTo(Number(b.dataset.ply)); };
     });
     var cur = movesEl.querySelector('.mv.cur');
-    if (cur && cur.scrollIntoView) { try { cur.scrollIntoView({ block: 'nearest' }); } catch (e) {} }
+    if (cur) {
+      /* Scroll SOLO dentro la lista (come revisione): scrollIntoView
+         trascinava anche la pagina e la board usciva dallo schermo. */
+      var curTop = cur.offsetTop - movesEl.offsetTop;
+      if (curTop < movesEl.scrollTop) movesEl.scrollTop = curTop;
+      else if (curTop + cur.offsetHeight > movesEl.scrollTop + movesEl.clientHeight)
+        movesEl.scrollTop = curTop + cur.offsetHeight - movesEl.clientHeight;
+    }
 
     var noteEl = $('#sg-note', view);
     if (ply === 0) {
@@ -5288,8 +5305,10 @@ function screenImporta(view) {
  * - sync bidirezionale ply/hash: chi è indietro si allinea; l'host
  *   è autorevole in divergenza, ma una mossa guest non ackata
  *   viene ritrasmessa finché non è nello stato dell'host.
- * - move/ack/state/sync/ping/pong non sono MAI scartati dal rate
- *   limit (bucket separati solo per chat e controlli).
+ * - rate limit anti-flood generosi: move/ack/sync-ok 30/5s, room-full
+ *   nel bucket controlli, state/hello/sync-request critici 5/5s;
+ *   le risposte sync identiche entro 600ms sono coalescate. Una
+ *   partita normale (mosse alternate + retry) sta larghissima sotto.
  * Doppio trasporto: WebRTC + relay pub/sub ntfy.sh (topic derivati
  * dal codice stanza, -h2g / -g2h). Ogni messaggio porta mid univoco
  * e srcId/destId: invio su entrambi i canali, ricezione deduplicata.
@@ -5360,6 +5379,9 @@ function screenLive(view, arg) {
   var reconnectAttempts = 0, connectAttempts = 0, joinAttempts = 0, roomFull = false;
   var lastStateSentAt = 0, lastSyncCheckAt = 0, lastOppMoveText = '';
   var chatMsgTimes = [], ctrlMsgTimes = [], critMsgTimes = [], pingMsgTimes = [], pongMsgTimes = [];
+  var moveMsgTimes = []; /* bucket generoso move/ack/sync-ok */
+  var lastSyncSent = { key: '', at: 0, to: null }; /* coalescing risposte sync */
+  var clockAnnounced30 = false, clockAnnounced10 = false;
   /* --- trasporto relay ntfy (fallback) --- */
   var relayES = null, relayCode = '', lastRelaySeenAt = 0, relayEverSeen = false;
   var relayErrors = 0, relayHelloTimer = null, relayPingTimer = null;
@@ -5383,20 +5405,23 @@ function screenLive(view, arg) {
   /* Rate limit separati per bucket. Anche i critici hanno un tetto
      anti-flood generoso per la partita normale: state/hello/
      sync-request max 5 in 5 s (sync iniziale e riconnessioni ci
-     stanno), ping/pong coalescati a 1/s (heartbeat legittimo 5 s).
-     Move/ack non passano di qui: mosse legittime ~1/s max. */
+     stanno), ping/pong coalescati a 1/s (heartbeat legittimo 5 s),
+     move/ack/sync-ok max 30 in 5 s: mosse legittime alternate e
+     retry (2/5/10s) non ci arrivano mai, un flood sì. */
   function rateOk(bucketName) {
     var n = now();
     var conf = {
       chat: { list: chatMsgTimes, windowMs: 5000, max: 20 },
       ctrl: { list: ctrlMsgTimes, windowMs: 5000, max: 30 },
       crit: { list: critMsgTimes, windowMs: 5000, max: 5 },
+      move: { list: moveMsgTimes, windowMs: 5000, max: 30 },
       ping: { list: pingMsgTimes, windowMs: 1000, max: 1 },
       pong: { list: pongMsgTimes, windowMs: 1000, max: 1 }
     }[bucketName] || { list: ctrlMsgTimes, windowMs: 5000, max: 30 };
     var bucket = conf.list.filter(function (t) { return n - t < conf.windowMs; });
     if (bucketName === 'chat') chatMsgTimes = bucket;
     else if (bucketName === 'crit') critMsgTimes = bucket;
+    else if (bucketName === 'move') moveMsgTimes = bucket;
     else if (bucketName === 'ping') pingMsgTimes = bucket;
     else if (bucketName === 'pong') pongMsgTimes = bucket;
     else ctrlMsgTimes = bucket;
@@ -5652,15 +5677,34 @@ function screenLive(view, arg) {
       clocks: clocks, turnStartedAt: turnStartedAt, over: over,
       resultText: resultText, resultCode: resultCode, offerBy: offerBy };
   }
+  /* Coalescing: stessa risposta sync (stesso tipo/ply/hash/gid, stessa
+     destinazione) entro 600ms = duplicato, non rinviarla (anti
+     amplificazione da sync-request/state ripetuti). Chi aspetta
+     riprova a 3s, quindi una risposta persa si recupera comunque. */
+  function syncRespCoalesced(kind, toConn, extra) {
+    var key = kind + '|' + gid + '|' + plyOf() + '|' + myHash() + '|' + (extra || '');
+    var n = now();
+    if (lastSyncSent.key === key && lastSyncSent.to === toConn &&
+        n - lastSyncSent.at < 600) return true;
+    lastSyncSent = { key: key, at: n, to: toConn };
+    return false;
+  }
   function sendState(toConn) {
+    if (syncRespCoalesced('state', toConn,
+        (over ? resultCode : '') + '|' + (offerBy || ''))) return true;
     lastStateSentAt = now();
-    return toConn ? sendTo(toConn, stateMsg()) : send(stateMsg());
+    var okState = toConn ? sendTo(toConn, stateMsg()) : send(stateMsg());
+    if (!okState) lastSyncSent.at = 0; /* invio fallito: retry libero */
+    return okState;
   }
   function sendSyncOk(toConn) {
+    if (syncRespCoalesced('sync-ok', toConn, '')) return true;
     var list = movesUci();
     var msg = { t: 'sync-ok', ply: list.length, hash: hashMoves(list), gid: gid,
       lastUci: list.length ? list[list.length - 1] : null };
-    return toConn ? sendTo(toConn, msg) : send(msg);
+    var okSync = toConn ? sendTo(toConn, msg) : send(msg);
+    if (!okSync) lastSyncSent.at = 0;
+    return okSync;
   }
   function requestSync(reason) {
     if (destroyed || !code) return;
@@ -6019,6 +6063,9 @@ function screenLive(view, arg) {
       };
       inp.addEventListener('focus', cancelAuto);
       inp.addEventListener('input', cancelAuto);
+      if (id === 'live-join-code') inp.addEventListener('input', function () {
+        inp.removeAttribute('aria-invalid');
+      });
     });
     $('#live-create', root).onclick = function () {
       autoJoinCancelled = true;
@@ -6036,7 +6083,16 @@ function screenLive(view, arg) {
       myName = cleanFriendName($('#live-name', root).value, 'Io'); persistName();
       var c = String($('#live-join-code', root).value || '').trim().toUpperCase();
       lobbyTypedCode = c;
-      if (!/^[A-Z0-9]{4,10}$/.test(c)) { showLobby('Codice non valido: servono 4–10 lettere/numeri.'); return; }
+      if (!/^[A-Z0-9]{4,10}$/.test(c)) {
+        showLobby('Codice non valido: servono 4–10 lettere/numeri.');
+        var badIn = $('#live-join-code', root);
+        if (badIn) {
+          badIn.setAttribute('aria-invalid', 'true');
+          try { badIn.focus(); badIn.select(); } catch (e) {}
+        }
+        announce('Codice non valido: servono da 4 a 10 lettere o numeri.');
+        return;
+      }
       lobbyBusy = true;
       $('#live-create', root).disabled = true; $('#live-join', root).disabled = true;
       joinRoom(c);
@@ -6063,6 +6119,30 @@ function screenLive(view, arg) {
   function remaining(color) {
     if (over || chess.history().length === 0) return clocks[color];
     return color === chess.turn() ? Math.max(0, clocks[color] - (now() - turnStartedAt)) : clocks[color];
+  }
+  function liveClockLabel(who, ms) {
+    return 'Tempo ' + (who === 'me' ? 'tuo' : 'avversario') + ': ' + fmtClock(ms);
+  }
+  function paintLiveClocks() {
+    var co = $('#live-clock-opp', root), cm = $('#live-clock-me', root);
+    if (!co || !cm) return;
+    var oppMs = remaining(myColor === 'w' ? 'b' : 'w'), myMs = remaining(myColor);
+    co.textContent = fmtClock(oppMs); cm.textContent = fmtClock(myMs);
+    co.classList.toggle('low', oppMs < 30000);
+    cm.classList.toggle('low', myMs < 30000);
+    var la = liveClockLabel('opp', oppMs), lb = liveClockLabel('me', myMs);
+    if (co.getAttribute('aria-label') !== la) co.setAttribute('aria-label', la);
+    if (cm.getAttribute('aria-label') !== lb) cm.setAttribute('aria-label', lb);
+    /* Annuncio una tantum a 30s/10s del PROPRIO tempo. */
+    if (!over && chess.history().length) {
+      if (myMs <= 10000 && !clockAnnounced10) {
+        clockAnnounced10 = clockAnnounced30 = true;
+        announce('Ti restano 10 secondi.');
+      } else if (myMs <= 30000 && !clockAnnounced30) {
+        clockAnnounced30 = true;
+        announce('Ti restano 30 secondi.');
+      }
+    }
   }
   function pushChat(m) {
     chat.push(m);
@@ -6130,10 +6210,10 @@ function screenLive(view, arg) {
         ? '<p class="muted small">Connessione assente: le mosse restano in coda e partono da sole quando torna.</p>' : '') +
       '</div>' +
       '<div class="player-row"><span class="player-name">' + esc(oppName) + ' (' + (myColor === 'w' ? 'Nero' : 'Bianco') + ')</span>' +
-      '<span class="clock" id="live-clock-opp">' + fmtClock(remaining(myColor === 'w' ? 'b' : 'w')) + '</span></div>' +
+      '<span class="clock' + (remaining(myColor === 'w' ? 'b' : 'w') < 30000 ? ' low' : '') + '" id="live-clock-opp" aria-label="' + liveClockLabel('opp', remaining(myColor === 'w' ? 'b' : 'w')) + '">' + fmtClock(remaining(myColor === 'w' ? 'b' : 'w')) + '</span></div>' +
       '<div class="board-wrap live-board-wrap"><div id="live-board"></div></div>' +
       '<div class="player-row"><span class="player-name">' + esc(myName) + ' (' + (myColor === 'w' ? 'Bianco' : 'Nero') + ')</span>' +
-      '<span class="clock" id="live-clock-me">' + fmtClock(remaining(myColor)) + '</span></div>' +
+      '<span class="clock' + (remaining(myColor) < 30000 ? ' low' : '') + '" id="live-clock-me" aria-label="' + liveClockLabel('me', remaining(myColor)) + '">' + fmtClock(remaining(myColor)) + '</span></div>' +
       (offerBy && offerBy !== myColor && !over
         ? '<div class="feedback warn"><p>' + esc(oppName) + ' propone patta.</p><div class="grid2">' +
           '<button class="btn primary" id="live-draw-yes">Accetta patta</button>' +
@@ -6271,10 +6351,8 @@ function screenLive(view, arg) {
     if (clockTimer) clearInterval(clockTimer);
     clockTimer = setInterval(function () {
       if (destroyed || !ct.alive()) { clearInterval(clockTimer); return; }
-      var co = $('#live-clock-opp', root), cm = $('#live-clock-me', root);
-      if (!co || !cm) return;
-      co.textContent = fmtClock(remaining(myColor === 'w' ? 'b' : 'w'));
-      cm.textContent = fmtClock(remaining(myColor));
+      if (!$('#live-clock-opp', root) || !$('#live-clock-me', root)) return;
+      paintLiveClocks();
       if (!over && chess.history().length && remaining(chess.turn()) <= 0) {
         var loser = chess.turn();
         send({ t: 'flag' });
@@ -6321,6 +6399,7 @@ function screenLive(view, arg) {
     resultCode = '*'; historyId = 'live-' + uid();
     if (newGid) gid = String(newGid).slice(0, 64);
     offerBy = null; clocks = { w: 600000, b: 600000 }; turnStartedAt = now();
+    clockAnnounced30 = clockAnnounced10 = false;
     lastOppMoveText = '';
     clearPending(); clearAwaitingSync();
     liveGameActive = !!code;
@@ -6427,6 +6506,12 @@ function screenLive(view, arg) {
         m.t === 'sync') && !rateOk('crit')) return;
     if (m.t === 'ping' && !rateOk('ping')) return;
     if (m.t === 'pong' && !rateOk('pong')) return;
+    /* move/ack/sync-ok: bucket generoso condiviso 30/5s (prima
+       illimitati: flood = draw/ack a raffica e connessione tenuta
+       viva). Una mossa scartata si recupera via retry/sync. */
+    if ((m.t === 'move' || m.t === 'ack' || m.t === 'sync-ok') &&
+        !rateOk('move')) return;
+    if (m.t === 'room-full' && !rateOk('ctrl')) return;
     lastSeenAt = now();
     if (connState !== 'connected') { connState = 'connected'; everConnected = true; }
     var oppColor = myColor === 'w' ? 'b' : 'w';
@@ -6743,6 +6828,7 @@ function screenLive(view, arg) {
   function createRoom(hostColor) {
     isHost = true; myColor = hostColor; code = liveCode(); guestIdForRoom(code);
     chess = newChess(); over = false; clocks = { w: 600000, b: 600000 };
+    clockAnnounced30 = clockAnnounced10 = false;
     turnStartedAt = now(); gid = 'gm-' + uid(); historyId = 'live-' + uid();
     everConnected = false; oppGuestId = null; lastOppMoveText = '';
     clearPending(); clearAwaitingSync(); resetRelayState();
@@ -6755,6 +6841,7 @@ function screenLive(view, arg) {
   function joinRoom(c) {
     isHost = false; code = c; myColor = 'b'; guestIdForRoom(code);
     chess = newChess(); over = false; clocks = { w: 600000, b: 600000 };
+    clockAnnounced30 = clockAnnounced10 = false;
     turnStartedAt = now(); historyId = 'live-' + uid();
     everConnected = false; oppGuestId = null; lastOppMoveText = '';
     joinAttempts = 0; connectAttempts = 0;
@@ -6910,7 +6997,8 @@ function screenGioca(view, arg) {
   if (arg && arg.resume && state.currentGame) { renderGame(view, state.currentGame); return; }
   if (arg && arg.fromFen) { renderGame(view, arg.fromFen); return; }
   var s = settings();
-  var sel = { color: 'w', level: clamp(Math.round(numOr(s.level, 1300)), 600, 2800), tc: 'nessuno', mode: 'allenamento',
+  var sel = { color: 'w', level: clamp(Math.round(numOr(s.level, 1300)), 600, 2800),
+    tc: ['nessuno', '10+5', '5+3', '3+2'].indexOf(s.freeTc) >= 0 ? s.freeTc : 'nessuno', mode: 'allenamento',
     maxMs: validEngineMaxMs(s.engineMaxMs), maxColor: 'w', maxMode: 'seria',
     maiaElo: validMaiaElo(s.maiaElo), maiaColor: 'w', maiaMode: 'allenamento' };
   view.innerHTML = header('Gioca', 'Contro il motore, offline. In allenamento hai consigli e avvisi; in partita seria, nessun aiuto fino alla fine.') +
@@ -6949,7 +7037,7 @@ function screenGioca(view, arg) {
     '<label class="field"><span>Livello avversario: <strong id="g-level-label">' + sel.level + '</strong> <span class="muted small">(stima interna)</span></span>' +
     '<input type="range" id="g-level" min="600" max="2800" step="100" value="' + sel.level + '"></label>' +
     '<div class="field"><span>Tempo</span></div><div class="seg" id="g-tc" role="group" aria-label="Tempo livello libero">' +
-    ['nessuno', '10+5', '5+3', '3+2'].map(function (t) { return '<button type="button" data-v="' + t + '"' + (t === 'nessuno' ? ' class="on"' : '') + '>' + (t === 'nessuno' ? 'Nessuno' : t) + '</button>'; }).join('') + '</div>' +
+    ['nessuno', '10+5', '5+3', '3+2'].map(function (t) { return '<button type="button" data-v="' + t + '" aria-pressed="' + (sel.tc === t) + '"' + (sel.tc === t ? ' class="on"' : '') + '>' + (t === 'nessuno' ? 'Nessuno' : t) + '</button>'; }).join('') + '</div>' +
     '<div class="field"><span>Modalità</span></div><div class="seg" id="g-mode" role="group" aria-label="Modalità livello libero">' +
     '<button type="button" data-v="allenamento" class="on">Allenamento</button><button type="button" data-v="seria">Partita seria</button></div>' +
     '<p class="muted small" id="g-mode-desc">Consigli progressivi, barra di valutazione e avviso anti-blunder attivi. Puoi annullare le mosse.</p>' +
@@ -6965,7 +7053,8 @@ function screenGioca(view, arg) {
   if (gh) gh.onclick = function () { go('progressi', { history: true }); };
   bindBotLadder(view);
   bindMaiaCard(view, sel);
-  seg('g-color', 'color'); seg('g-tc', 'tc');
+  seg('g-color', 'color');
+  seg('g-tc', 'tc', function () { settings().freeTc = sel.tc; save(); });
   seg('g-mode', 'mode', function () {
     $('#g-mode-desc').textContent = sel.mode === 'seria'
       ? 'Nessun aiuto, nessuna valutazione, niente annulla. Analisi e voto solo a partita finita.'
@@ -7023,7 +7112,7 @@ function screenGioca(view, arg) {
       startGameBusy = false;
       if (!ok) { var sb = $('#g-start', view); if (sb) { sb.disabled = false; sb.focus(); } return; }
       var sb2 = $('#g-start', view); if (sb2) sb2.disabled = true;
-      settings().level = sel.level; save(true);
+      settings().level = sel.level; settings().freeTc = sel.tc; save(true);
       var color = sel.color === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : sel.color;
       var tc = TIME_CONTROLS[sel.tc];
       var game = { id: uid(), playerColor: color, level: sel.level, mode: sel.mode, tc: sel.tc,
@@ -7099,6 +7188,7 @@ function renderGame(view, game) {
   var lastEngineInfo = '';
   var maiaInfoHtml = '';
   var clocks = game.clocks ? { w: clamp(game.clocks.w, 0, 3600000), b: clamp(game.clocks.b, 0, 3600000) } : null;
+  var clockAnnounced30 = false, clockAnnounced10 = false;
   var lastTick = now();
   var resumeFlagLoser = null;
   if (!game.clockSavedAt && game.pgn) {
@@ -7211,6 +7301,27 @@ function renderGame(view, game) {
     cm.classList.toggle('active', !over && chess.turn() === orientation);
     co.classList.toggle('low', !!clocks && clocks[oppColor] < 30000);
     cm.classList.toggle('low', !!clocks && clocks[orientation] < 30000);
+    /* Aria-label per colore (flip incluso), aggiornato solo se cambia:
+       niente churn per lo screen reader a ogni tick. */
+    [[co, oppColor], [cm, orientation]].forEach(function (pair) {
+      var label = clocks
+        ? 'Tempo ' + (pair[1] === game.playerColor ? 'tuo' : 'avversario') +
+          ' (' + (pair[1] === 'w' ? 'Bianco' : 'Nero') + '): ' + fmtClock(clocks[pair[1]])
+        : 'Orologio disattivato';
+      if (pair[0].getAttribute('aria-label') !== label)
+        pair[0].setAttribute('aria-label', label);
+    });
+    /* Annuncio una tantum a 30s/10s del PROPRIO tempo. */
+    if (clocks && !over && chess.history().length) {
+      var mine = clocks[game.playerColor];
+      if (mine <= 10000 && !clockAnnounced10) {
+        clockAnnounced10 = clockAnnounced30 = true;
+        announce('Ti restano 10 secondi.');
+      } else if (mine <= 30000 && !clockAnnounced30) {
+        clockAnnounced30 = true;
+        announce('Ti restano 30 secondi.');
+      }
+    }
   }
   var clockTimer = setInterval(function () {
     if (!ct.alive()) { clearInterval(clockTimer); return; }
@@ -7647,8 +7758,9 @@ function renderGame(view, game) {
       /* Anti-stale: niente finish() su una posizione gia' superata. */
       if (over || !ct.alive() || chess.fen() !== drawFen) return;
       var line = r && r.lines && r.lines[0];
-      if (!line || r.cancelled || r.timeout) {
-        say('<div class="fb-title">Valutazione non riuscita</div>Il motore non ha dato un giudizio: la partita continua, riprova tra qualche mossa.', 'warn');
+      if (!line || r.cancelled || r.timeout || r.degraded ||
+          r.degradedRetry || line.bound) {
+        say('<div class="fb-title">Valutazione non riuscita</div>Il motore non ha dato un giudizio affidabile: la partita continua, riprova tra qualche mossa.', 'warn');
         return;
       }
       var cp = cpOfLine(line);
@@ -8878,7 +8990,7 @@ function mountReview(rootEl, ctx) {
     '<button class="btn" data-deep="5000">🔬 Approfondisci 5 s</button>' +
     '<button class="btn" data-deep="10000">🔬 Approfondisci 10 s</button></div>' +
     '<div class="rv-deep-out"></div></div>' +
-    '<h3>Mosse della partita</h3><div class="rv-moves" role="list"></div>' +
+    '<h3>Mosse della partita</h3><div class="rv-moves" role="list" aria-label="Mosse della partita"></div>' +
     (evals && evals.length > 1
       ? '<h3>Andamento</h3><div class="chart-wrap rv-chart"></div>' +
         '<p class="kbd-hint">Probabilità di vittoria del Bianco. Tocca un punto: vai a quella mossa e la scacchiera si centra.</p>'
@@ -9402,12 +9514,33 @@ function mountReview(rootEl, ctx) {
           esc(sanIt(m.san)) + (cls ? ' ' + esc(cls.symbol || CLS_ICON[cls.key] || '') : '') +
           (notes[nodeId] ? ' 📝' : '') + '</button>';
       }).join('');
-      rows.push('<div class="rv-mv-row"><span class="num">' + (i / 2 + 1) + '.</span>' + cells + '</div>');
+      rows.push('<div class="rv-mv-row" role="listitem"><span class="num" aria-hidden="true">' + (i / 2 + 1) + '.</span>' + cells + '</div>');
     }
     el.innerHTML = rows.join('');
     $$('.rv-mv', el).forEach(function (b) {
       b.onclick = function () { showPly(Number(b.dataset.ply)); };
     });
+    /* Roving tabindex: frecce/Home/End spostano focus E selezione
+       (showPly), Tab entra una volta sola sulla mossa corrente.
+       onkeydown (proprietà) = niente handler duplicati a re-render. */
+    el.onkeydown = function (e) {
+      var btn = e.target && e.target.closest ? e.target.closest('.rv-mv') : null;
+      if (!btn || !el.contains(btn)) return;
+      var cur = Number(btn.dataset.ply), target = null;
+      if (e.key === 'ArrowRight') target = cur + 1;
+      else if (e.key === 'ArrowLeft') target = cur - 1;
+      else if (e.key === 'ArrowDown') target = cur + 2;
+      else if (e.key === 'ArrowUp') target = cur - 2;
+      else if (e.key === 'Home') target = 0;
+      else if (e.key === 'End') target = moves.length - 1;
+      else return;
+      e.preventDefault();
+      target = clamp(target, 0, moves.length - 1);
+      if (target === cur) return;
+      showPly(target);
+      var next = el.querySelector('.rv-mv[data-ply="' + target + '"]');
+      if (next) { try { next.focus({ preventScroll: true }); } catch (err) { next.focus(); } }
+    };
     markMoveList();
   }
   function markMoveList() {
@@ -9419,6 +9552,7 @@ function mountReview(rootEl, ctx) {
       var on = Number(b.dataset.ply) === curPly;
       var branchPoint = on && mode === 'explore' && !RT.node().original;
       b.classList.toggle('cur', on && !branchPoint);
+      b.tabIndex = on ? 0 : -1; /* roving: solo la corrente è tabbabile */
       b.classList.toggle('branch-point', branchPoint);
       b.setAttribute('aria-current', on && !branchPoint ? 'true' : 'false');
       if (branchPoint) b.title = 'Punto di diramazione: sei in variante da qui';
@@ -9635,10 +9769,15 @@ function mountReview(rootEl, ctx) {
     };
   });
   var noteEl = $('.rv-note', rootEl);
-  if (noteEl) noteEl.addEventListener('focus', function () { stopAutoplay(); });
+  var noteNodeId = null; /* nodo catturato al focus: la nota resta sua
+     anche se la posizione cambia mentre il campo è focalizzato */
+  if (noteEl) noteEl.addEventListener('focus', function () {
+    stopAutoplay(); noteNodeId = currentNodeId();
+  });
+  if (noteEl) noteEl.addEventListener('blur', function () { noteNodeId = null; });
   if (noteEl) noteEl.addEventListener('input', function () {
     stopAutoplay(); /* scrivere una nota ferma l'autoplay */
-    var id = currentNodeId();
+    var id = noteNodeId || currentNodeId();
     if (noteEl.value.trim()) notes[id] = noteEl.value.slice(0, 2000);
     else delete notes[id];
     persist();
@@ -10293,7 +10432,7 @@ function screenProgressi(view, arg) {
   var allHistory = historyEntries();
   var histFilter = 'tutte';
   var shownGames = 30;
-  function renderGamesList(restoreMoreFocus) {
+  function renderGamesList(focusIndex) {
     var list = allHistory.filter(function (g) {
       return histFilter === 'tutte' || historyKind(g) === histFilter;
     });
@@ -10305,7 +10444,7 @@ function screenProgressi(view, arg) {
         '</div>';
       return;
     }
-    var lastGameBtn = null;
+    var gameBtns = [];
     list.slice(0, shownGames).forEach(function (g) {
       var names = analysisNames(g);
       var opening = historyOpeningText(g);
@@ -10326,17 +10465,21 @@ function screenProgressi(view, arg) {
             : '<span class="muted">analizza ›</span>')) + '</span>';
       b.onclick = function () { go('partita', { game: g }); };
       gamesEl.appendChild(b);
-      lastGameBtn = b;
+      gameBtns.push(b);
     });
-    if (restoreMoreFocus && list.length <= shownGames && lastGameBtn)
-      lastGameBtn.focus();
+    /* Focus sulla PRIMA partita appena rivelata da "Mostra altre":
+       niente salto in fondo alla lista né focus perso. */
+    if (typeof focusIndex === 'number' && gameBtns.length)
+      gameBtns[Math.min(focusIndex, gameBtns.length - 1)].focus();
     if (list.length > shownGames) {
       var more = document.createElement('button');
       more.className = 'btn block'; more.type = 'button';
       more.textContent = 'Mostra altre partite (' + (list.length - shownGames) + ' rimanenti)';
-      more.onclick = function () { shownGames += 30; renderGamesList(true); };
+      more.onclick = function () {
+        var firstNew = shownGames; shownGames += 30;
+        renderGamesList(firstNew);
+      };
       gamesEl.appendChild(more);
-      if (restoreMoreFocus) more.focus();
     }
   }
   $$('#pg-hist-filter button', view).forEach(function (b) {
@@ -10504,23 +10647,36 @@ function screenProgressi(view, arg) {
     reader.onload = function () {
       try {
         if (String(reader.result).length > 32 * 1024 * 1024) { toast('Backup troppo grande (oltre 32 MB): ripristino rifiutato.'); return; }
-        var imported = CC.store && CC.store.importBackup ? CC.store.importBackup(String(reader.result)) : mergeState(JSON.parse(String(reader.result)));
-        var cnt = function (s, f) { return Array.isArray(s && s[f]) ? s[f].length : 0; };
-        var emptyFile = !cnt(imported, 'games') && !cnt(imported, 'studies') &&
-          !cnt(imported, 'mistakes') && !cnt(imported, 'friendGames');
+        var backupJson = String(reader.result);
+        /* Preview PURA per i conteggi: nessun effetto sullo stato finché
+           non confermi (annulla = niente). Il commit vero avviene solo
+           dopo la conferma, con importBackup(json) senza preview. */
+        var preview = CC.store && CC.store.importBackup
+          ? CC.store.importBackup(backupJson, { preview: true })
+          : mergeState(JSON.parse(backupJson));
+        var cnt = function (s, f) {
+          var v = s && s[f];
+          return Array.isArray(v) ? v.length
+            : (typeof v === 'number' && isFinite(v) ? v : 0);
+        };
+        var emptyFile = !cnt(preview, 'games') && !cnt(preview, 'studies') &&
+          !cnt(preview, 'mistakes') && !cnt(preview, 'friendGames');
         confirmModal('Ripristinare il backup?',
-          'Nel file: ' + cnt(imported, 'games') + ' partite, ' +
-          cnt(imported, 'studies') + ' studi, ' + cnt(imported, 'mistakes') +
+          'Nel file: ' + cnt(preview, 'games') + ' partite, ' +
+          cnt(preview, 'studies') + ' studi, ' + cnt(preview, 'mistakes') +
           ' errori. Ora hai: ' + cnt(state, 'games') + ' partite, ' +
           cnt(state, 'studies') + ' studi, ' + cnt(state, 'mistakes') +
           ' errori. I dati attuali verranno sostituiti.' +
           (emptyFile ? ' Attenzione: il file sembra vuoto.' : ''),
           'Ripristina').then(function (ok) {
-          if (ok) {
+          if (!ok) return; /* annulla: preview pura, nessun effetto */
+          try {
+            var imported = CC.store && CC.store.importBackup
+              ? CC.store.importBackup(backupJson) : preview;
             state = mergeState(imported);
             clearAuxStorageKeys(); /* come il reset: via note revisione/nome live/guest-id vecchi */
             save(true); applyTheme(); toast('Backup ripristinato ✓'); go('oggi');
-          }
+          } catch (err) { toast('Backup non valido: ' + (err.message || err)); }
         });
       } catch (err) { toast('Backup non valido: ' + (err.message || err)); }
       e.target.value = '';
