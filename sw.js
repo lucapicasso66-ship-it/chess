@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+940d4947d7cd';
+var APP_VERSION = '1.0.0+81e79a519b10';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -534,8 +534,10 @@ self.addEventListener('fetch', function (event) {
      *   o portale) non deve mai sostituirlo. Cachare il resto era
      *   solo superficie di avvelenamento/quota senza beneficio.
      * - navigazione: contenuto validato come index (marker app,
-     *   contentOnly perche' l'URL puo' essere '/'), put su richiesta
-     *   e su './index.html', la chiave cercata per prima.
+     *   contentOnly perche' l'URL puo' essere '/'), put SOLO su
+     *   './index.html', la chiave cercata per prima. Mai sotto l'URL
+     *   completo: la query di un link amico (nomi/mosse) resterebbe
+     *   persistente in Cache Storage e accumulerebbe copie.
      * La risposta viene comunque servita com'e': la validazione
      * decide solo la cache, non blocca la pagina. */
     if (!response || !response.ok || response.type !== 'basic' ||
@@ -546,10 +548,9 @@ self.addEventListener('fetch', function (event) {
     var entry = isNavigation ? './index.html'
       : runtimePrecacheEntry(url);
     if (!entry) { cacheWriteDone(); return response; }
-    var copy, indexCopy = null;
+    var copy;
     try {
       copy = response.clone();
-      if (isNavigation) indexCopy = response.clone();
     } catch (e) { cacheWriteDone(); return response; }
     /* validate puo' lanciare in sincrono (CT HTML, redirect): wrap
        come in cachedValid, altrimenti il throw sfugge al fetch.
@@ -563,9 +564,9 @@ self.addEventListener('fetch', function (event) {
     }).then(function () {
       return caches.open(CACHE);
     }).then(function (cache) {
-      var jobs = [cache.put(isNavigation ? request : entry, copy)];
-      if (indexCopy) jobs.push(cache.put('./index.html', indexCopy));
-      return Promise.all(jobs);
+      /* Navigazione: solo la chiave canonica './index.html' (entry),
+         mai request con la sua query (vedi sopra). */
+      return cache.put(entry, copy);
     }).then(cacheWriteDone, cacheWriteDone);
     return response;
   }
@@ -650,7 +651,31 @@ self.addEventListener('fetch', function (event) {
     return;
   }
 
-  /* Asset: CACHE-FIRST (veloce e offline), rete solo se manca. */
+  /* Asset: CACHE-FIRST (veloce e offline), rete solo se manca.
+   * Eccezione bypass esplicito (audit 2026-12-18): cache
+   * 'no-store'/'reload'/'no-cache' o query ?sf-repair= del repair
+   * Stockfish devono saltare la cache. Prima matchOwnCache con
+   * ignoreSearch rispondeva la copia (possibilmente corrotta) che
+   * il repair voleva sostituire: se la purge della cache falliva,
+   * il repair riceveva proprio il file rotto e non si riparava
+   * mai. Qui: rete diretta, putInCache validato sotto chiave
+   * canonica; la cache resta solo fallback se la rete manca. */
+  var bypassCache = request.cache === 'no-store' ||
+    request.cache === 'reload' || request.cache === 'no-cache' ||
+    url.searchParams.has('sf-repair');
+  if (bypassCache) {
+    event.respondWith(
+      fetch(request).then(function (response) {
+        return putInCache(response, false);
+      }).catch(function () {
+        return matchOwnCache(request).then(function (cached) {
+          cacheWriteDone();
+          return cached || offlineFallback();
+        });
+      })
+    );
+    return;
+  }
   event.respondWith(
     matchOwnCache(request).then(function (cached) {
       if (cached) { cacheWriteDone(); return cached; }

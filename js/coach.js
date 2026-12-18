@@ -185,22 +185,35 @@
        bestmove del motore (due matti in 1: ne giochi uno, il motore
        ne preferiva un altro) e mateAfter non e' riportato (la
        posizione dopo e' terminale, cpAfter clampato a +-1500):
-       non e' un'occasione mancata. Prove, in ordine: mateAfter a
-       favore di chi muove; cpAfter a livello matto per chi muove
-       (>=1400: mateToCp vale 1490 per matto in 1, 1400 = matto
-       in 10); fenBefore+uci che e' scacco matto sulla scacchiera.
+       non e' un'occasione mancata. Tre casi distinti:
+       - deliveredMate: fenBefore+uci applicata sulla scacchiera e'
+         scacco matto. Se applyUci riesce la prova e' AUTORITATIVA
+         in entrambi i sensi: se NON e' matto, nessuna euristica cp
+         puo' dichiararlo tale (cpAfter>=1400 con mossa non matto e
+         mateAfter null = occasione mancata vera, es. matto in 1
+         disponibile e giocata una mossa che resta +14).
+       - stillForcedMate: mateAfter a favore di chi muove (matto
+         forzato ancora in mano, anche se non dato subito): sopprime
+         il tag.
+       - euristica cpAfter>=1400 (>=1400: mateToCp vale 1490 per
+         matto in 1, 1400 = matto in 10): SOLO senza prova
+         scacchiera (fen/uci assenti o mossa non applicabile).
        Sovrascrive anche un wasMateMissed dichiarato dal chiamante
-       con la stessa logica incompleta. Il vero mate-missed (matto
-       in 1 disponibile, giocata una mossa non matto con cpAfter
-       sotto soglia) resta marcato. */
-    var playedMate = mateAfterForMover;
-    if (!playedMate && isNum(input.cpAfter)) {
+       con la stessa logica incompleta. */
+    var deliveredMate = false;
+    var boardProof = false;
+    if (input.fenBefore && playedUciCls) {
+      var mateRes = applyUci(input.fenBefore, playedUciCls);
+      if (mateRes) {
+        boardProof = true;
+        deliveredMate = mateRes.chess.isCheckmate();
+      }
+    }
+    var stillForcedMate = mateAfterForMover;
+    var playedMate = deliveredMate || stillForcedMate;
+    if (!playedMate && !boardProof && isNum(input.cpAfter)) {
       var cpAfterForMover = color === 'w' ? input.cpAfter : -input.cpAfter;
       if (cpAfterForMover >= 1400) playedMate = true;
-    }
-    if (!playedMate && input.fenBefore && playedUciCls) {
-      var mateRes = applyUci(input.fenBefore, playedUciCls);
-      if (mateRes && mateRes.chess.isCheckmate()) playedMate = true;
     }
     var wasMateMissed = !playedMate && (!!input.wasMateMissed ||
       (mateForMover && !mateAfterForMover && !isBestMove));

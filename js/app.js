@@ -799,6 +799,7 @@ function modal(html, onClose) {
   setTimeout(function () { try { focusEl.focus(); } catch (e) {} }, 0);
   return box;
 }
+function modalOpen() { var r = $('#modal-root'); return !!(r && r.firstChild); }
 function closeModal() {
   var r = $('#modal-root'), h = modalOnClose;
   var wasOpen = !!(r && r.firstChild) || modalFocusStack.length > 0;
@@ -2002,8 +2003,8 @@ Board.prototype.renderArrows = function () {
   }).join('');
 };
 Board.prototype.setArrows = function (arrows) { this.arrows = arrows || []; this.renderArrows(); };
-Board.prototype.setPosition = function (chess, lastMove) { if (chess) this.chess = chess; this.lastMove = lastMove || null; this.selected = null; this.hintSquare = null; this.arrows = []; this.render(); }; /* frecce indizio mai stantie: chi le vuole (revisione) le reimposta dopo */
-Board.prototype.flip = function () { this.orientation = this.orientation === 'w' ? 'b' : 'w'; this.render(); };
+Board.prototype.setPosition = function (chess, lastMove) { if (this.drag) this.cancelDrag(); /* posizione cambiata sotto un drag (secondo dito: Annulla/Patta/...): niente commit nel contesto nuovo */ if (chess) this.chess = chess; this.lastMove = lastMove || null; this.selected = null; this.hintSquare = null; this.arrows = []; this.render(); }; /* frecce indizio mai stantie: chi le vuole (revisione) le reimposta dopo */
+Board.prototype.flip = function () { if (this.drag) this.cancelDrag(); this.orientation = this.orientation === 'w' ? 'b' : 'w'; this.render(); };
 Board.prototype.tapSquare = function (sq, withDrag, e) {
   this.focusSq = sq;
   if (this.selected && sq !== this.selected) {
@@ -2013,11 +2014,13 @@ Board.prototype.tapSquare = function (sq, withDrag, e) {
   if (this.canMovePiece(sq)) {
     this.selected = sq;
     if (withDrag) this.drag = { from: sq, x: e.clientX, y: e.clientY, moved: false,
-      piece: this.chess.get(sq), pointerId: e ? e.pointerId : null };
+      piece: this.chess.get(sq), pointerId: e ? e.pointerId : null,
+      fen: this.chess.fen(), orientation: this.orientation }; /* snapshot: commit solo nello stesso contesto */
     this.render();
   } else { this.selected = null; this.render(); }
 };
 Board.prototype.keyDown = function (e) {
+  if (modalOpen()) return; /* tastiera dietro una modale: niente mosse */
   var sqEl = e.target && e.target.closest ? e.target.closest('[data-sq]') : null;
   var sq = sqEl ? sqEl.dataset.sq : this.focusSq;
   if (e.key === 'Enter' || e.key === ' ') {
@@ -2043,6 +2046,7 @@ Board.prototype.pointerDown = function (e) {
   if (e.isPrimary === false) return;
   if (e.button != null && e.button !== 0) return;
   if (this.drag) return;
+  if (modalOpen()) return;
   if (!this.isInteractive()) return;
   var sq = this.squareAt(e.clientX, e.clientY); if (!sq) return;
   e.preventDefault();
@@ -2080,6 +2084,12 @@ Board.prototype.pointerUp = function (e) {
   if (this.drag.pointerId != null && e.pointerId !== this.drag.pointerId) return;
   var drag = this.drag; this.drag = null;
   if (this.ghost) { this.ghost.remove(); this.ghost = null; }
+  /* Contesto cambiato durante il drag (Annulla/Capovolgi/Patta/Abbandona
+     con un secondo dito, o modale aperta): abortisci, non rivalutare
+     legalFrom sulla posizione nuova. */
+  if (modalOpen() || drag.fen !== this.chess.fen() || drag.orientation !== this.orientation) {
+    this.selected = null; this.render(); return;
+  }
   if (drag.moved) {
     var sq = this.squareAt(e.clientX, e.clientY);
     this.selected = null;
@@ -2482,8 +2492,8 @@ function renderPuzzle(container, opts) {
       try { var m = applyUci(chess, puzzle.moves[idx]); idx++; board.setPosition(chess, m); feedback(m.captured ? 'capture' : 'move'); }
       catch (e) { finish(false, 'Sequenza del puzzle non valida.'); return; }
       busy = false;
-      if (idx >= puzzle.moves.length) { finish(true); return; }
-      say('Tocca a te', 'Gioca col ' + (userColor === 'w' ? 'Bianco' : 'Nero') + '. Cerca scacchi, catture e minacce.');
+      if (idx >= puzzle.moves.length) { finish(true, 'Avversario: ' + sanIt(m.san) + '.'); return; }
+      say('Tocca a te', 'Avversario: ' + sanIt(m.san) + '. Gioca col ' + (userColor === 'w' ? 'Bianco' : 'Nero') + '. Cerca scacchi, catture e minacce.');
       board.render();
     }, 550);
   }
@@ -2741,7 +2751,7 @@ function renderStrategy(container, item, opts) {
   if (!item) { container.innerHTML = '<div class="feedback warn">Esercizi di strategia non disponibili.</div>'; if (opts.onDone) { var ct0 = compToken(container); ct0.later(function () { if (ct0.alive()) opts.onDone(false); }, 600); } return; }
   var chess = tryChess(item.fen);
   container.innerHTML = header(item.title || 'Strategia', item.question || 'Qual è il piano migliore?') +
-    '<div class="board-wrap"><div id="st-board"></div></div><div id="st-opts"></div><div id="st-msg"></div>' +
+    '<div class="board-wrap"><div id="st-board"></div></div><div id="st-opts"></div><div id="st-msg" aria-live="polite"></div>' +
     '<button class="btn primary block" id="st-next" disabled>Avanti</button>';
   if (chess) { var b = new Board($('#st-board', container), { chess: chess, orientation: chess.turn(), interactive: false }); onCleanup(function () { b.destroy(); }); }
   var answered = false;
@@ -2838,7 +2848,7 @@ function renderOpeningTrainer(container, arg, mode, opts) {
   var op = arg.opening, line = arg.line, moves = line.movesUci || [], notes = line.notes || {};
   var chess = newChess(), ply = 0, errors = 0, finished = false, progressCounted = false;
   var hintedPlies = {}; /* indizio contato una sola volta per posizione */
-  var ct = compToken(container), oppTimer = null;
+  var ct = compToken(container), oppTimer = null, lastOppSan = null;
   container.innerHTML = '<p class="muted small">' + esc(op.name) + ' — ' + esc(line.name) + ' · ' + (mode === 'impara' ? 'segui le mosse e il perché' : 'trova tu le mosse del repertorio') + '</p>' +
     '<div class="board-wrap"><div id="op-board"></div></div>' +
     '<div id="op-msg" class="feedback" aria-live="polite"></div>' +
@@ -2881,6 +2891,14 @@ function renderOpeningTrainer(container, arg, mode, opts) {
   function update() {
     if (!ct.alive()) return;
     var mvEl = $('#op-moves', container); if (!mvEl) return;
+    var prevB = $('#op-prev', container), nextB = $('#op-next', container);
+    if (prevB) prevB.disabled = ply <= 0;
+    if (nextB) nextB.disabled = ply >= moves.length;
+    /* Pulsante appena disabilitato col focus sopra: passalo all'altro. */
+    if (prevB && nextB && document.activeElement &&
+        ((prevB.disabled && document.activeElement === prevB && !nextB.disabled) ||
+         (nextB.disabled && document.activeElement === nextB && !prevB.disabled)))
+      (document.activeElement === prevB ? nextB : prevB).focus();
     mvEl.innerHTML = moveListHtml();
     if (ply >= moves.length) {
       finished = true;
@@ -2893,7 +2911,8 @@ function renderOpeningTrainer(container, arg, mode, opts) {
         state.openings.progress[key] = numOr(state.openings.progress[key], 0) + 1; save();
       }
       msg.className = 'feedback good';
-      msg.innerHTML = '<div class="fb-title">Linea completata ✓</div>' + esc(op.plan || 'Ora conosci il piano: sviluppo, sicurezza del re e rottura centrale.');
+      msg.innerHTML = '<div class="fb-title">Linea completata ✓</div>' + (lastOppSan ? 'Avversario: ' + esc(lastOppSan) + '. ' : '') + esc(op.plan || 'Ora conosci il piano: sviluppo, sicurezza del re e rottura centrale.');
+      lastOppSan = null;
       var doneBtn = $('#op-done', container);
       if (doneBtn) {
         doneBtn.disabled = false;
@@ -2911,7 +2930,8 @@ function renderOpeningTrainer(container, arg, mode, opts) {
       msg.innerHTML = '<div class="fb-title">Prossima mossa: ' + esc(nextSan) + '</div>' + esc(noteFor(ply) || 'Osserva cosa migliora questa mossa: sviluppo, centro o sicurezza del re.');
     } else if (chess.turn() === op.color) {
       msg.className = 'feedback';
-      msg.innerHTML = '<div class="fb-title">Tocca a te</div>Qual è la mossa del repertorio? (La nota si sblocca con Indizio.)';
+      msg.innerHTML = '<div class="fb-title">Tocca a te</div>' + (lastOppSan ? 'Avversario: ' + esc(lastOppSan) + '. ' : '') + 'Qual è la mossa del repertorio? (La nota si sblocca con Indizio.)';
+      lastOppSan = null;
     }
   }
   function maybeOpponent() {
@@ -2921,7 +2941,7 @@ function renderOpeningTrainer(container, arg, mode, opts) {
       oppTimer = ct.later(function () {
         oppTimer = null;
         if (!ct.alive() || finished) return;
-        try { var m = applyUci(chess, moves[ply]); ply++; board.setPosition(chess, m); feedback(m.captured ? 'capture' : 'move'); } catch (e) {}
+        try { var m = applyUci(chess, moves[ply]); ply++; lastOppSan = sanIt(m.san); board.setPosition(chess, m); feedback(m.captured ? 'capture' : 'move'); } catch (e) {}
         update();
       }, 500);
     }
@@ -2929,7 +2949,7 @@ function renderOpeningTrainer(container, arg, mode, opts) {
   function rebuild(toPly) {
     chess = newChess(); var last = null;
     for (var i = 0; i < toPly && i < moves.length; i++) { try { last = applyUci(chess, moves[i]); } catch (e) { break; } }
-    ply = toPly; finished = false;
+    ply = toPly; finished = false; lastOppSan = null;
     /* Da capo/indietro: Avanti (sessione) si disabilita e il vecchio
        handler muore, altrimenti si salta l'esercizio senza finirlo. */
     var doneBtn = $('#op-done', container);
@@ -3049,7 +3069,8 @@ function renderEndgame(container, eg, opts) {
       busy = false; if (finished || !ct.alive()) return;
       if (!uci) { egRetrySay(); return; }
       try { var m = applyUci(chess, uci); board.setPosition(chess, m); feedback(m.captured ? 'capture' : 'move'); } catch (e) { egRetrySay(); return; }
-      if (!checkEnd()) { msg.className = 'feedback'; msg.textContent = (engineFirst && userMoves === 0 ? 'Il motore ha mosso per primo' + (eg.id === 'zugzwang' ? ': in zugzwang chi muove è in difficoltà' : '') + '. Ora tocca a te. ' : 'Tocca a te. ') + 'Ricorda l’idea: ' + (eg.idea || 'attiva il re e migliora il pezzo peggiore.'); }
+      if (!checkEnd()) { msg.className = 'feedback'; msg.textContent = 'Avversario: ' + sanIt(m.san) + '. ' + (engineFirst && userMoves === 0 ? 'Il motore ha mosso per primo' + (eg.id === 'zugzwang' ? ': in zugzwang chi muove è in difficoltà' : '') + '. Ora tocca a te. ' : 'Tocca a te. ') + 'Ricorda l’idea: ' + (eg.idea || 'attiva il re e migliora il pezzo peggiore.'); }
+      else msg.innerHTML += ' Avversario: ' + esc(sanIt(m.san)) + '.';
     }).catch(function () { busy = false; if (ct.alive() && !finished) egRetrySay(); });
   }
   $('#eg-hint', container).onclick = function () {
@@ -3536,7 +3557,7 @@ function screenStudioPartita(view, arg) {
     '<label class="switch"><input type="checkbox" id="sg-guess" checked aria-label="Modalità indovina"><i></i></label></div>' +
     '<div class="board-wrap"><div id="sg-board"></div></div>' +
     '<div class="progress" aria-hidden="true"><i id="sg-progress" style="width:0%"></i></div>' +
-    '<div id="sg-note" class="feedback"></div><div id="sg-quiz"></div>' +
+    '<div id="sg-note" class="feedback"></div><div id="sg-quiz" aria-live="polite"></div>' +
     '<div class="controls study-controls">' +
     '<button class="btn" id="sg-start" aria-label="Inizio">⏮</button>' +
     '<button class="btn" id="sg-prev" aria-label="Mossa indietro">◀</button>' +
@@ -3748,7 +3769,7 @@ function screenStudioLezione(view, arg) {
   exEl.innerHTML = '<h2>Esercizio finale</h2><p>' +
     esc(ex.question || 'Trova la mossa migliore.') + '</p>' +
     '<div class="board-wrap"><div id="sl-ex-board"></div></div>' +
-    '<div id="sl-ex-opts"></div><div id="sl-ex-msg"></div>';
+    '<div id="sl-ex-opts"></div><div id="sl-ex-msg" aria-live="polite"></div>';
   boards.push(new Board($('#sl-ex-board', exEl),
     { chess: exChess, orientation: exChess.turn(), interactive: false }));
   var solved = false;
@@ -3882,8 +3903,8 @@ function renderPersonalPuzzle(container, puzzle) {
         board.setPosition(chess, m); feedback(m.captured ? 'capture' : 'move');
       } catch (e) { finish(false); return; }
       busy = false;
-      if (idx >= moves.length) { finish(true); return; }
-      say('Tocca a te', 'Gioca col ' + (userColor === 'w' ? 'Bianco' : 'Nero') + '.');
+      if (idx >= moves.length) { finish(true, 'Avversario: ' + sanIt(m.san) + '. '); return; }
+      say('Tocca a te', 'Avversario: ' + sanIt(m.san) + '. Gioca col ' + (userColor === 'w' ? 'Bianco' : 'Nero') + '.');
       board.render();
     }, 550);
   }
@@ -6133,8 +6154,12 @@ function screenLive(view, arg) {
     var la = liveClockLabel('opp', oppMs), lb = liveClockLabel('me', myMs);
     if (co.getAttribute('aria-label') !== la) co.setAttribute('aria-label', la);
     if (cm.getAttribute('aria-label') !== lb) cm.setAttribute('aria-label', lb);
-    /* Annuncio una tantum a 30s/10s del PROPRIO tempo. */
-    if (!over && chess.history().length) {
+    /* Annuncio a 30s/10s del PROPRIO tempo, ri-armato se il tempo
+       risale sopra soglia+isteresi (incremento/sincronizzazione) e
+       solo mentre il mio orologio corre (mio turno). */
+    if (myMs > 35000) clockAnnounced30 = false;
+    if (myMs > 15000) clockAnnounced10 = false;
+    if (!over && chess.history().length && chess.turn() === myColor) {
       if (myMs <= 10000 && !clockAnnounced10) {
         clockAnnounced10 = clockAnnounced30 = true;
         announce('Ti restano 10 secondi.');
@@ -7311,8 +7336,11 @@ function renderGame(view, game) {
       if (pair[0].getAttribute('aria-label') !== label)
         pair[0].setAttribute('aria-label', label);
     });
-    /* Annuncio una tantum a 30s/10s del PROPRIO tempo. */
-    if (clocks && !over && chess.history().length) {
+    /* Annuncio a 30s/10s del PROPRIO tempo, ri-armato se l'incremento
+       lo riporta sopra soglia+isteresi, solo col mio orologio in corsa. */
+    if (clocks && clocks[game.playerColor] > 35000) clockAnnounced30 = false;
+    if (clocks && clocks[game.playerColor] > 15000) clockAnnounced10 = false;
+    if (clocks && !over && chess.history().length && chess.turn() === game.playerColor) {
       var mine = clocks[game.playerColor];
       if (mine <= 10000 && !clockAnnounced10) {
         clockAnnounced10 = clockAnnounced30 = true;
@@ -7733,7 +7761,16 @@ function renderGame(view, game) {
     if (busy || over || !ct.alive()) return;
     if (!hasPlayerMove()) { toast('Nessuna tua mossa da annullare: aspetta la prima mossa del motore e gioca la tua.'); syncUndo(); return; }
     var undone = 0;
-    while (chess.history().length && undone < 2) { chess.undo(); undone++; if (chess.turn() === game.playerColor) break; }
+    var incMs = (clocks && TIME_CONTROLS[game.tc]) ? TIME_CONTROLS[game.tc].inc : 0;
+    while (chess.history().length && undone < 2) {
+      var histNow = chess.history({ verbose: true });
+      var undoneColor = histNow.length ? histNow[histNow.length - 1].color : null;
+      chess.undo(); undone++;
+      /* Niente farming dell'incremento: ogni semimossa annullata
+         restituisce il suo incremento (il tempo pensato resta speso). */
+      if (incMs && undoneColor) clocks[undoneColor] = Math.max(0, clocks[undoneColor] - incMs);
+      if (chess.turn() === game.playerColor) break;
+    }
     board.setArrows([]); board.hintSquare = null; hintLevel = 0;
     lastEngineInfo = ''; maiaInfoHtml = ''; renderMaiaInfo();
     persist(); refresh(chess.history({ verbose: true }).slice(-1)[0] || null); syncUndo();
@@ -8953,7 +8990,7 @@ function mountReview(rootEl, ctx) {
     '<div class="eval-bar"><i class="rv-eval-fill" style="width:50%"></i></div>' +
     '<span class="eval-num rv-eval-num">—</span></div>' +
     '<div class="board-wrap"><div class="rv-board"></div></div>' +
-    '<div class="rv-status feedback" aria-live="polite"></div>' +
+    '<div class="rv-status feedback" aria-live="polite" tabindex="-1"></div>' +
     '<div class="seg rv-beforeafter" role="group" aria-label="Posizione prima o dopo la mossa">' +
     '<button type="button" data-v="before" aria-pressed="false">Prima della mossa</button>' +
     '<button type="button" data-v="after" class="on" aria-pressed="true">Dopo la mossa</button></div>' +
@@ -9286,7 +9323,46 @@ function mountReview(rootEl, ctx) {
         }).catch(function () {});
     }
   }
+  /* Focus revisione: i re-render (linee motore, breadcrumb, card
+     explore che si nasconde) distruggono l'elemento focalizzato.
+     Cattura un selettore stabile prima e rifocalizza l'equivalente
+     dopo; se sparito/nascosto/disabilitato, fallback a .rv-status.
+     Se il focus e' sopravvissuto visibile, non toccare nulla. */
+  function captureRvFocus() {
+    var a = document.activeElement;
+    if (!a || a === document.body || !rootEl.contains(a) || !a.dataset) return null;
+    var escAttr = function (v) { return String(v).replace(/["\\]/g, ''); };
+    if (a.dataset.line != null) {
+      var cls = a.classList.contains('rv-line-insert') ? 'rv-line-insert'
+        : a.classList.contains('rv-pv-token') ? 'rv-pv-token' : 'rv-line-play';
+      return '.' + cls + '[data-line="' + escAttr(a.dataset.line) + '"]' +
+        (a.dataset.step != null ? '[data-step="' + escAttr(a.dataset.step) + '"]' : '');
+    }
+    if (a.dataset.node) return '[data-node="' + escAttr(a.dataset.node) + '"]';
+    if (a.dataset.act) return '[data-act="' + escAttr(a.dataset.act) + '"]';
+    if (a.dataset.ply != null && a.classList.contains('rv-mv'))
+      return '.rv-mv[data-ply="' + escAttr(a.dataset.ply) + '"]';
+    if (a.dataset.deep != null) return '[data-deep="' + escAttr(a.dataset.deep) + '"]';
+    if (a.dataset.v) return '.rv-beforeafter [data-v="' + escAttr(a.dataset.v) + '"]';
+    return null;
+  }
+  function restoreRvFocus(sel) {
+    if (!sel) return;
+    var a = document.activeElement;
+    var lost = !a || a === document.body || !a.isConnected ||
+      (a.closest && a.closest('[hidden]'));
+    if (!lost) return; /* focus sopravvissuto: niente furto */
+    var el = null;
+    try { el = $(sel, rootEl); } catch (e) {}
+    if (!el || el.disabled || (el.closest && el.closest('[hidden]')))
+      el = $('.rv-status', rootEl);
+    if (el && el.focus) {
+      try { el.focus({ preventScroll: true }); }
+      catch (e) { try { el.focus(); } catch (e2) {} }
+    }
+  }
   function renderEngine() {
+    var focusSel = captureRvFocus();
     var liveEl = $('.rv-live', rootEl), linesEl = $('.rv-lines', rootEl);
     if (!liveEl || !linesEl) return;
     var fen = currentFen();
@@ -9296,11 +9372,13 @@ function mountReview(rootEl, ctx) {
         ? 'Scacco matto: vince il ' + (c.turn() === 'w' ? 'Nero' : 'Bianco') + '.'
         : 'Patta.';
       linesEl.innerHTML = '';
+      restoreRvFocus(focusSel);
       return;
     }
     if (!liveEval || liveEval.fen !== fen || !liveEval.lines.length) {
       liveEl.innerHTML = '<span class="spin"></span> Stockfish valuta la posizione…';
       linesEl.innerHTML = '';
+      restoreRvFocus(focusSel);
       return;
     }
     var top = liveEval.lines[0];
@@ -9339,13 +9417,15 @@ function mountReview(rootEl, ctx) {
         toast('Linea del motore inserita come variante: navigala con Indietro/Avanti ramo.');
       };
     });
+    restoreRvFocus(focusSel);
   }
   function renderDeep() {
+    var focusSel = captureRvFocus();
     var out = $('.rv-deep-out', rootEl);
     if (!out || !deepEval) return;
     var fen = deepEval.fen;
     var lines = deepEval.lines.slice(0, 5);
-    if (!lines.length) { out.innerHTML = '<p class="muted">Nessuna linea dall’approfondimento.</p>'; return; }
+    if (!lines.length) { out.innerHTML = '<p class="muted">Nessuna linea dall’approfondimento.</p>'; restoreRvFocus(focusSel); return; }
     var best = lines[0];
     var playedTxt = '';
     if (mode === 'review' && analyses && analyses[reviewPly] && showBefore) {
@@ -9391,6 +9471,7 @@ function mountReview(rootEl, ctx) {
         requestEval(currentFen(), { immediate: true });
       };
     });
+    restoreRvFocus(focusSel);
   }
   function renderStatus() {
     var el = $('.rv-status', rootEl);
@@ -9452,6 +9533,7 @@ function mountReview(rootEl, ctx) {
       '<p class="small muted">Vuoi provare altro? Muovi direttamente sulla scacchiera: parte una variante da qui.</p>';
   }
   function renderBreadcrumb() {
+    var focusSel = captureRvFocus();
     var crumb = $('.rv-crumb', rootEl), alts = $('.rv-alts', rootEl);
     if (!crumb || !alts) return;
     var path = RT.path(RT.currentId);
@@ -9496,6 +9578,7 @@ function mountReview(rootEl, ctx) {
     if (del) del.disabled = !cur.parent || cur.original;
     var prom = $('[data-act="bpromote"]', rootEl);
     if (prom) prom.disabled = cur.original && RT.path(cur.id).every(function (n) { return n.original; });
+    restoreRvFocus(focusSel);
   }
   function renderMoveList() {
     var el = $('.rv-moves', rootEl);
@@ -9556,6 +9639,10 @@ function mountReview(rootEl, ctx) {
       b.classList.toggle('branch-point', branchPoint);
       b.setAttribute('aria-current', on && !branchPoint ? 'true' : 'false');
       if (branchPoint) b.title = 'Punto di diramazione: sei in variante da qui';
+      else {
+        var aCls = analyses && analyses[Number(b.dataset.ply)];
+        b.title = (aCls && aCls.classification) ? aCls.classification.label : 'Rivedi questa mossa';
+      }
       if (on) {
         /* Scroll SOLO dentro la lista: mai la pagina (board fuori schermo). */
         var top = b.offsetTop - el.offsetTop;
@@ -9602,6 +9689,7 @@ function mountReview(rootEl, ctx) {
     });
   }
   function renderAll() {
+    var focusSel = captureRvFocus();
     var fen = currentFen();
     var last = null, arrows = [];
     if (mode === 'explore') {
@@ -9662,6 +9750,7 @@ function mountReview(rootEl, ctx) {
     if (noteEl && document.activeElement !== noteEl)
       noteEl.value = notes[currentNodeId()] || '';
     renderEngine();
+    restoreRvFocus(focusSel);
   }
   /* controlli */
   $$('.rv-beforeafter button', rootEl).forEach(function (b) {
@@ -9775,12 +9864,22 @@ function mountReview(rootEl, ctx) {
     stopAutoplay(); noteNodeId = currentNodeId();
   });
   if (noteEl) noteEl.addEventListener('blur', function () { noteNodeId = null; });
+  var noteMarkTimer = null;
   if (noteEl) noteEl.addEventListener('input', function () {
     stopAutoplay(); /* scrivere una nota ferma l'autoplay */
     var id = noteNodeId || currentNodeId();
     if (noteEl.value.trim()) notes[id] = noteEl.value.slice(0, 2000);
     else delete notes[id];
     persist();
+    /* Indicatore 📝 su lista mosse/breadcrumb senza aspettare un
+       cambio posizione (debounced; il focus resta nella textarea). */
+    if (noteMarkTimer) clearTimeout(noteMarkTimer);
+    noteMarkTimer = setTimeout(function () {
+      noteMarkTimer = null;
+      if (destroyed) return;
+      renderMoveList();
+      if (mode === 'explore') renderBreadcrumb();
+    }, 400);
   });
   function pgnHeaders() {
     var h = { Event: 'Scacchi Coach — revisione', Site: 'Offline',
@@ -10391,7 +10490,7 @@ function screenProgressi(view, arg) {
     '<div class="card"><h3 style="margin-top:0">⬇ Importa partite online</h3>' +
     '<p class="muted">Chess.com e Lichess: scarica, analizza in batch e scopri i tuoi pattern.</p>' +
     '<button class="btn primary block" id="pg-import">Importa partite</button></div>' +
-    '<h2 id="pg-history">🕘 Cronologia partite</h2>' +
+    '<h2 id="pg-history" tabindex="-1">🕘 Cronologia partite</h2>' +
     '<p class="muted small">Tutte le partite: giocate in app, importate e con amici. ' +
     'Tocca una partita: puoi rivederla subito sulla scacchiera con varianti, ' +
     'oppure analizzarla per voto ed errori.</p>' +
@@ -10689,10 +10788,14 @@ function screenProgressi(view, arg) {
     /* Ingresso da Gioca: porta davvero alla lista, non in cima a Progressi. */
     setTimeout(function () {
       var h = $('#pg-history', view);
-      if (h && h.scrollIntoView) {
-        try { h.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+      if (!h) return;
+      var reduced = false;
+      try { reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) {}
+      if (h.scrollIntoView) {
+        try { h.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' }); }
         catch (e) { h.scrollIntoView(); }
       }
+      try { h.focus({ preventScroll: true }); } catch (e) { try { h.focus(); } catch (e2) {} }
     }, 0);
   }
 }
@@ -10775,8 +10878,8 @@ function screenPosizione(view, arg) {
   if (!chess) { view.innerHTML = '<div class="feedback bad">Posizione non valida.</div>'; return; }
   view.innerHTML = backBtn('progressi', 'Progressi') + header('Studio posizione', 'Tocca a ' + (chess.turn() === 'w' ? 'Bianco' : 'Nero') + '. Puoi muovere entrambi i colori o chiedere al motore.') +
     '<div class="board-wrap"><div id="pos-board"></div></div>' +
-    '<div id="pos-msg" class="feedback">FEN: <span class="small">' + esc(chess.fen()) + '</span></div>' +
-    '<div class="controls"><button class="btn primary" id="pos-analyze">Analizza</button><button class="btn" id="pos-undo">↩ Indietro</button>' +
+    '<div id="pos-msg" class="feedback" aria-live="polite" tabindex="-1"></div>' +
+    '<div class="controls"><button class="btn primary" id="pos-analyze">Analizza</button><button class="btn" id="pos-undo" disabled>↩ Indietro</button>' +
     '<button class="btn" id="pos-flip">⇅ Capovolgi</button><button class="btn" id="pos-play">Gioca da qui</button></div>';
   bindBack(view);
   var ct = compToken(view);
@@ -10789,11 +10892,23 @@ function screenPosizione(view, arg) {
       applyUci(chess, from + to + (promo || ''));
       posToken++; /* invalida un'analisi in corso sulla vecchia posizione */
       board.setPosition(chess, mv); board.setArrows([]);
-      $('#pos-msg', view).innerHTML = 'Ultima mossa: <strong>' + esc(sanIt(mv.san)) + '</strong> · FEN: <span class="small">' + esc(chess.fen()) + '</span>';
+      renderPosMsg('Ultima mossa: <strong>' + esc(sanIt(mv.san)) + '</strong>');
       return Promise.resolve(true);
     }
   });
   onCleanup(function () { board.destroy(); });
+  function renderPosMsg(prefix) {
+    var msgEl = $('#pos-msg', view); if (!msgEl) return;
+    msgEl.innerHTML = (prefix ? prefix + ' · ' : '') +
+      'Tocca a <strong>' + (chess.turn() === 'w' ? 'Bianco' : 'Nero') + '</strong>' +
+      ' · FEN: <span class="small">' + esc(chess.fen()) + '</span>';
+    var undoB = $('#pos-undo', view);
+    if (undoB) {
+      undoB.disabled = !chess.history().length;
+      if (undoB.disabled && document.activeElement === undoB) msgEl.focus();
+    }
+  }
+  renderPosMsg('');
   $('#pos-analyze', view).onclick = function () {
     if (!engineReady()) { toast('Motore non disponibile.'); return; }
     var msg = $('#pos-msg', view); msg.innerHTML = '<span class="spin"></span> Analizzo…';
@@ -10813,7 +10928,15 @@ function screenPosizione(view, arg) {
         msg.textContent = 'Analisi non riuscita.';
     });
   };
-  $('#pos-undo', view).onclick = function () { posToken++; chess.undo(); board.setPosition(chess, null); board.setArrows([]); };
+  $('#pos-undo', view).onclick = function () {
+    if (!chess.history().length) return;
+    posToken++;
+    var undoneMv = chess.undo();
+    var histLeft = chess.history({ verbose: true });
+    board.setPosition(chess, histLeft.length ? histLeft[histLeft.length - 1] : null);
+    board.setArrows([]);
+    renderPosMsg(undoneMv ? 'Annullata: <strong>' + esc(sanIt(undoneMv.san)) + '</strong>' : '');
+  };
   $('#pos-flip', view).onclick = function () { board.flip(); };
   $('#pos-play', view).onclick = function () {
     confirmOverwriteCurrentGame().then(function (ok) {

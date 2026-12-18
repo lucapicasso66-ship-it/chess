@@ -348,37 +348,103 @@
    * (rigenerabili): se al reload il payload IndexedDB ha id diversi
    * da quelli salvati col leggero, la scrittura pesanti era fallita
    * (quota) e partite nuove mancano: hydrate lo segnala invece di
-   * farle sparire in silenzio. */
-  function heavyMarkerSignature(heavy) {
+   * farle sparire in silenzio.
+   * Vista FILTRATA con gli stessi predicati di drop dei sanitizer
+   * (audit 2026-12-18): prima sig/counts venivano dallo stato grezzo
+   * mentre il payload IndexedDB e' sanitizzato, quindi un record
+   * che sanitize scarta (studio vuoto, puzzle personale con FEN
+   * invalida, errore senza UCI, partita fantasma) o un duplicato
+   * produceva un falso mismatch a ogni reload. Qui si replicano
+   * solo i predicati economici di sopravvivenza + dedup + cap +
+   * timestamp clampati come in sanitize: niente sanitize completo
+   * dei pesanti a ogni save leggero. */
+  function heavyRecordSurvives(field, r) {
+    if (!isPlainObject(r)) return false;
+    var firstUci = function (v) {
+      return Array.isArray(v) && v.length > 0 && isUci(v[0]);
+    };
+    if (field === 'games') {
+      return firstUci(r.movesUci) ||
+        (typeof r.pgn === 'string' && !!r.pgn.trim());
+    }
+    if (field === 'studies') {
+      return firstUci(r.movesUci) ||
+        (typeof r.pgn === 'string' && !!r.pgn);
+    }
+    if (field === 'personalPuzzles') {
+      return !!cleanFen(r.fen) && firstUci(r.moves);
+    }
+    if (field === 'mistakes') {
+      return !!cleanFen(r.fen) &&
+        (isUci(r.playedUci) || isUci(r.move)) && isUci(r.bestUci);
+    }
+    return true; /* friendGames: basta l'id pulito, controllato fuori */
+  }
+
+  /* Timestamp come lo vedra' cleanCollection sul record sanitizzato
+   * (clamp [0, now+DAY], default now/0): il grezzo con date stringa
+   * o future sceglieva vincitori/cap diversi dal payload. */
+  function heavyMarkerTime(field, r) {
+    var cap = Date.now() + DAY;
+    function cl(v, fb) { return clampNum(v, 0, cap, fb); }
+    if (field === 'games') return cl(r.date, Date.now());
+    if (field === 'mistakes') {
+      return Math.max(cl(r.createdAt, Date.now()), cl(r.lastSeenAt, 0),
+        cl(r.lastReviewedAt, 0));
+    }
+    if (field === 'friendGames') {
+      return Math.max(cl(r.createdAt, Date.now()), cl(r.updatedAt, Date.now()));
+    }
+    return cl(r.createdAt, Date.now()); /* studies, personalPuzzles */
+  }
+
+  /* Selezione id per collezione come sanitizeHeavy: sopravvissuti,
+   * dedup per id pulito (vince il timestamp maggiore), cap sui piu'
+   * recenti. Ritorna {field: [id...]} non ordinati. */
+  function heavyMarkerSelection(heavy) {
     var caps = { games: MAX_GAMES, studies: MAX_STUDIES,
       personalPuzzles: MAX_PERSONAL_PUZZLES, friendGames: MAX_FRIEND_GAMES,
       mistakes: MAX_MISTAKES };
-    var parts = [];
+    var out = {};
     HEAVY_FIELDS.forEach(function (f) {
       var byId = Object.create(null), recs = [];
       (heavy && Array.isArray(heavy[f]) ? heavy[f] : []).forEach(function (r, i) {
         var id = (r && typeof r.id === 'string') ? cleanId(r.id) : '';
-        if (!id) return;
+        if (!id || !heavyRecordSurvives(f, r)) return;
+        var t = heavyMarkerTime(f, r);
         var prev = byId[id];
-        if (!prev) { byId[id] = { id: id, r: r, i: i }; recs.push(byId[id]); }
-        else if (heavyRecordTime(f, r) > heavyRecordTime(f, prev.r)) {
-          prev.r = r; prev.i = i;
+        if (!prev) {
+          byId[id] = { id: id, t: t, i: i };
+          recs.push(byId[id]);
+        } else if (t > prev.t) {
+          prev.t = t; prev.i = i;
         }
       });
-      /* Oltre cap sanitizeHeavy tiene i piu' recenti: stessa selezione,
-       * altrimenti mismatch falso a ogni reload sopra il cap. */
       if (recs.length > caps[f]) {
         recs.sort(function (a, b) {
-          return (heavyRecordTime(f, a.r) - heavyRecordTime(f, b.r)) ||
-            (a.i - b.i);
+          return (a.t - b.t) || (a.i - b.i);
         });
         recs = recs.slice(-caps[f]);
       }
-      var ids = recs.map(function (e) { return e.id; }).sort();
-      parts.push(f + ':' + ids.join(','));
+      out[f] = recs.map(function (e) { return e.id; });
+    });
+    return out;
+  }
+
+  function heavyMarkerSignature(heavy) {
+    var sel = heavyMarkerSelection(heavy);
+    var parts = HEAVY_FIELDS.map(function (f) {
+      return f + ':' + sel[f].slice().sort().join(',');
     });
     var joined = parts.join('|');
     return hashSuffix(joined) + '.' + joined.length;
+  }
+
+  function heavyMarkerCounts(heavy) {
+    var sel = heavyMarkerSelection(heavy);
+    var counts = {};
+    HEAVY_FIELDS.forEach(function (f) { counts[f] = sel[f].length; });
+    return counts;
   }
 
   /* Sfratto LRU delle cache analisi oltre tetto conteggio/byte stimati:
@@ -535,18 +601,31 @@
   function cleanFen(v) {
     if (!(typeof v === 'string' && v.length <= 200 && FEN_RE.test(v.trim()))) return null;
     var fen = v.trim(), rows = fen.split(' ')[0].split('/');
-    var wk = 0, bk = 0;
+    var wk = 0, bk = 0, wp = 0, bp = 0, wkPos = null, bkPos = null;
     for (var i = 0; i < 8; i++) {
       var sum = 0;
       for (var j = 0; j < rows[i].length; j++) {
         var ch = rows[i][j];
         if (ch >= '1' && ch <= '8') sum += ch.charCodeAt(0) - 48;
-        else { sum++; if (ch === 'K') wk++; if (ch === 'k') bk++;
-          if ((ch === 'p' || ch === 'P') && (i === 0 || i === 7)) return null; }
+        else {
+          if (ch === 'K') { wk++; wkPos = [i, sum]; }
+          if (ch === 'k') { bk++; bkPos = [i, sum]; }
+          if (ch === 'P') wp++;
+          if (ch === 'p') bp++;
+          sum++;
+          if ((ch === 'p' || ch === 'P') && (i === 0 || i === 7)) return null;
+        }
       }
       if (sum !== 8) return null;
     }
-    return (wk === 1 && bk === 1) ? fen : null;
+    if (wk !== 1 || bk !== 1) return null;
+    /* Posizioni impossibili che chess.js rifiuterebbe o gestirebbe
+       male a valle: re adiacenti (anche in diagonale) e piu' di 8
+       pedoni per colore (promozioni incluse: i pedoni non nascono). */
+    if (Math.abs(wkPos[0] - bkPos[0]) <= 1 &&
+        Math.abs(wkPos[1] - bkPos[1]) <= 1) return null;
+    if (wp > 8 || bp > 8) return null;
+    return fen;
   }
 
   function cleanColor(v) {
@@ -601,6 +680,20 @@
   function safeKey(k) {
     return typeof k === 'string' && k.length > 0 && k.length <= 120 &&
       k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
+  }
+
+  /* Chiavi che sono ID (puzzle seen, studyProgress games/lessons):
+     charset stretto come cleanId. NON applicare a safeKey in
+     generale: openings.progress usa chiavi 'id:nome linea' con
+     due punti/spazi/accenti legittimi e cleanNumMap la serve. */
+  function safeIdKey(k) {
+    return safeKey(k) && /^[A-Za-z0-9_-]+$/.test(k);
+  }
+
+  /* Codice ECO singolo (dataset openings-eco: 'B19', 'C50'): niente
+     range/testo libero da backup ostile nel campo eco. */
+  function cleanEcoCode(v) {
+    return (typeof v === 'string' && /^[A-E][0-9]{2}$/.test(v)) ? v : '';
   }
 
   /* Mappa chiave -> numero (clampato); chiavi/record invalidi scartati. */
@@ -846,7 +939,7 @@
     var eco = null;
     if (isPlainObject(c.eco)) {
       eco = {
-        code: (cleanStr(c.eco.code, 10, '') || '').replace(/[^A-Za-z0-9]/g, ''),
+        code: cleanEcoCode(c.eco.code),
         name: (cleanStr(c.eco.name, 120, '') || '').replace(/[<>]/g, ''),
         plies: clampInt(c.eco.plies, 0, 600, 0),
         outPly: clampInt(c.eco.outPly, 0, 600, null)
@@ -1014,7 +1107,7 @@
     else if (isPlainObject(g.opening)) {
       opening = {
         name: cleanStr(g.opening.name, 120, '').replace(/[<>]/g, ''),
-        eco: cleanStr(g.opening.eco, 10, '')
+        eco: cleanEcoCode(g.opening.eco)
       };
     }
     /* moveAnalyses grezze NON persistite; analysisCache slim sì,
@@ -1167,7 +1260,7 @@
     if (isPlainObject(sp.games)) {
       Object.keys(sp.games).slice(0, 500).forEach(function (k) {
         var v = sp.games[k];
-        if (!safeKey(k) || !isPlainObject(v)) return;
+        if (!safeIdKey(k) || !isPlainObject(v)) return;
         out.games[k] = {
           ply: clampInt(v.ply, 0, MAX_MOVES, 0),
           done: cleanBool(v.done, false)
@@ -1177,7 +1270,7 @@
     if (isPlainObject(sp.lessons)) {
       Object.keys(sp.lessons).slice(0, 500).forEach(function (k) {
         var v = sp.lessons[k];
-        if (!safeKey(k)) return;
+        if (!safeIdKey(k)) return;
         /* done: booleano o timestamp di completamento -> normalizza a true */
         if (v === true || (typeof v === 'number' && isFinite(v) && v > 0)) {
           out.lessons[k] = true;
@@ -1441,7 +1534,7 @@
     }
     var seen = Object.create(null);
     if (isPlainObject(puzzles.seen)) {
-      var seenKeys = Object.keys(puzzles.seen).filter(safeKey);
+      var seenKeys = Object.keys(puzzles.seen).filter(safeIdKey);
       /* Pre-cap anti-freeze: un backup ostile con ~1M chiavi seen
        * faceva sortare tutto (comparatore con seenAt a ogni confronto).
        * Oltre 4x MAX_SEEN si tengono testa+coda (l'ordine di inserzione
@@ -1477,10 +1570,11 @@
     (Array.isArray(puzzles.review) ? puzzles.review.slice(-500) : [])
       .forEach(function (r) {
         if (!isPlainObject(r)) return;
+        /* cleanId come ogni altro id: charset stretto, cap+hash,
+           __proto__/constructor mai nudi (prima l'id review passava
+           grezzo: markup/spazi/prototype sopravvivevano al save). */
         var id = (typeof r.id === 'string' || typeof r.id === 'number')
-          ? (String(r.id).length > 64
-              ? String(r.id).slice(0, 49) + '-' + hashSuffix(String(r.id))
-              : String(r.id)) : null;
+          ? (cleanId(String(r.id)) || null) : null;
         var fen = cleanFen(r.fen);
         if (!fen && id === null) return;
         var entry = {
@@ -1794,19 +1888,18 @@
     /* Niente sanitize dei pesanti: con 500 partite/300 cache costava
      * ~200ms a ogni save sincrono, per poi buttare le collezioni.
      * Copia shallow con collezioni già vuote (sanitize valida solo i
-     * leggeri) e conteggi dalle lunghezze in memoria, cappati ai
-     * massimi che sanitizeHeavy applicherà in IndexedDB. */
-    var caps = { games: MAX_GAMES, studies: MAX_STUDIES,
-      personalPuzzles: MAX_PERSONAL_PUZZLES, friendGames: MAX_FRIEND_GAMES,
-      mistakes: MAX_MISTAKES };
-    var counts = {};
+     * leggeri) e conteggi/sig dalla vista filtrata dei pesanti
+     * (heavyMarkerSelection: stessi drop/dedup/cap di sanitizeHeavy). */
+    /* Conteggi dalla vista filtrata (stessi predicati del payload
+       sanitizzato), non dalle lunghezze grezze cappate: duplicati
+       e record scartati da sanitize gonfiavano counts e hydrate
+       segnalava un mismatch inesistente. */
+    var counts = heavyMarkerCounts(state);
     var lightSrc = {};
     Object.keys(isPlainObject(state) ? state : {}).forEach(function (k) {
       lightSrc[k] = state[k];
     });
     HEAVY_FIELDS.forEach(function (f) {
-      var len = (state && Array.isArray(state[f])) ? state[f].length : 0;
-      counts[f] = Math.min(len, caps[f]);
       lightSrc[f] = [];
     });
     var copy = sanitize(lightSrc);
@@ -1857,9 +1950,34 @@
     return sanitizeHeavy(out);
   }
 
+  /* Stadio quota 'strip PGN' (audit 2026-12-18): il PGN di un
+   * record con movesUci non vuoto e' ricostruibile dalle mosse
+   * (header in campi separati), quindi in quota si sacrifica PRIMA
+   * di ridurre i conteggi/cancellare record. Record solo-PGN
+   * (movesUci vuoto) intoccati: li' il PGN e' l'unica copia.
+   * Muta le collezioni passate (clone/payload sanitizzato, mai lo
+   * stato vivo senza commit); onStrip(field, rec) prima del taglio.
+   * Ritorna quanti PGN sono caduti. */
+  function stripRedundantPgn(collections, onStrip) {
+    var dropped = 0;
+    ['games', 'studies'].forEach(function (f) {
+      (collections && Array.isArray(collections[f])
+        ? collections[f] : []).forEach(function (r) {
+        if (r && typeof r.pgn === 'string' && r.pgn &&
+            Array.isArray(r.movesUci) && r.movesUci.length) {
+          if (onStrip) onStrip(f, r);
+          r.pgn = '';
+          dropped++;
+        }
+      });
+    });
+    return dropped;
+  }
+
   /* Scrittura pesanti in IndexedDB, serializzata e coalescente.
    * Su quota piena: sfratta TUTTE le cache analisi (rigenerabili),
-   * poi se serve le esplorazioni più vecchie a batch crescenti.
+   * poi i PGN ricostruibili da movesUci, poi se serve le
+   * esplorazioni più vecchie a batch crescenti.
    * Sfratto sul clone sanitizzato e commit in memoria solo dopo un
    * put riuscito; avviso via handler e lastSaveInfo, senza mai
    * cancellare partite in silenzio. */
@@ -1894,9 +2012,11 @@
        * precedente invece di perdere cache/esplorazioni in silenzio
        * (e la firma diversa le avrebbe poi cancellate anche da IDB). */
       var work = heavy;
-      var dropped = 0, droppedExpl = 0;
+      var dropped = 0, droppedExpl = 0, droppedPgn = 0;
       var droppedCacheAt = Object.create(null);
       var droppedExplAt = Object.create(null);
+      var droppedPgnSig = { games: Object.create(null),
+        studies: Object.create(null) };
       work.games.forEach(function (g) {
         if (g && g.analysisCache) {
           droppedCacheAt[g.id] = num(g.analysisCache.at, 0);
@@ -1927,10 +2047,22 @@
             delete g.exploration;
           }
         });
+        /* PGN sacrificati: allinea la memoria solo se il PGN in
+           memoria e' ancora quello tagliato (stesso id + impronta);
+           un PGN nuovo arrivato durante i retry resta e la firma
+           diversa lo riscrive al prossimo save. */
+        ['games', 'studies'].forEach(function (f) {
+          (Array.isArray(state[f]) ? state[f] : []).forEach(function (r) {
+            if (r && droppedPgnSig[f][r.id] !== undefined &&
+                strSig(r.pgn) === droppedPgnSig[f][r.id]) {
+              r.pgn = '';
+            }
+          });
+        });
         lastHeavySig = heavySignature(work);
         var info = Object.assign({ ok: true, trimmed: true }, noDropped(), {
           droppedCache: dropped, droppedAnalysisCaches: dropped,
-          droppedExplorations: droppedExpl,
+          droppedExplorations: droppedExpl, droppedPgn: droppedPgn,
           reason: 'quota-indexeddb', storage: 'indexeddb', at: Date.now()
         });
         lastSaveInfo = info;
@@ -1938,7 +2070,8 @@
           try { heavyErrorHandler(info); } catch (e2) {}
         }
         return { ok: true, droppedCache: dropped,
-                 droppedExplorations: droppedExpl };
+                 droppedExplorations: droppedExpl,
+                 droppedPgn: droppedPgn };
       }
       /* Esplorazioni (lavoro utente, dopo le cache rigenerabili):
        * sfratto incrementale delle più vecchie, batch 1,2,4,...:
@@ -1961,13 +2094,26 @@
           return tryExplorations(batch * 2, e2);
         });
       }
-      if (dropped) {
+      /* Stadio strip PGN: dopo le cache rigenerabili, PRIMA delle
+       * esplorazioni (lavoro utente) e di qualunque riduzione di
+       * conteggi: il PGN con movesUci si ricostruisce dalle mosse. */
+      function tryPgn(lastErr) {
+        droppedPgn = stripRedundantPgn(work, function (f, r) {
+          droppedPgnSig[f][r.id] = strSig(r.pgn);
+        });
+        if (!droppedPgn) return tryExplorations(1, lastErr);
         return attempt().then(commit).catch(function (e2) {
           if (!isQuotaError(e2)) throw e2;
           return tryExplorations(1, e2);
         });
       }
-      return tryExplorations(1, e);
+      if (dropped) {
+        return attempt().then(commit).catch(function (e2) {
+          if (!isQuotaError(e2)) throw e2;
+          return tryPgn(e2);
+        });
+      }
+      return tryPgn(e);
     });
   }
 
@@ -2267,7 +2413,7 @@
   function noDropped() {
     return { droppedGames: 0, droppedMistakes: 0, droppedStudies: 0,
       droppedPuzzles: 0, droppedFriend: 0, droppedCache: 0,
-      droppedExplorations: 0, droppedSeenReview: 0 };
+      droppedExplorations: 0, droppedSeenReview: 0, droppedPgn: 0 };
   }
 
   var prunedExplorations = 0;
@@ -2438,10 +2584,13 @@
        * alleggerito allo stesso modo (niente divergenza disco/memoria) e
        * lastSaveInfo segnala trimmed + quanti record sono caduti, così
        * la UI può avvisare l'utente. */
+      /* Ordine sacrifici: cache rigenerabili -> PGN ricostruibili
+         da movesUci (conteggi pieni) -> riduzione conteggi. */
       var attempts = [
         { games: 500, mistakes: 1000, seen: true, review: true, studies: 100, personalPuzzles: 500, friendGames: 50, stripCache: true },
-        { games: 50, mistakes: 200, seen: false, review: true, studies: 20, personalPuzzles: 100, friendGames: 20 },
-        { games: 10, mistakes: 50, seen: false, review: false, studies: 5, personalPuzzles: 20, friendGames: 5 },
+        { games: 500, mistakes: 1000, seen: true, review: true, studies: 100, personalPuzzles: 500, friendGames: 50, stripCache: true, stripPgn: true },
+        { games: 50, mistakes: 200, seen: false, review: true, studies: 20, personalPuzzles: 100, friendGames: 20, stripPgn: true },
+        { games: 10, mistakes: 50, seen: false, review: false, studies: 5, personalPuzzles: 20, friendGames: 5, stripPgn: true },
         { games: 0, mistakes: 0, seen: false, review: false, studies: 0, personalPuzzles: 0, friendGames: 0 }
       ];
       for (var i = 0; i < attempts.length; i++) {
@@ -2521,6 +2670,12 @@
           if (Array.isArray(trimmed.friendGames)) {
             trimmed.friendGames =
               keepRecent(trimmed.friendGames, 'friendGames', a.friendGames);
+          }
+          if (a.stripPgn) {
+            /* Solo record con movesUci: il solo-PGN resta intatto.
+               trimmed e' un clone: la memoria si allinea sotto solo
+               se questo tentativo viene persistito. */
+            dropped.droppedPgn = stripRedundantPgn(trimmed);
           }
           storageSet(serialize(trimmed));
           commitSavedAt();

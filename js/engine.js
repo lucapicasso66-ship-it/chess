@@ -1068,16 +1068,24 @@
      online) rimuoviamo prima le sole entry del motore dalle nostre
      cache; il fetch successivo va in rete e il SW rimette in cache
      le copie buone. Offline non si tocca nulla. */
-  async function purgeEngineCacheEntriesInner() {
+  /* deadline: withCacheTimeout fa proseguire il chiamante allo
+     scadere, ma la purge "zombie" continuerebbe in background e
+     potrebbe cancellare le entry FRESCHe appena rimesse in cache
+     dal fetch di riparazione. Perciò ogni delete viene emesso solo
+     se siamo ancora entro la deadline: scaduta, la purge si ferma
+     senza toccare nulla (best-effort, come già dichiarato). */
+  async function purgeEngineCacheEntriesInner(deadline) {
     var cacheStorage = root.caches ||
       (typeof caches !== 'undefined' ? caches : null);
     if (!cacheStorage || !cacheStorage.keys || !cacheStorage.open) return;
     var names = await cacheStorage.keys();
+    if (Date.now() > deadline) return;
     await Promise.all(names
       .filter(function (n) { return /^scacchi-coach-/.test(n); })
       .map(async function (name) {
         var cache = await cacheStorage.open(name);
         var reqs = cache.keys ? await cache.keys() : [];
+        if (Date.now() > deadline) return;
         var jobs = [];
         reqs.forEach(function (req) {
           var u = String(req && req.url || req || '');
@@ -1095,9 +1103,11 @@
       }));
   }
 
-  function purgeEngineCacheEntries() {
+  function purgeEngineCacheEntries(timeoutMs) {
     invalidateEngineAssets(); /* riparazione: via anche i Blob in memoria */
-    return withCacheTimeout(purgeEngineCacheEntriesInner(), 4000, undefined);
+    var ms = isNum(timeoutMs) && timeoutMs > 0 ? timeoutMs : 4000;
+    return withCacheTimeout(
+      purgeEngineCacheEntriesInner(Date.now() + ms), ms, undefined);
   }
 
   /* Riparazione FORTE: cancella TUTTE le cache dell'app
@@ -1106,11 +1116,14 @@
      nella generazione cache intera (profilo vecchio: bypass gia'
      fallito). localStorage/dati utente non vengono toccati.
      Il SW ricrea la cache corrente al primo fetch riuscito. */
-  async function purgeAllAppCachesInner() {
+  async function purgeAllAppCachesInner(deadline) {
     var cacheStorage = root.caches ||
       (typeof caches !== 'undefined' ? caches : null);
     if (!cacheStorage || !cacheStorage.keys || !cacheStorage.delete) return [];
     var names = await cacheStorage.keys();
+    /* stessa guardia anti-zombie di purgeEngineCacheEntriesInner:
+       scaduta la deadline non cancellare cache magari ricreate */
+    if (Date.now() > deadline) return [];
     var ours = names.filter(function (n) {
       return /^scacchi-coach-/.test(n) && !/^maia3-/.test(n);
     });
@@ -1124,7 +1137,8 @@
 
   function purgeAllAppCaches() {
     invalidateEngineAssets(); /* riparazione forte: via anche i Blob */
-    return withCacheTimeout(purgeAllAppCachesInner(), 4000, []);
+    return withCacheTimeout(
+      purgeAllAppCachesInner(Date.now() + 4000), 4000, []);
   }
 
   function isOnline() {
@@ -2157,6 +2171,31 @@
     return winPct(turn === 'w' ? line.cp : -line.cp);
   }
 
+  /* Distanza del matto, invisibile alla win% (matto in 1 e in 10
+     valgono entrambi 100, matto subito e in 10 entrambi 0): senza
+     questo termine un bot personalita' 2000 mancava il matto in 1
+     ~46% delle volte scegliendo il matto in 10, e in difesa
+     accettava il matto in 1 con prob. non trascurabile. Termine
+     additivo sulla effLoss DENTRO la fascia (bande win% invariate),
+     scalato col livello: piccolo a 600 (un 600 il matto in 1 lo
+     manca davvero), grande a 2000+ (li' lo vede quasi sempre).
+       moverMate === 1 : bonus (effLoss ridotta)
+       moverMate  >  1 : penalita' crescente con la distanza
+       moverMate  <= 0 : penalita' decrescente con |distanza|
+                         (ritardare il matto subito vale molto) */
+  var MATE_DIST_SCALE = [[600, 0.25], [1000, 0.4], [1400, 0.65],
+                         [1800, 0.85], [2000, 1], [2400, 1.2],
+                         [2800, 1.4]];
+  function mateDistanceTerm(moverMate, level) {
+    if (moverMate == null) return 0;
+    var scale = interp(MATE_DIST_SCALE, level);
+    if (moverMate > 0) {
+      return scale * (Math.min(moverMate - 1, 12) * 0.35 -
+                      (moverMate === 1 ? 1.2 : 0));
+    }
+    return scale * 4.5 / Math.max(1, Math.abs(moverMate));
+  }
+
   /* ================================================================
    * Personalita' bot: bias di stile dentro la fascia di perdita.
    * La fascia (buona/imprecisione/errore/blunder) viene estratta
@@ -2477,12 +2516,11 @@
       try { stForStyle = parseFen(fen); } catch (e) { stForStyle = null; }
     }
     inBand.forEach(function (s) {
-      s.effLoss = s.loss;
+      s.effLoss = s.loss + mateDistanceTerm(s.moverMate, level);
       if (style && stForStyle) {
         var m = moveFromUci(stForStyle, s.uci);
         if (m) {
-          s.effLoss = s.loss -
-            styleScoreMove(stForStyle, m, style) / 10 *
+          s.effLoss -= styleScoreMove(stForStyle, m, style) / 10 *
             interp(STYLE_STRENGTH, level);
         }
       }
@@ -2848,6 +2886,7 @@
     },
     _fallbackPerft: fallbackPerft,
     _pickWeakMove: pickWeakMove,
+    _purgeEngineCacheEntries: purgeEngineCacheEntries,
     _styleBonus: styleBonus,
     _bandProbs: bandProbs,
     _winPct: winPct,

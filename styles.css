@@ -29,7 +29,7 @@ body{background:linear-gradient(180deg,var(--bg),var(--bg2));color:var(--text);
 button,input,select,textarea{font:inherit;color:inherit}
 button{cursor:pointer}
 #app{max-width:760px;margin:0 auto;padding:env(safe-area-inset-top) 14px calc(132px + env(safe-area-inset-bottom))}
-#topbar{display:flex;align-items:center;justify-content:space-between;padding:14px 2px 8px;position:sticky;top:0;
+#topbar{display:flex;align-items:center;justify-content:space-between;margin-top:calc(-1 * env(safe-area-inset-top));padding:calc(14px + env(safe-area-inset-top)) 2px 8px;position:sticky;top:0;
   /* fondo solido: col gradiente trasparente il testo della pagina
      scorreva visibile sotto/sopra lo sticky header. */
   background:var(--bg);z-index:30}
