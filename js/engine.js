@@ -1671,13 +1671,22 @@
        implica che a parita' di iterazione l'alternativa non la
        superava; altGap va a 0, niente onlyMove/brillante inventati.
        Non e' un degrado (stessa semantica sera 16/12: il mismatch
-       di profondita' da solo non degrada) e lo slot MultiPV resta. */
+       di profondita' da solo non degrada) e lo slot MultiPV resta.
+       Il cap NON copia mai il mate della testa sull'alternativa:
+       se lines[0] e' mate -3 e l'alternativa dice cp -500, copiarle
+       mate -3 inventa un matto che il motore non ha dato per quella
+       mossa (UI/classificazione lo tratterebbero come matto vero).
+       Si cappa solo in cp equivalente (stessa conversione di
+       coach.mateToCp: +-(1500-10*|mate|)), mate:null. */
     if (lines.length > 1) {
       var headKey = lineKey(lines[0]);
+      var headCp = lines[0].cp != null ? lines[0].cp
+        : (lines[0].mate > 0 ? 1 : -1) *
+          (1500 - Math.min(Math.abs(lines[0].mate), 50) * 10);
       for (var li = 1; li < lines.length; li++) {
         if (lineKey(lines[li]) > headKey) {
-          lines[li].cp = lines[0].cp;
-          lines[li].mate = lines[0].mate;
+          lines[li].cp = headCp;
+          lines[li].mate = null;
         }
       }
     }
@@ -1761,12 +1770,21 @@
             var bm = line.split(/\s+/)[1];
             var res = collectLines(fen, linesByPv, boundByPv,
               bm && bm !== '(none)' ? bm : null, opts.multipv);
-            if (res.incomplete && search.stopped) {
-              /* Stop chiesto dall'utente prima di qualsiasi linea:
-                 non e' un guasto motore, non contarlo come failure
-                 (due annulli rapidi rendevano Stockfish sticky-fallback). */
-              finish({ bestmove: bm && bm !== '(none)' ? bm : null,
-                lines: [], engine: null, cancelled: true });
+            if (search.stopped) {
+              /* Stop utente durante la ricerca attiva: cancelled
+                 SEMPRE, anche se la bestmove arriva con linee
+                 complete. Coerente con stop in handshake/coda:
+                 chi ha annullato (cambio schermata, Annulla analisi)
+                 non deve ricevere un risultato/mossa da usare.
+                 Nessun percorso in app.js usa stop() per ottenere
+                 il parziale: sono tutti annulli (runCleanups,
+                 imp-cancel, an-cancel; il retry usa terminate()).
+                 Non e' un guasto motore, non contarlo come failure
+                 (due annulli rapidi rendevano Stockfish
+                 sticky-fallback) e niente bestmove consegnata:
+                 bestMoveForLevel dopo stop ritorna null. */
+              finish({ bestmove: null, lines: [], engine: null,
+                cancelled: true });
               return;
             }
             if (res.incomplete) {
@@ -1879,8 +1897,9 @@
 
   /* ================================================================
    * Coda seriale: una ricerca alla volta.
-   * stop() annulla le richieste in coda e ferma quella in corso
-   * (Stockfish risponde con bestmove, quindi la Promise si chiude).
+   * stop() annulla le richieste in coda e quella in corso: la
+   * Promise attiva si chiude cancelled (mai col risultato parziale,
+   * anche se Stockfish risponde bestmove con linee complete).
    * ================================================================ */
   var queueChain = Promise.resolve();
   var generation = 0;
@@ -2556,10 +2575,12 @@
     if (mode === 'stockfish' && level >= 1400 && !style) {
       var mt = level >= 2400 ? 1000 : (level >= 2000 ? 700 : 500);
       var res = await analyzeRaw(fen, { movetime: mt, multipv: 1, elo: level }, ctx);
+      if (res.cancelled) return null; /* stop: nessuna mossa consegnata */
       return res.bestmove || null;
     }
     if (mode === 'fallback' && level >= 2000 && !style) {
       var resF = await analyzeRaw(fen, { multipv: 1 }, ctx);
+      if (resF.cancelled) return null;
       return resF.bestmove || null;
     }
     /* Livelli bassi (o fallback sotto 2000): pool AMPIO + scelta a
@@ -2597,6 +2618,7 @@
         return null;
       }
     }
+    if (weak && weak.cancelled) return null; /* stop: nessuna mossa */
     if (weak && weak.engine) noteEngine(weak.engine, weak.engine === 'fallback' ? lastEngineErr : null);
     if (!weak.bestmove && !(weak.lines && weak.lines.length)) return null;
     return pickWeakMove(weak, fen, level, style);

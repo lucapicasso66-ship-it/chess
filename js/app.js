@@ -388,6 +388,46 @@ function clearAuxStorageKeys() {
     guestKeys.forEach(function (k) { try { sessionStorage.removeItem(k); } catch (e) {} });
   } catch (e) {}
 }
+/* Backup aux: note/varianti revisione (cc-review-v1-* + indice) e
+   nome live vivono fuori dallo stato; senza includerli nel backup
+   un ripristino su altro dispositivo li perdeva (clearAux li cancella
+   e basta). Campo 'aux' a fianco di 'state' nel JSON: i vecchi
+   backup senza aux importano come prima, i vecchi client ignorano
+   il campo in piu'. Guest-id live NON incluso: e' per-stanza/sessione. */
+function auxStorageKeyOk(k) {
+  return k === 'cc-review-index-v1' || k === 'scacchi-coach-live-name' ||
+    /^cc-review-v1-[A-Za-z0-9_-]{1,64}$/.test(k);
+}
+function collectAuxStorage() {
+  var aux = {}, total = 0;
+  try {
+    for (var i = 0; i < localStorage.length; i++) {
+      var k = localStorage.key(i);
+      if (!k || !auxStorageKeyOk(k)) continue;
+      var v = localStorage.getItem(k);
+      if (typeof v !== 'string' || v.length > 1024 * 1024) continue;
+      if (Object.keys(aux).length >= 64 || total + v.length > 2 * 1024 * 1024) continue;
+      aux[k] = v; total += v.length;
+    }
+  } catch (e) {}
+  return aux;
+}
+function restoreAuxStorage(aux) {
+  if (!isObj(aux)) return 0;
+  var restored = 0, total = 0;
+  Object.keys(aux).forEach(function (k) {
+    var v = aux[k];
+    /* Backup ostile/corrotto: solo chiavi note/nome, solo stringhe,
+       tetti su conteggio e dimensione (budget revisione ~1,5 MiB). */
+    if (!auxStorageKeyOk(k) || typeof v !== 'string') return;
+    if (v.length > 1024 * 1024 || restored >= 64 ||
+        total + v.length > 2 * 1024 * 1024) return;
+    if (k === 'scacchi-coach-live-name' && v.length > 128) return;
+    try { localStorage.setItem(k, v); restored++; total += v.length; }
+    catch (e) {}
+  });
+  return restored;
+}
 function loadState() {
   try {
     if (CC.store && CC.store.load) { var s = CC.store.load(); storeRecovered = !!(s && s.recovered) || !!(CC.store.recovered && CC.store.recovered()); if (s && typeof s === 'object') state = mergeState(s); return; }
@@ -2054,7 +2094,7 @@ Board.prototype.pointerDown = function (e) {
   this.tapSquare(sq, true, e);
 };
 Board.prototype.pointerMove = function (e) {
-  if (!this.drag) return;
+  if (this.destroyed || !this.drag) return;
   if (this.drag.pointerId != null && e.pointerId !== this.drag.pointerId) return;
   var dx = e.clientX - this.drag.x, dy = e.clientY - this.drag.y;
   if (!this.drag.moved && Math.sqrt(dx * dx + dy * dy) > 9) { this.drag.moved = true; this.render(); }
@@ -2080,7 +2120,7 @@ Board.prototype.pointerCancel = function (e) {
   this.cancelDrag();
 };
 Board.prototype.pointerUp = function (e) {
-  if (!this.drag) return;
+  if (this.destroyed || !this.drag) return;
   if (this.drag.pointerId != null && e.pointerId !== this.drag.pointerId) return;
   var drag = this.drag; this.drag = null;
   if (this.ghost) { this.ghost.remove(); this.ghost = null; }
@@ -2099,10 +2139,12 @@ Board.prototype.pointerUp = function (e) {
   /* tap semplice: la selezione resta per il secondo tocco */
 };
 Board.prototype.tryMove = function (from, to) {
+  if (this.destroyed) return;
   var self = this;
   var piece = this.chess.get(from);
   var isPromo = piece && piece.type === 'p' && (to[1] === '8' || to[1] === '1');
   var doMove = function (promo) {
+    if (self.destroyed) return; /* modale promozione dopo cambio schermata */
     Promise.resolve(self.onMove(from, to, promo)).then(function (ok) { if (!ok) self.render(); })
       .catch(function () { self.render(); });
   };
@@ -2117,7 +2159,11 @@ Board.prototype.tryMove = function (from, to) {
     });
   } else doMove(isPromo ? 'q' : undefined);
 };
-Board.prototype.destroy = function () { this.destroyed = true; if (this.ghost) this.ghost.remove(); };
+Board.prototype.destroy = function () {
+  this.destroyed = true;
+  this.selected = null;
+  if (this.drag || this.ghost) this.cancelDrag(); /* ghost via, drag null; render() e' gia' gated da destroyed */
+};
 
 /* ---------- navigazione ---------- */
 var cleanups = [];
@@ -5391,6 +5437,7 @@ function screenLive(view, arg) {
   var destroyed = false, lobbyBusy = false, autoJoined = false;
   /* --- stato connessione/protocollo --- */
   var connState = 'idle'; /* idle|connecting|connected|reconnecting|offline|failed */
+  var connDownAnnounced = false; /* announce caduta/ripristino una volta sola */
   var everConnected = false, oppGuestId = null, awaitingSync = false;
   var lastSeenAt = 0, peerGen = 0, peerOpen = false;
   var candidates = []; /* connessioni in attesa di hello (host) */
@@ -5488,7 +5535,9 @@ function screenLive(view, arg) {
     return 'Microfono non disponibile in questo browser.';
   }
   function acquireVoiceMic(gen) {
-    if (voiceStream && voiceStream.active) return Promise.resolve(voiceStream);
+    if (voiceStream && voiceStream.active &&
+        (voiceState === 'requesting' || voiceState === 'connecting'))
+      return Promise.resolve(voiceStream);
     if (!voiceSupported())
       return Promise.reject(new Error('unsupported'));
     return navigator.mediaDevices.getUserMedia({
@@ -5499,7 +5548,11 @@ function screenLive(view, arg) {
       },
       video: false
     }).then(function (stream) {
-      if (destroyed || gen !== voiceGen || voiceState === 'idle') {
+      /* Solo requesting (mia chiamata) o connecting (accettata):
+         se nel frattempo e' diventato incoming/idle lo stream si
+         scarta subito, il microfono non resta acceso in attesa. */
+      if (destroyed || gen !== voiceGen ||
+          (voiceState !== 'requesting' && voiceState !== 'connecting')) {
         stopVoiceTracks(stream);
         throw new Error('cancelled');
       }
@@ -5598,7 +5651,7 @@ function screenLive(view, arg) {
     draw();
     acquireVoiceMic(gen).then(function () {
       if (destroyed || gen !== voiceGen || voiceState !== 'requesting') return;
-      if (!send({ t: 'voice-invite', peerId: peer.id })) {
+      if (!send({ t: 'voice-invite', peerId: peer.id, name: myName })) {
         endVoice(false, 'Invito vocale non inviato: connessione assente.');
         return;
       }
@@ -5627,6 +5680,16 @@ function screenLive(view, arg) {
     voiceMuted = false;
     var gen = ++voiceGen;
     var remotePeerId = voiceRemotePeerId || oppPeerId;
+    /* Timer anche durante il prompt microfono: connecting senza
+       stream non resta appeso per sempre se il prompt viene
+       ignorato. endVoice invalida la generazione: un permesso
+       concesso dopo la scadenza viene scartato da acquireVoiceMic. */
+    armVoiceTimer(30000, function () {
+      if (voiceState === 'connecting' && !voiceStream) {
+        send({ t: 'voice-decline', reason: 'timeout' });
+        endVoice(false, 'Microfono non attivato entro 30 secondi: chiamata chiusa.');
+      }
+    });
     draw();
     acquireVoiceMic(gen).then(function () {
       if (destroyed || gen !== voiceGen || voiceState !== 'connecting') return;
@@ -5652,6 +5715,23 @@ function screenLive(view, arg) {
   }
   function onVoiceInvite(m) {
     var remotePeerId = validPeerId(m.peerId) ? m.peerId : '';
+    /* Invito arrivato prima dell'hello (relay/WebRTC in ordine
+       diverso): senza oppGuestId la validazione metadata della
+       MediaConnection rifiuterebbe la chiamata. srcId e' timbrato
+       dal mittente e gia' filtrato dal trasporto; si accetta solo
+       il formato guestId noto e solo se mancava. */
+    if (!oppGuestId && typeof m.srcId === 'string' &&
+        /^[A-Za-z0-9-]{8,64}$/.test(m.srcId)) {
+      oppGuestId = m.srcId;
+      if (m.name) oppName = cleanFriendName(m.name, 'Amico');
+    }
+    /* Inviti simultanei, lato host: il mio invito e' quello canonico
+       (il guest lo auto-accetta). Un decline 'busy' qui ucciderebbe
+       quell'auto-accept quando arriva dopo; ignora l'invito guest
+       e aspetta il suo voice-accept. Idem in connecting (duplicato
+       o incrocio): mai busy contro una chiamata gia' in partenza. */
+    if ((isHost && voiceState === 'requesting') ||
+        voiceState === 'connecting') return;
     /* Inviti simultanei: ho già consentito premendo Chiama. Se sono
        guest accetto l'invito dell'host e l'host crea la chiamata;
        se sono host, il mio invito resta quello valido. */
@@ -5674,8 +5754,11 @@ function screenLive(view, arg) {
       return;
     }
     /* Guest stava ancora chiedendo il permesso microfono: l'invito
-       dell'host diventa una normale chiamata in arrivo da accettare;
-       lo stream in acquisizione viene scartato dal controllo stato. */
+       dell'host diventa una normale chiamata in arrivo da accettare.
+       Invalida l'acquisizione pendente (voiceGen++): quando il
+       prompt si risolve, lo stream viene scartato invece di
+       lasciare il microfono acceso prima dell'accettazione. */
+    if (voiceState === 'requesting') { voiceGen++; stopVoiceTracks(); }
     voiceState = 'incoming';
     voiceRemotePeerId = remotePeerId;
     voiceStatus = oppName + ' vuole parlare a voce.';
@@ -5725,7 +5808,8 @@ function screenLive(view, arg) {
       buttons = '<button class="btn danger" id="live-voice-cancel">Annulla chiamata</button>';
     } else if (voiceState === 'connecting') {
       body = esc(voiceStatus || 'Collego la voce…');
-      buttons = '<button class="btn" id="live-voice-mute">' +
+      buttons = '<button class="btn" id="live-voice-mute"' +
+        (voiceStream ? '' : ' disabled') + '>' +
         (voiceMuted ? '🎙️ Riattiva microfono' : '🔇 Silenzia') + '</button>' +
         '<button class="btn danger" id="live-voice-end">Chiudi</button>';
     } else if (voiceState === 'active') {
@@ -5837,17 +5921,22 @@ function screenLive(view, arg) {
     } catch (e) { relayErrors++; return false; }
   }
   function sendTo(c, obj, destOverride) {
-    /* Connessione WebRTC specifica (candidato/hello/state mirati):
-       invia lì e anche sul relay, stesso mid => dedupe a destinazione. */
+    /* Relay SOLO fallback: se la DataConnection mirata e' aperta e
+       consegna, niente copia sul relay pubblico ntfy (mosse/chat non
+       devono passarci quando WebRTC funziona). c===null e' il
+       percorso relay esplicito (hello di riaggancio, state a guest
+       relay-only): li' il relay e' il canale scelto. */
     var m = stampMsg(obj, destOverride);
     var ok = false;
     if (c && c.open) { try { c.send(m); ok = true; } catch (e) {} }
-    if (relaySendRaw(m)) ok = true;
+    if (!ok && relaySendRaw(m)) ok = true;
     return ok;
   }
   /* send(obj, opts): opts.relay===false = solo WebRTC (ping 5s),
-     opts.webrtc===false = solo relay (ping 15s, room-full mirato),
-     opts.dest = destId esplicito. Default: entrambi i canali. */
+     opts.webrtc===false = solo relay esplicito (ping relay 15s per
+     tenere vivo il rilevamento fallback, room-full mirato, pong a
+     ping relay), opts.dest = destId esplicito. Default: WebRTC se
+     la DataConnection e' aperta e consegna, relay solo fallback. */
   function send(obj, opts) {
     opts = opts || {};
     var m = stampMsg(obj, opts.dest);
@@ -5855,7 +5944,7 @@ function screenLive(view, arg) {
     if (opts.webrtc !== false && conn && conn.open) {
       try { conn.send(m); ok = true; } catch (e) {}
     }
-    if (opts.relay !== false && relaySendRaw(m)) ok = true;
+    if (!ok && opts.relay !== false && relaySendRaw(m)) ok = true;
     return ok;
   }
   function startRelay() {
@@ -5919,6 +6008,19 @@ function screenLive(view, arg) {
       /* Broadcast h2g: ignora messaggi per un altro guest; il
          room-full mirato a me invece va processato. */
       if (m.destId && m.destId !== myGuestId) return;
+      if (oppGuestId) {
+        /* Come l'host: parla solo l'avversario noto. Chi conosce il
+           codice stanza non puo' iniettare mosse/chat fingendosi lui. */
+        if (m.srcId !== oppGuestId) return;
+      } else if (!((m.t === 'hello' || m.t === 'voice-invite' ||
+                    m.t === 'room-full') &&
+                   typeof m.srcId === 'string' &&
+                   /^[A-Za-z0-9-]{8,64}$/.test(m.srcId))) {
+        /* Prima dell'hello host: solo presentazione/invito vocale
+           (e room-full mirato a me, altrimenti resterei appeso in
+           una stanza occupata) con srcId presente e ben formato. */
+        return;
+      }
     }
     lastRelaySeenAt = now();
     relayEverSeen = true;
@@ -5958,6 +6060,16 @@ function screenLive(view, arg) {
     if (connState === 'failed') return 'Connessione non riuscita: premi Riprova o usa la modalità link.';
     if (connState === 'offline') return 'Non connesso.';
     return code ? 'In attesa dell’amico…' : '';
+  }
+  function announceConnDown() {
+    if (connDownAnnounced || destroyed || !everConnected) return;
+    connDownAnnounced = true;
+    announce('Connessione caduta: mi ricollego…');
+  }
+  function announceConnUp() {
+    if (!connDownAnnounced || destroyed) return;
+    connDownAnnounced = false;
+    announce('Connessione ripristinata.');
   }
   function updateConnUI() {
     var el = $('#live-conn', root);
@@ -6124,6 +6236,7 @@ function screenLive(view, arg) {
       return;
     }
     var hadPending = pendingMove;
+    var wasOver = over;
     chess = c;
     if (m.gid && typeof m.gid === 'string') gid = m.gid.slice(0, 64);
     if (m.hostColor === 'w' || m.hostColor === 'b')
@@ -6144,6 +6257,7 @@ function screenLive(view, arg) {
       } else transmitPending(true);
     }
     if (over) { liveGameActive = false; saveLiveHistory(); }
+    if (!wasOver && over && resultText) announce(resultText);
     setStatus('', false);
     sendSyncOk();
     draw();
@@ -6220,6 +6334,7 @@ function screenLive(view, arg) {
     statusMsg = reason === 'heartbeat-timeout'
       ? 'Connessione persa (nessuna risposta da 12s): mi ricollego…'
       : 'Connessione caduta: mi ricollego…';
+    announceConnDown();
     draw();
     scheduleReconnect(600);
   }
@@ -6782,6 +6897,7 @@ function screenLive(view, arg) {
   function endGame(text, code2) {
     if (over) return;
     over = true; closeModal(); resultText = text; liveGameActive = false;
+    announce(text); /* fine non via mossa: abbandono/patta/tempo */
     if (code2) resultCode = code2;
     clearPending();
     saveLiveHistory();
@@ -6908,7 +7024,10 @@ function screenLive(view, arg) {
         !rateOk('move')) return;
     if (m.t === 'room-full' && !rateOk('ctrl')) return;
     lastSeenAt = now();
-    if (connState !== 'connected') { connState = 'connected'; everConnected = true; }
+    if (connState !== 'connected') {
+      connState = 'connected'; everConnected = true;
+      announceConnUp();
+    }
     var oppColor = myColor === 'w' ? 'b' : 'w';
     switch (m.t) {
       case 'hello': onHello(m, c); break;
@@ -6949,7 +7068,9 @@ function screenLive(view, arg) {
         break;
       case 'draw-offer':
         if (!rateOk('ctrl') || over || offerBy) return;
-        offerBy = oppColor; draw();
+        offerBy = oppColor;
+        announce(oppName + ' propone patta.');
+        draw();
         break;
       case 'draw-accept':
         if (!rateOk('ctrl') || over || offerBy !== myColor) return;
@@ -6983,10 +7104,20 @@ function screenLive(view, arg) {
         break;
       case 'voice-decline':
         if (!rateOk('ctrl')) return;
+        /* 'busy' stantio da inviti simultanei: se sono gia' in
+           connecting (auto-accept guest o accept ricevuto) non deve
+           uccidere la chiamata in partenza. */
+        if (m.reason === 'busy' && voiceState === 'connecting') break;
         if (voiceState === 'requesting' || voiceState === 'connecting')
           endVoice(false, m.reason === 'busy'
             ? oppName + ' è già in chiamata o sta chiamando.'
-            : oppName + ' ha rifiutato la chiamata vocale.');
+            : m.reason === 'mic'
+              ? oppName + ' non può attivare il microfono: chiamata vocale non partita.'
+              : m.reason === 'webrtc'
+                ? oppName + ' non ha la connessione WebRTC diretta per la voce.'
+                : m.reason === 'timeout'
+                  ? 'Chiamata vocale scaduta senza risposta da ' + oppName + '.'
+                  : oppName + ' ha rifiutato la chiamata vocale.');
         break;
       case 'voice-end':
         if (!rateOk('ctrl')) return;
@@ -6998,7 +7129,10 @@ function screenLive(view, arg) {
       case 'chat': {
         if (!rateOk('chat')) return;
         var text = String(m.text || '').trim().slice(0, 200);
-        if (text) pushChat({ who: oppName, text: text });
+        if (text) {
+          pushChat({ who: oppName, text: text });
+          announce(oppName + ': ' + text);
+        }
         break;
       }
       default: break;
@@ -7084,6 +7218,7 @@ function screenLive(view, arg) {
       statusMsg = everConnected
         ? 'Connessione caduta: mi ricollego…'
         : 'Connessione chiusa prima di partire: premi Riprova.';
+      announceConnDown();
       draw();
       if (everConnected) scheduleReconnect(800);
     });
@@ -11029,6 +11164,7 @@ function screenProgressi(view, arg) {
       (root.games || []).forEach(function (g) {
         if (g && g.analysisCache) { delete g.analysisCache; stripped++; }
       });
+      parsed.aux = collectAuxStorage();
       json = JSON.stringify(parsed);
     } catch (e) {}
     var mb = json.length / (1024 * 1024);
@@ -11129,6 +11265,8 @@ function screenProgressi(view, arg) {
     /* Aggiorna subito la cronologia dietro la conferma: conteggio e
        lista non devono restare stantii finche' non scegli. */
     allHistory = historyEntries(); renderGamesList();
+    var storageInfoEl = $('#pg-storage-info', view);
+    if (storageInfoEl) storageInfoEl.textContent = storageInfoText();
     var note = imported.length + (imported.length === 1 ? ' partita importata' : ' partite importate') +
       (duplicates ? ', ' + duplicates + ' duplicati saltati' : '') +
       (skipped + invalid ? ', ' + (skipped + invalid) + ' saltate' : '') + '.';
@@ -11155,6 +11293,12 @@ function screenProgressi(view, arg) {
       try {
         if (String(reader.result).length > 32 * 1024 * 1024) { toast('Backup troppo grande (oltre 32 MB): ripristino rifiutato.'); return; }
         var backupJson = String(reader.result);
+        var backupAux = null;
+        try {
+          var backupParsed = JSON.parse(backupJson);
+          if (isObj(backupParsed) && isObj(backupParsed.aux))
+            backupAux = backupParsed.aux;
+        } catch (e) {}
         /* Preview PURA per i conteggi: nessun effetto sullo stato finché
            non confermi (annulla = niente). Il commit vero avviene solo
            dopo la conferma, con importBackup(json) senza preview. */
@@ -11182,6 +11326,8 @@ function screenProgressi(view, arg) {
               ? CC.store.importBackup(backupJson) : preview;
             state = mergeState(imported);
             clearAuxStorageKeys(); /* come il reset: via note revisione/nome live/guest-id vecchi */
+            restoreAuxStorage(backupAux); /* vecchi backup senza aux: no-op */
+            if (state && state.aux) delete state.aux; /* aux non e' stato */
             save(true); applyTheme(); toast('Backup ripristinato ✓'); go('oggi');
           } catch (err) { toast('Backup non valido: ' + (err.message || err)); }
         });

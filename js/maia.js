@@ -263,7 +263,13 @@
       }).then(function (hits) {
         state.cached = hits.every(Boolean);
         return state.cached;
-      }).catch(function () { return false; });
+      }).catch(function () {
+        /* Errore Cache Storage: non dichiarare cached uno stato
+           vecchio (true di un controllo precedente) che status()
+           continuerebbe a mostrare. */
+        state.cached = false;
+        return false;
+      });
   }
 
   function sha256Hex(buffer) {

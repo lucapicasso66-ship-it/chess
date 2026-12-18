@@ -1,6 +1,6 @@
 :root{
   --bg:#101613; --bg2:#171e1a; --card:#1c2520; --card2:#232e28; --text:#eef3ef; --muted:#a7b5ab;
-  --accent:#7fb069; --accent2:#a3c585; --on-accent:#10200f; --danger:#e07a5f; --warn:#e9c46a;
+  --accent:#7fb069; --accent2:#a3c585; --on-accent:#10200f; --danger:#e07a5f; --warn:#e9c46a; --good:#8fce6e;
   --border:#2e3b33; --shadow:0 10px 30px rgba(0,0,0,.35); --radius:16px;
   --sq-light:#eeeed2; --sq-dark:#769656; --sq-last:rgba(246,246,105,.55); --sq-sel:rgba(20,85,30,.45);
 }
@@ -10,7 +10,7 @@ html[data-theme="light"]{
   --accent:#4c7a3f; --accent2:#46703a; --on-accent:#ffffff; --border:#d8d2bd; --shadow:0 10px 26px rgba(60,55,30,.16);
   /* warn/danger scuri: i valori dark su fondo chiaro erano 1,6:1 e
      2,9:1; questi passano AA (>=4,5:1) su card/bg/card2 chiari. */
-  --warn:#8a6100; --danger:#b23a1d;
+  --warn:#8a6100; --danger:#b23a1d; --good:#3f6b34;
 }
 /* classi mossa leggibili anche in tema chiaro (dark invariato) */
 html[data-theme="light"] .cls-brillante{color:#0e7490}

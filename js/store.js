@@ -720,6 +720,29 @@
     return out;
   }
 
+  /* Scan cappato di una mappa ostile, stesso schema di cleanNumMap:
+     for-in con limite sulle chiavi SCANSIONATE (4x maxKept) e su
+     quelle TENUTE (maxKept), senza materializzare Object.keys()
+     integrale prima del cap (1M chiavi = array + enumerazione
+     completa anche per tenere 200 voci: freeze import). visit(k, v)
+     ritorna true se la voce e' stata tenuta. Su input normali
+     (quasi tutte le chiavi valide) il risultato e' identico al
+     vecchio Object.keys().slice(0, maxKept): con chiavi invalide
+     in testa lo scan prosegue oltre il vecchio slice per riempire
+     maxKept, ma si ferma comunque a 4x maxKept scansioni, quindi
+     eventuali valide oltre quel punto cadono (mappe rigenerabili
+     o cap di sicurezza: perderle e' accettabile, congelare no). */
+  function scanCapped(v, maxKept, visit) {
+    var scanCap = Math.max(maxKept * 4, maxKept);
+    var kept = 0, scanned = 0;
+    for (var k in v) {
+      if (kept >= maxKept || scanned >= scanCap) break;
+      if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+      scanned++;
+      if (visit(k, v[k])) kept++;
+    }
+  }
+
   /* Temi scacchiera/pezzi, username import e scala bot: whitelist
    * strette, valori ostili o di vecchie versioni migrati ai default. */
   var BOARD_THEMES = ['verde', 'marrone', 'blu', 'grigio', 'viola', 'notte'];
@@ -973,7 +996,16 @@
   function cleanNodeId(v) {
     if (typeof v === 'number' && isFinite(v) && v >= 0)
       return Math.round(v);
-    if (typeof v === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(v)) return v;
+    /* __proto__/constructor/prototype rifiutati, come cleanId non li
+       lascia mai nudi: qui i map interni sono Object.create(null),
+       ma l'id persistito finisce anche in mappe ordinarie a valle
+       (app/tree indicizzano i nodi per id) e inquinerebbe
+       Object.prototype. Il nodo cade e i figli restano orfani
+       (scartati a loro volta): un'esplorazione ostile si degrada,
+       non si esegue. */
+    if (typeof v === 'string' && v !== '__proto__' &&
+        v !== 'constructor' && v !== 'prototype' &&
+        /^[A-Za-z0-9_-]{1,40}$/.test(v)) return v;
     return null;
   }
   function sanitizeExploration(e) {
@@ -1258,23 +1290,24 @@
     var out = { games: {}, lessons: {} };
     if (!isPlainObject(sp)) return out;
     if (isPlainObject(sp.games)) {
-      Object.keys(sp.games).slice(0, 500).forEach(function (k) {
-        var v = sp.games[k];
-        if (!safeIdKey(k) || !isPlainObject(v)) return;
+      scanCapped(sp.games, 500, function (k, v) {
+        if (!safeIdKey(k) || !isPlainObject(v)) return false;
         out.games[k] = {
           ply: clampInt(v.ply, 0, MAX_MOVES, 0),
           done: cleanBool(v.done, false)
         };
+        return true;
       });
     }
     if (isPlainObject(sp.lessons)) {
-      Object.keys(sp.lessons).slice(0, 500).forEach(function (k) {
-        var v = sp.lessons[k];
-        if (!safeIdKey(k)) return;
+      scanCapped(sp.lessons, 500, function (k, v) {
+        if (!safeIdKey(k)) return false;
         /* done: booleano o timestamp di completamento -> normalizza a true */
         if (v === true || (typeof v === 'number' && isFinite(v) && v > 0)) {
           out.lessons[k] = true;
+          return true;
         }
+        return false;
       });
     }
     return out;
@@ -1516,13 +1549,14 @@
 
     var byTheme = {};
     if (isPlainObject(puzzles.byTheme)) {
-      Object.keys(puzzles.byTheme).slice(0, 200).forEach(function (k) {
-        var v = puzzles.byTheme[k];
-        if (!safeKey(k) || /[^a-zA-Z0-9_-]/.test(k) || !isPlainObject(v)) return;
+      scanCapped(puzzles.byTheme, 200, function (k, v) {
+        if (!safeKey(k) || /[^a-zA-Z0-9_-]/.test(k) ||
+            !isPlainObject(v)) return false;
         byTheme[k] = {
           attempts: clampInt(v.attempts, 0, 1000000, 0),
           solved: clampInt(v.solved, 0, 1000000, 0)
         };
+        return true;
       });
     }
 
@@ -1534,17 +1568,21 @@
     }
     var seen = Object.create(null);
     if (isPlainObject(puzzles.seen)) {
-      var seenKeys = Object.keys(puzzles.seen).filter(safeIdKey);
-      /* Pre-cap anti-freeze: un backup ostile con ~1M chiavi seen
-       * faceva sortare tutto (comparatore con seenAt a ogni confronto).
-       * Oltre 4x MAX_SEEN si tengono testa+coda (l'ordine di inserzione
-       * è cronologico in uso normale: i recenti sono in coda; la testa
-       * copre eventuali ordini inversi) e si ordina solo quello.
-       * seen è rigenerabile: perdere voci centrali è accettabile. */
-      if (seenKeys.length > MAX_SEEN * 4) {
-        seenKeys = seenKeys.slice(0, MAX_SEEN * 2)
-          .concat(seenKeys.slice(-MAX_SEEN * 2));
-      }
+      /* Scan cappato (scanCapped): prima Object.keys() materializzava
+       * l'intera mappa ostile (~1M chiavi) per poi tenere testa+coda.
+       * Ora si raccolgono al massimo 4x MAX_SEEN chiavi valide entro
+       * 16x MAX_SEEN scansioni e si ordina solo quello: su input
+       * normali (seen persistito e' gia' cappato a MAX_SEEN, import
+       * legittimi entro 4x) risultato identico. Oltre, si perde la
+       * coda invece di conservarla: seen e' rigenerabile e il cap
+       * sullo scan vale piu' delle voci piu' recenti di un backup
+       * abnorme. */
+      var seenKeys = [];
+      scanCapped(puzzles.seen, MAX_SEEN * 4, function (k) {
+        if (!safeIdKey(k)) return false;
+        seenKeys.push(k);
+        return true;
+      });
       seenKeys.sort(function (a, b) {
         return seenAt(puzzles.seen[a]) - seenAt(puzzles.seen[b]);
       });
@@ -2364,7 +2402,9 @@
          * Senza migrazione/unione tardiva la riscrittura è identica
          * a ciò che abbiamo letto: riusa la revisione nota, così
          * aprire una seconda scheda non invalida la prima. */
-        if (hasNewerDiskSavedAt()) {
+        var tabConflict = hasNewerDiskSavedAt();
+        var lightWriteOk = false;
+        if (tabConflict) {
           noteTabConflict('indexeddb');
         } else {
           var reuseRev = (!migrated && !mergedLate && knownSavedAt > 0)
@@ -2372,6 +2412,7 @@
           try {
             storageSet(serializeLight(state, reuseRev));
             commitSavedAt();
+            lightWriteOk = true;
           } catch (e) { lastError = e; }
           if (mergedLate) queueHeavyWrite(state, true);
         }
@@ -2381,6 +2422,41 @@
           expectedCounts: expectedHeavyCounts,
           heavyMismatch: !!mismatchInfo,
           heavyMismatchInfo: mismatchInfo, error: null };
+        /* Pulizia backup differita: pre-migration-backup-v1 (raw del
+         * vecchio blob pieno, anche MB) e heavy-unknown-backup-v1
+         * non restano in IndexedDB per sempre, ma si cancellano
+         * SOLO a un avvio successivo coerente, mai in quello che ha
+         * migrato: e' la rilettura indipendente marcatore+payload
+         * dopo un riavvio a provare che migrazione e alleggerimento
+         * sono andati a buon fine. Condizioni, tutte necessarie:
+         * niente migrazione/unione tardiva in questo avvio (i
+         * pesanti in IDB sono quelli letti, non appena scritti o
+         * ancora da scrivere), payload heavy-v1 valido presente,
+         * sig del marcatore presente e combaciante col payload
+         * (mismatchInfo null: senza sig dei blob vecchi nessuna
+         * prova, si aspetta l'avvio dopo che serializeLight l'ha
+         * scritta), blob leggero riscritto senza conflitto con
+         * un'altra scheda, collezioni non vuote (se heavy fosse
+         * stato svuotato fuori dall'app, il backup ignoto potrebbe
+         * esserne l'unica copia: in dubbio si conserva). In ogni
+         * altro caso i backup restano e si riprova al prossimo
+         * avvio coerente. Delete su chiave assente = no-op economico
+         * (un get() di controllo rileggerebbe il raw da MB a ogni
+         * avvio); in coda con le delete di clear() e con checkEpoch,
+         * best effort: un fallimento non sporca l'esito hydrate. */
+        var backupsCoherent = !migrated && !mergedLate &&
+          !tabConflict && lightWriteOk && storedValid &&
+          !!expectedHeavySig && !mismatchInfo &&
+          !heavyIsEmpty(finalHeavy);
+        if (backupsCoherent && typeof adapter.del === 'function') {
+          return enqueueIdbWrite(function () {
+            checkEpoch();
+            return adapter.del(IDB_BACKUP_KEY).then(function () {
+              return adapter.del(IDB_UNKNOWN_BACKUP_KEY);
+            });
+          }).then(function () { return migrationInfo; },
+            function () { return migrationInfo; });
+        }
         return migrationInfo;
       });
     }).catch(function (e) {

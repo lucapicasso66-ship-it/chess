@@ -242,9 +242,11 @@
       // quasi + alternative nettamente peggiori (gap >= 10 punti win%) e
       // non gia' vincenti da sole + non forzata/di libro. Eccezione: il
       // sacrificio che da' matto in 1 e' brillante anche se un'alternativa
-      // vince comunque, purche' non matta anch'essa (gap < 2).
+      // vince comunque, purche' non matta anch'essa (gap < 2). Il gap
+      // deve essere NOTO: con altGap ignoto non si sa se un'alternativa
+      // matta/vince uguale, niente brillante inventato.
       var mateSacBrilliant = mateForMover && Math.abs(input.mateBest) === 1 &&
-        (altGap === null || altGap >= 2);
+        altGap !== null && altGap >= 2;
       if (sacrificed >= 200 && (isBestMove || wpLoss <= 1) &&
           !input.forced && !input.onlyMove && !input.book &&
           ((altGap !== null && altGap >= 10 && !alreadyWon) || mateSacBrilliant)) {
