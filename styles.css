@@ -247,6 +247,12 @@ details.card summary{cursor:pointer;font-weight:750;min-height:44px;display:flex
 .live-turn{margin:8px 0;padding:10px 12px}
 .live-banner{font-weight:800;font-size:1.05rem;margin:.25rem 0}
 .live-board-wrap .sq.last::before{background:rgba(246,246,105,.75);box-shadow:inset 0 0 0 3px rgba(180,120,0,.85)}
+.voice-card{margin:8px 0;padding:10px 12px}
+.voice-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.voice-live{color:var(--good);font-weight:900;font-size:.82rem;letter-spacing:.08em}
+.voice-body{margin:6px 0 10px}
+.voice-actions{display:flex;gap:8px;flex-wrap:wrap}
+.voice-actions .btn{flex:1 1 auto}
 .chat-log{max-height:150px;overflow:auto;background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:10px;margin:8px 0}
 .chat-log p{margin:.25rem 0;word-break:break-word}
 .import-summary .bar-row{grid-template-columns:minmax(0,150px) minmax(0,1fr) minmax(0,64px)}

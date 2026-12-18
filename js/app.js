@@ -5361,7 +5361,7 @@ function liveHashCode() {
 function screenLive(view, arg) {
   var joinCode = String((arg && arg.code) || liveHashCode() || '').toUpperCase();
   view.innerHTML = backBtn('gioca', 'Gioca') +
-    header('⚡ Partita live con un amico', 'Stanza in tempo reale via WebRTC (PeerJS gratuito) con canale di riserva ntfy se la rete blocca WebRTC: crea un codice, mandalo al tuo amico, giocate con orologio 10+0.') +
+    header('⚡ Partita live con un amico', 'Stanza in tempo reale via WebRTC (PeerJS gratuito) con canale di riserva ntfy se la rete blocca WebRTC: crea un codice, mandalo al tuo amico, giocate con orologio 10+0 e, se volete, parlate a voce durante la partita.') +
     '<div id="live-root"></div>';
   bindBack(view);
   var root = $('#live-root', view);
@@ -5407,6 +5407,21 @@ function screenLive(view, arg) {
   var relayES = null, relayCode = '', lastRelaySeenAt = 0, relayEverSeen = false;
   var relayErrors = 0, relayHelloTimer = null, relayPingTimer = null;
   var midCounter = 0, seenMids = [], seenMidSet = Object.create(null);
+  /* --- chiamata vocale live (solo audio, PeerJS/WebRTC) ---
+     Il microfono parte SOLO dopo un click esplicito: chi chiama
+     preme "Chiama a voce", l'altro deve accettare. Nessuna
+     registrazione. L'host crea sempre la MediaConnection (niente
+     collisioni se entrambi premono insieme); l'invito viaggia sul
+     canale dati/relay già autenticato dalla stanza. */
+  var voiceState = 'idle'; /* idle|requesting|incoming|connecting|active */
+  var voiceCall = null, voiceStream = null, voiceMuted = false;
+  var voiceStatus = '', voiceTimer = null, voiceRemotePeerId = '';
+  var voiceGen = 0, voiceAudioBlocked = false, oppPeerId = '';
+  var voiceAudio = document.createElement('audio');
+  voiceAudio.autoplay = true;
+  voiceAudio.setAttribute('playsinline', '');
+  voiceAudio.style.display = 'none';
+  view.appendChild(voiceAudio);
   function clampClocks(c) {
     if (!c || !isFinite(c.w) || !isFinite(c.b)) return null;
     return { w: clamp(Math.round(c.w), 0, 600000), b: clamp(Math.round(c.b), 0, 600000) };
@@ -5423,6 +5438,323 @@ function screenLive(view, arg) {
     return (h >>> 0).toString(36) + ':' + list.length;
   }
   function myHash() { return hashMoves(movesUci()); }
+
+  function voiceSupported() {
+    return !!(navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === 'function' &&
+      peerAvailable());
+  }
+  function voicePeerReady() {
+    return !!(peer && peerOpen && !peer.destroyed && peer.id);
+  }
+  function validPeerId(id) {
+    return typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id);
+  }
+  function clearVoiceTimer() {
+    if (voiceTimer) { clearTimeout(voiceTimer); voiceTimer = null; }
+  }
+  function stopVoiceTracks(stream) {
+    var st = stream || voiceStream;
+    if (st && st.getTracks) st.getTracks().forEach(function (t) {
+      try { t.stop(); } catch (e) {}
+    });
+    if (!stream || stream === voiceStream) voiceStream = null;
+  }
+  function endVoice(notify, msg, redraw) {
+    voiceGen++;
+    clearVoiceTimer();
+    var call = voiceCall;
+    voiceCall = null;
+    if (call) { try { call.close(); } catch (e) {} }
+    stopVoiceTracks();
+    try { voiceAudio.pause(); } catch (e) {}
+    voiceAudio.srcObject = null;
+    voiceState = 'idle';
+    voiceMuted = false;
+    voiceRemotePeerId = '';
+    voiceAudioBlocked = false;
+    if (msg) voiceStatus = msg;
+    if (notify && code && oppGuestId) send({ t: 'voice-end' });
+    if (redraw !== false && !destroyed && code) draw();
+  }
+  function voiceMicError(err) {
+    var name = err && err.name ? String(err.name) : '';
+    if (name === 'NotAllowedError' || name === 'SecurityError')
+      return 'Microfono negato: consenti il microfono per questo sito e riprova.';
+    if (name === 'NotFoundError' || name === 'OverconstrainedError')
+      return 'Nessun microfono trovato su questo dispositivo.';
+    if (name === 'NotReadableError')
+      return 'Microfono occupato da un’altra app: chiudila e riprova.';
+    return 'Microfono non disponibile in questo browser.';
+  }
+  function acquireVoiceMic(gen) {
+    if (voiceStream && voiceStream.active) return Promise.resolve(voiceStream);
+    if (!voiceSupported())
+      return Promise.reject(new Error('unsupported'));
+    return navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true
+      },
+      video: false
+    }).then(function (stream) {
+      if (destroyed || gen !== voiceGen || voiceState === 'idle') {
+        stopVoiceTracks(stream);
+        throw new Error('cancelled');
+      }
+      voiceStream = stream;
+      voiceStream.getAudioTracks().forEach(function (t) {
+        t.enabled = !voiceMuted;
+        t.onended = function () {
+          if (voiceStream === stream && voiceState !== 'idle')
+            endVoice(true, 'Microfono scollegato: chiamata chiusa.');
+        };
+      });
+      return stream;
+    });
+  }
+  function armVoiceTimer(ms, fn) {
+    clearVoiceTimer();
+    var gen = voiceGen;
+    voiceTimer = setTimeout(function () {
+      voiceTimer = null;
+      if (!destroyed && gen === voiceGen) fn();
+    }, ms);
+  }
+  function attachVoiceCall(call) {
+    voiceCall = call;
+    call.on('stream', function (remoteStream) {
+      if (destroyed || voiceCall !== call) return;
+      clearVoiceTimer();
+      voiceState = 'active';
+      voiceStatus = 'In chiamata con ' + oppName + '.';
+      voiceAudio.srcObject = remoteStream;
+      var playPromise = null;
+      try { playPromise = voiceAudio.play(); } catch (e) {}
+      if (playPromise && playPromise.catch) playPromise.catch(function () {
+        if (voiceCall === call && voiceState === 'active') {
+          voiceAudioBlocked = true;
+          voiceStatus = 'Chiamata attiva: premi “Attiva audio” per sentire ' + oppName + '.';
+          draw();
+        }
+      });
+      announce('Chiamata vocale attiva con ' + oppName + '.');
+      draw();
+    });
+    call.on('close', function () {
+      if (destroyed || voiceCall !== call) return;
+      endVoice(false, voiceState === 'active'
+        ? 'Chiamata terminata.' : 'Chiamata vocale chiusa prima di partire.');
+    });
+    call.on('error', function () {
+      if (destroyed || voiceCall !== call) return;
+      endVoice(false, 'Chiamata vocale non riuscita: la rete blocca l’audio WebRTC. La partita continua.');
+    });
+  }
+  function startHostVoiceCall(remotePeerId) {
+    if (!isHost || destroyed || voiceState === 'idle') return;
+    if (!voicePeerReady() || !voiceStream || !validPeerId(remotePeerId)) {
+      endVoice(true, 'Chiamata vocale non avviabile: manca la connessione WebRTC diretta.');
+      return;
+    }
+    voiceState = 'connecting';
+    voiceStatus = 'Collego la voce con ' + oppName + '…';
+    var call = null;
+    try {
+      call = peer.call(remotePeerId, voiceStream, {
+        metadata: { voice: true, code: code, guestId: myGuestId }
+      });
+    } catch (e) { call = null; }
+    if (!call) {
+      endVoice(true, 'Chiamata vocale non avviata: riprova tra qualche secondo.');
+      return;
+    }
+    attachVoiceCall(call);
+    armVoiceTimer(20000, function () {
+      if (voiceState === 'connecting')
+        endVoice(true, 'Voce non collegata entro 20 secondi: rete o browser dell’amico bloccano l’audio. La partita continua.');
+    });
+    draw();
+  }
+  function requestVoice() {
+    if (voiceState !== 'idle' || destroyed) return;
+    if (!oppGuestId || !connAlive()) {
+      voiceStatus = 'Aspetta che l’amico entri in stanza, poi potrete parlare.';
+      draw(); return;
+    }
+    if (!voiceSupported()) {
+      voiceStatus = 'Questo browser non consente il microfono qui: prova Chrome/Safari aggiornato.';
+      draw(); return;
+    }
+    if (!voicePeerReady()) {
+      voiceStatus = 'Voce non pronta: serve la connessione WebRTC diretta, il solo canale di riserva non basta.';
+      draw(); return;
+    }
+    voiceState = 'requesting';
+    voiceStatus = 'Attivo il microfono…';
+    voiceMuted = false;
+    var gen = ++voiceGen;
+    draw();
+    acquireVoiceMic(gen).then(function () {
+      if (destroyed || gen !== voiceGen || voiceState !== 'requesting') return;
+      if (!send({ t: 'voice-invite', peerId: peer.id })) {
+        endVoice(false, 'Invito vocale non inviato: connessione assente.');
+        return;
+      }
+      voiceStatus = 'Chiamata inviata a ' + oppName + ': deve accettare.';
+      announce('Chiamata vocale inviata a ' + oppName + '.');
+      armVoiceTimer(30000, function () {
+        if (voiceState === 'requesting')
+          endVoice(true, oppName + ' non ha risposto. Se non vede la chiamata, deve aggiornare/ricaricare l’app.');
+      });
+      draw();
+    }).catch(function (err) {
+      if (destroyed || gen !== voiceGen) return;
+      if (err && err.message === 'cancelled') return;
+      endVoice(false, voiceMicError(err));
+    });
+  }
+  function acceptVoice() {
+    if (voiceState !== 'incoming' || destroyed) return;
+    if (!voicePeerReady()) {
+      send({ t: 'voice-decline', reason: 'webrtc' });
+      endVoice(false, 'Voce non pronta: manca la connessione WebRTC diretta.');
+      return;
+    }
+    voiceState = 'connecting';
+    voiceStatus = 'Attivo il microfono…';
+    voiceMuted = false;
+    var gen = ++voiceGen;
+    var remotePeerId = voiceRemotePeerId || oppPeerId;
+    draw();
+    acquireVoiceMic(gen).then(function () {
+      if (destroyed || gen !== voiceGen || voiceState !== 'connecting') return;
+      if (!send({ t: 'voice-accept', peerId: peer.id })) {
+        endVoice(false, 'Risposta vocale non inviata: connessione assente.');
+        return;
+      }
+      voiceStatus = 'Collego la voce con ' + oppName + '…';
+      if (isHost) startHostVoiceCall(remotePeerId);
+      else {
+        armVoiceTimer(20000, function () {
+          if (voiceState === 'connecting')
+            endVoice(true, 'Voce non collegata entro 20 secondi: rete o browser bloccano l’audio. La partita continua.');
+        });
+        draw();
+      }
+    }).catch(function (err) {
+      if (destroyed || gen !== voiceGen) return;
+      if (err && err.message === 'cancelled') return;
+      send({ t: 'voice-decline', reason: 'mic' });
+      endVoice(false, voiceMicError(err));
+    });
+  }
+  function onVoiceInvite(m) {
+    var remotePeerId = validPeerId(m.peerId) ? m.peerId : '';
+    /* Inviti simultanei: ho già consentito premendo Chiama. Se sono
+       guest accetto l'invito dell'host e l'host crea la chiamata;
+       se sono host, il mio invito resta quello valido. */
+    if (voiceState === 'requesting' && !isHost && voiceStream) {
+      clearVoiceTimer();
+      voiceRemotePeerId = remotePeerId;
+      voiceState = 'connecting';
+      voiceStatus = 'Collego la voce con ' + oppName + '…';
+      send({ t: 'voice-accept', peerId: peer && peer.id });
+      armVoiceTimer(20000, function () {
+        if (voiceState === 'connecting')
+          endVoice(true, 'Voce non collegata entro 20 secondi. La partita continua.');
+      });
+      draw();
+      return;
+    }
+    if (voiceState !== 'idle' &&
+        !(voiceState === 'requesting' && !isHost)) {
+      send({ t: 'voice-decline', reason: 'busy' });
+      return;
+    }
+    /* Guest stava ancora chiedendo il permesso microfono: l'invito
+       dell'host diventa una normale chiamata in arrivo da accettare;
+       lo stream in acquisizione viene scartato dal controllo stato. */
+    voiceState = 'incoming';
+    voiceRemotePeerId = remotePeerId;
+    voiceStatus = oppName + ' vuole parlare a voce.';
+    announce(oppName + ' vuole parlare a voce. Puoi accettare o rifiutare.');
+    toast('🎙️ ' + oppName + ' vuole parlare a voce', 6000);
+    feedback('move');
+    armVoiceTimer(30000, function () {
+      if (voiceState === 'incoming') {
+        send({ t: 'voice-decline', reason: 'timeout' });
+        endVoice(false, 'Chiamata di ' + oppName + ' persa.');
+      }
+    });
+    draw();
+  }
+  function onVoiceAccept(m) {
+    if (voiceState !== 'requesting') return;
+    clearVoiceTimer();
+    voiceRemotePeerId = validPeerId(m.peerId) ? m.peerId : oppPeerId;
+    voiceState = 'connecting';
+    voiceStatus = oppName + ' ha accettato: collego la voce…';
+    if (isHost) startHostVoiceCall(voiceRemotePeerId);
+    else {
+      armVoiceTimer(20000, function () {
+        if (voiceState === 'connecting')
+          endVoice(true, 'Voce non collegata entro 20 secondi. La partita continua.');
+      });
+      draw();
+    }
+  }
+  function toggleVoiceMute() {
+    if (!voiceStream || (voiceState !== 'active' && voiceState !== 'connecting')) return;
+    voiceMuted = !voiceMuted;
+    voiceStream.getAudioTracks().forEach(function (t) { t.enabled = !voiceMuted; });
+    voiceStatus = voiceMuted ? 'Microfono spento.' : 'Microfono attivo.';
+    draw();
+  }
+  function voiceCardHtml() {
+    var title = '🎙️ Voce live';
+    var body = '', buttons = '';
+    if (voiceState === 'incoming') {
+      body = '<strong>' + esc(oppName) + ' vuole parlare a voce.</strong>' +
+        '<div class="muted small">Il microfono si attiva solo se accetti. Nessuna registrazione.</div>';
+      buttons = '<button class="btn primary" id="live-voice-accept">Accetta</button>' +
+        '<button class="btn" id="live-voice-decline">Rifiuta</button>';
+    } else if (voiceState === 'requesting') {
+      body = esc(voiceStatus || ('Chiamata inviata a ' + oppName + '…'));
+      buttons = '<button class="btn danger" id="live-voice-cancel">Annulla chiamata</button>';
+    } else if (voiceState === 'connecting') {
+      body = esc(voiceStatus || 'Collego la voce…');
+      buttons = '<button class="btn" id="live-voice-mute">' +
+        (voiceMuted ? '🎙️ Riattiva microfono' : '🔇 Silenzia') + '</button>' +
+        '<button class="btn danger" id="live-voice-end">Chiudi</button>';
+    } else if (voiceState === 'active') {
+      body = '<strong>In chiamata con ' + esc(oppName) + '</strong>' +
+        '<div class="muted small">' + esc(voiceStatus || 'Microfono attivo.') + '</div>';
+      buttons = (voiceAudioBlocked
+          ? '<button class="btn primary" id="live-voice-audio">🔊 Attiva audio</button>' : '') +
+        '<button class="btn" id="live-voice-mute">' +
+        (voiceMuted ? '🎙️ Riattiva microfono' : '🔇 Silenzia') + '</button>' +
+        '<button class="btn danger" id="live-voice-end">Chiudi chiamata</button>';
+    } else {
+      var ready = !!(oppGuestId && connAlive() && voiceSupported() && voicePeerReady());
+      var hint = !oppGuestId
+        ? 'Disponibile appena l’amico entra in stanza.'
+        : !voiceSupported()
+          ? 'Microfono/WebRTC non disponibile in questo browser.'
+          : !voicePeerReady()
+            ? 'In attesa della connessione WebRTC diretta: il canale di riserva da solo non trasporta la voce.'
+            : 'Parlate mentre giocate. Il microfono parte solo dopo invito e accettazione; nessuna registrazione.';
+      body = '<div class="muted small">' + esc(voiceStatus || hint) + '</div>';
+      buttons = '<button class="btn primary" id="live-voice-call"' +
+        (ready ? '' : ' disabled') + '>🎙️ Chiama a voce</button>';
+    }
+    return '<div class="card voice-card" aria-live="polite">' +
+      '<div class="voice-head"><strong>' + title + '</strong>' +
+      (voiceState === 'active' ? '<span class="voice-live">● LIVE</span>' : '') + '</div>' +
+      '<div class="voice-body">' + body + '</div>' +
+      '<div class="voice-actions">' + buttons + '</div></div>';
+  }
   /* Rate limit separati per bucket. Anche i critici hanno un tetto
      anti-flood generoso per la partita normale: state/hello/
      sync-request max 5 in 5 s (sync iniziale e riconnessioni ci
@@ -5945,6 +6277,8 @@ function screenLive(view, arg) {
       connectAttempts++;
       if (!relayAlive()) statusMsg = 'Il servizio di connessione non risponde (tentativo ' +
         connectAttempts + '/3): riprovo…';
+      if (voiceState !== 'idle')
+        endVoice(false, 'Chiamata vocale chiusa per riconnessione.', false);
       try { if (peer) peer.destroy(); } catch (e) {}
       peer = null; peerOpen = false;
       if (relayAlive()) { connState = 'connected'; statusMsg = ''; draw(); return; }
@@ -6020,6 +6354,8 @@ function screenLive(view, arg) {
       if (t) clearTimeout(t);
     });
     clearPending();
+    endVoice(false, '', false);
+    if (voiceAudio.parentNode) voiceAudio.parentNode.removeChild(voiceAudio);
     stopRelay();
     document.removeEventListener('visibilitychange', visHandler);
     window.removeEventListener('online', onlineHandler);
@@ -6062,7 +6398,7 @@ function screenLive(view, arg) {
           '<button class="btn primary block" id="live-join">' +
           (joinCode ? 'Entra nella stanza ' + esc(joinCode) : 'Entra nella stanza') + '</button>' +
           (joinCode ? '<p class="muted small">Invito rilevato dal link: mi collego da solo tra un attimo, oppure premi il pulsante.</p>' : '') +
-          '<p class="muted small">Serve connessione per entrambi. Privacy: il broker gratuito PeerJS vede codice stanza e dati di connessione, e con WebRTC i due dispositivi si scambiano gli indirizzi IP (i server STUN/TURN gratuiti di Google, Cloudflare, Mozilla e PeerJS vedono IP e metadati di connessione). L’identificativo guest è generato per questa stanza e non ti segue nelle altre. Le mosse passano anche da un relay pubblico gratuito (ntfy.sh) su topic derivati dal codice stanza: chi conosce il codice può leggerle e anche scrivere sul topic, fingendosi un giocatore (impersonare mosse/chat: l’app filtra per ID, ma il codice è l’unica chiave, tienilo segreto). ntfy conserva inoltre i messaggi in cache sul suo server per un po’ (non è un canale effimero né cifrato end-to-end). Se la connessione cade, si ricollega da sola e la posizione si risincronizza.</p></div>');
+          '<p class="muted small">Serve connessione per entrambi. Privacy: il broker gratuito PeerJS vede codice stanza e dati di connessione, e con WebRTC i due dispositivi si scambiano gli indirizzi IP (i server STUN/TURN gratuiti di Google, Cloudflare, Mozilla e PeerJS vedono IP e metadati di connessione). L’identificativo guest è generato per questa stanza e non ti segue nelle altre. Le mosse passano anche da un relay pubblico gratuito (ntfy.sh) su topic derivati dal codice stanza: chi conosce il codice può leggerle e anche scrivere sul topic, fingendosi un giocatore (impersonare mosse/chat: l’app filtra per ID, ma il codice è l’unica chiave, tienilo segreto). ntfy conserva inoltre i messaggi in cache sul suo server per un po’ (non è un canale effimero né cifrato end-to-end). La voce live è solo audio WebRTC tra i due dispositivi, parte solo dopo invito e accettazione e non viene registrata dall’app. Se la connessione cade, si ricollega da sola e la posizione si risincronizza.</p></div>');
     if (!peerAvailable() && !relayAvailable()) return;
     var hostColor = lobbyHostColor;
     $$('#live-color button', root).forEach(function (b) {
@@ -6244,6 +6580,7 @@ function screenLive(view, arg) {
           '<button class="btn primary" id="live-draw-yes">Accetta patta</button>' +
           '<button class="btn" id="live-draw-no">Rifiuta</button></div></div>'
         : '') +
+      voiceCardHtml() +
       '<div class="controls"><button class="btn" id="live-draw"' +
       (over || !connected || !oppGuestId || offerBy === myColor ? ' disabled' : '') + '>½ Patta</button>' +
       '<button class="btn danger" id="live-resign"' +
@@ -6324,6 +6661,38 @@ function screenLive(view, arg) {
     };
     var recBtn = $('#live-reconnect', root);
     if (recBtn) recBtn.onclick = function () { reconnectNow(true); };
+    var voiceCallBtn = $('#live-voice-call', root);
+    if (voiceCallBtn) voiceCallBtn.onclick = requestVoice;
+    var voiceAcceptBtn = $('#live-voice-accept', root);
+    if (voiceAcceptBtn) voiceAcceptBtn.onclick = acceptVoice;
+    var voiceDeclineBtn = $('#live-voice-decline', root);
+    if (voiceDeclineBtn) voiceDeclineBtn.onclick = function () {
+      send({ t: 'voice-decline', reason: 'declined' });
+      endVoice(false, 'Chiamata rifiutata.');
+    };
+    var voiceCancelBtn = $('#live-voice-cancel', root);
+    if (voiceCancelBtn) voiceCancelBtn.onclick = function () {
+      endVoice(true, 'Chiamata annullata.');
+    };
+    var voiceEndBtn = $('#live-voice-end', root);
+    if (voiceEndBtn) voiceEndBtn.onclick = function () {
+      endVoice(true, 'Chiamata terminata.');
+    };
+    var voiceMuteBtn = $('#live-voice-mute', root);
+    if (voiceMuteBtn) voiceMuteBtn.onclick = toggleVoiceMute;
+    var voiceAudioBtn = $('#live-voice-audio', root);
+    if (voiceAudioBtn) voiceAudioBtn.onclick = function () {
+      var pp = null;
+      try { pp = voiceAudio.play(); } catch (e) {}
+      if (pp && pp.then) pp.then(function () {
+        voiceAudioBlocked = false;
+        voiceStatus = 'Audio attivo.';
+        draw();
+      }).catch(function () {
+        voiceStatus = 'Audio ancora bloccato dal browser: controlla volume e permessi.';
+        draw();
+      });
+    };
     $('#live-draw', root).onclick = function () {
       if (over || !connAlive() || !oppGuestId || offerBy === myColor) return;
       if (!send({ t: 'draw-offer' })) { toast('Non connesso: proposta non inviata.'); return; }
@@ -6499,6 +6868,7 @@ function screenLive(view, arg) {
   function onHello(m, c) {
     oppName = cleanFriendName(m.name, 'Amico');
     if (m.guestId) oppGuestId = String(m.guestId).slice(0, 64);
+    if (validPeerId(m.peerId)) oppPeerId = m.peerId;
     everConnected = true;
     connState = 'connected';
     reconnectAttempts = 0; connectAttempts = 0; joinAttempts = 0;
@@ -6603,6 +6973,28 @@ function screenLive(view, arg) {
         resetGame(myColor === 'w' ? 'b' : 'w', m.gid);
         toast(oppName + ' chiede la rivincita: colori invertiti.');
         break;
+      case 'voice-invite':
+        if (!rateOk('ctrl')) return;
+        onVoiceInvite(m);
+        break;
+      case 'voice-accept':
+        if (!rateOk('ctrl')) return;
+        onVoiceAccept(m);
+        break;
+      case 'voice-decline':
+        if (!rateOk('ctrl')) return;
+        if (voiceState === 'requesting' || voiceState === 'connecting')
+          endVoice(false, m.reason === 'busy'
+            ? oppName + ' è già in chiamata o sta chiamando.'
+            : oppName + ' ha rifiutato la chiamata vocale.');
+        break;
+      case 'voice-end':
+        if (!rateOk('ctrl')) return;
+        if (voiceState !== 'idle')
+          endVoice(false, voiceState === 'incoming'
+            ? 'Chiamata di ' + oppName + ' annullata.'
+            : 'Chiamata terminata da ' + oppName + '.');
+        break;
       case 'chat': {
         if (!rateOk('chat')) return;
         var text = String(m.text || '').trim().slice(0, 200);
@@ -6614,6 +7006,7 @@ function screenLive(view, arg) {
   }
   function sendHello(c) {
     sendTo(c, { t: 'hello', name: myName, guestId: myGuestId,
+      peerId: peer && peer.id ? peer.id : '',
       ply: plyOf(), hash: myHash(), gid: gid, isHost: isHost });
   }
   function acceptCandidate(c, hello) {
@@ -6799,6 +7192,19 @@ function screenLive(view, arg) {
       if (!isHost) { try { c.close(); } catch (e) {} return; }
       wireConn(c, true); /* decide l'hello: stesso guest o stanza libera */
     });
+    peer.on('call', function (call) {
+      var md = call && call.metadata ? call.metadata : {};
+      var valid = !destroyed && gen === peerGen && !isHost &&
+        voiceState === 'connecting' && !!voiceStream && !voiceCall &&
+        md.voice === true && md.code === code &&
+        String(md.guestId || '') === String(oppGuestId || '');
+      if (!valid) { try { call.close(); } catch (e) {} return; }
+      attachVoiceCall(call);
+      try { call.answer(voiceStream); }
+      catch (e) {
+        endVoice(true, 'Risposta vocale non riuscita in questo browser.');
+      }
+    });
     peer.on('disconnected', function () {
       if (destroyed || gen !== peerGen) return;
       peerOpen = false;
@@ -6855,7 +7261,8 @@ function screenLive(view, arg) {
     chess = newChess(); over = false; clocks = { w: 600000, b: 600000 };
     clockAnnounced30 = clockAnnounced10 = false;
     turnStartedAt = now(); gid = 'gm-' + uid(); historyId = 'live-' + uid();
-    everConnected = false; oppGuestId = null; lastOppMoveText = '';
+    everConnected = false; oppGuestId = null; oppPeerId = ''; lastOppMoveText = '';
+    endVoice(false, '', false);
     clearPending(); clearAwaitingSync(); resetRelayState();
     connState = 'connecting'; statusMsg = 'Creo la stanza…';
     setLiveHash();
@@ -6868,7 +7275,8 @@ function screenLive(view, arg) {
     chess = newChess(); over = false; clocks = { w: 600000, b: 600000 };
     clockAnnounced30 = clockAnnounced10 = false;
     turnStartedAt = now(); historyId = 'live-' + uid();
-    everConnected = false; oppGuestId = null; lastOppMoveText = '';
+    everConnected = false; oppGuestId = null; oppPeerId = ''; lastOppMoveText = '';
+    endVoice(false, '', false);
     joinAttempts = 0; connectAttempts = 0;
     clearPending(); resetRelayState();
     connState = 'connecting'; statusMsg = '';
