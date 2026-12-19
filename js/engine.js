@@ -1574,14 +1574,69 @@
       });
     } catch (e) { legal = null; }
     if (bestmove && legal && !legal[bestmove]) bestmove = null;
+    /* PV validata sequenzialmente, tutta: prima si controllava solo
+       pv[0] e una coda illegale (linea di una posizione vecchia,
+       worker confuso) arrivava a UI/coach, che la seguono mossa per
+       mossa. Tronca alla prima mossa illegale: punteggio e pv[0]
+       restano, la coda inventata no. Pseudo-legali + sicurezza del
+       re dopo la mossa = stessa legalita' di legalMoves (l'arrocco
+       controlla gia' il transito in genCastling, l'en passant
+       inchiodato cade sul controllo del re), senza rigenerare e
+       filtrare tutte le mosse a ogni semimossa: collectLines gira
+       anche a ogni snapshot onInfo. */
+    function validatedPv(pv) {
+      if (!legal) return pv.slice();
+      var st, out = [];
+      try { st = parseFen(fen); } catch (e) { return pv.slice(); }
+      for (var i = 0; i < pv.length; i++) {
+        var uci = pv[i];
+        if (typeof uci !== 'string' || uci.length < 4) break;
+        var from = sqFromName(uci.slice(0, 2));
+        var to = sqFromName(uci.slice(2, 4));
+        var promo = uci[4] ? 'nbrq'.indexOf(uci[4]) + 2 : 0;
+        if (!(from >= 0 && from < 64 && to >= 0 && to < 64) ||
+            (uci[4] && promo < 2)) break;
+        var pseudo = genPseudo(st), found = null;
+        for (var j = 0; j < pseudo.length; j++) {
+          if (pseudo[j].from === from && pseudo[j].to === to &&
+              (pseudo[j].promo || 0) === promo) {
+            found = pseudo[j];
+            break;
+          }
+        }
+        if (!found) break;
+        var mover = st.turn;
+        makeMove(st, found);
+        if (isAttacked(st, kingSq(st, mover), -mover)) break;
+        out.push(moveUci(found)); /* forma canonica (promozione) */
+      }
+      return out;
+    }
     function usable(map) {
       return Object.keys(map || {})
         .map(function (k) { return map[k]; })
         .filter(function (l) {
+          /* mate 0 UCI = lato al tratto gia' mattato alla radice.
+             In una ricerca non terminale (il terminale lo dichiara
+             preCheck prima di cercare) e' una linea incoerente o
+             stale, non un punteggio: si scarta. Tenerla la metteva
+             in testa come bestmove e il cap anti-incoerenza sotto
+             cappava l'alternativa a cp -1500 (segno pure sbagliato
+             col Nero al tratto), inventando un altGap enorme. Se
+             era l'unica linea resta incomplete -> fallback vero. */
           return l && l.pv && l.pv.length &&
-            (l.cp != null || l.mate != null) &&
-            (!legal || legal[l.pv[0]]);
-        });
+            (l.cp != null || l.mate != null) && l.mate !== 0;
+        })
+        .map(function (l) {
+          var pv = validatedPv(l.pv);
+          if (!pv.length) return null;
+          if (pv.length === l.pv.length) return l;
+          var copy = {};
+          for (var k in l) copy[k] = l[k];
+          copy.pv = pv;
+          return copy;
+        })
+        .filter(function (l) { return !!l; });
     }
     var exact = usable(linesByPv);
     var bound = usable(boundByPv);
@@ -1926,8 +1981,12 @@
        operazione riavvia l'handshake da zero. */
     if (userStop) return;
     /* Deadline esplicita del chiamante (es. anti-blunder 6 s durante
-       compilazione WASM lenta): il motore puo' essere sano, non
-       contarla come guasto o due abort UI buttano in fallback sticky. */
+       compilazione WASM lenta) o interna bot/Max (bestMoveForLevel/
+       bestMoveFull): il motore puo' essere sano, non contarla come
+       guasto o due abort buttano in fallback sticky. analyze senza
+       deadlineMs esplicita resta callerDeadline=false: la sua
+       deadline di default copre movetime+avvio+coda con margine,
+       scaderla e' un guasto vero e conta. */
     if (!callerDeadline) failures = Math.min(failures + 1, 2);
     noteEngine('fallback', reason, 'timeout');
   }
@@ -2626,7 +2685,12 @@
 
   function bestMoveForLevel(fen, levelElo, style) {
     /* Deadline dura 12 s: al timeout una mossa legale dal fallback
-       debole, mai null/stuck in partita. */
+       debole, mai null/stuck in partita. callerDeadline=true: e'
+       una deadline interna anti-blocco (avvio/compilazione WASM
+       lenta inclusa), non un guasto motore: due timeout di avvio
+       non devono contare come failures verso il fallback sticky.
+       I veri crash contano ancora (incomplete, search-timeout,
+       onerror incrementano failures nei loro percorsi). */
     return enqueue(
       function (ctx) { return bestMoveRaw(fen, levelElo, style, ctx); },
       null, 12000,
@@ -2647,7 +2711,7 @@
           return pickWeakMove(weak, fen, level, validStyle(style)) ||
                  weak.bestmove || null;
         } catch (e) { return null; }
-      });
+      }, true); /* callerDeadline: vedi sopra, non e' un guasto */
   }
 
   /* ================================================================
@@ -2742,7 +2806,11 @@
   function bestMoveFull(fen, movetimeMs) {
     var mt = clamp(Math.round(isNum(movetimeMs) ? movetimeMs : 3000),
                    100, 30000);
-    /* Deadline dura: tempo di calcolo scelto + 3 s per avvio/coda. */
+    /* Deadline dura: tempo di calcolo scelto + 3 s per avvio/coda.
+       callerDeadline=true come bestMoveForLevel: timeout di avvio/
+       compilazione WASM non e' un guasto motore (niente failures
+       verso il fallback sticky); crash veri contano nei loro
+       percorsi (incomplete/search-timeout/onerror). */
     return enqueue(function (ctx) { return bestMoveFullRaw(fen, mt, ctx); },
       fullShape({ bestmove: null, lines: [], cancelled: true,
                   engine: null }, mt),
@@ -2762,7 +2830,7 @@
                              engine: 'fallback', timeout: true,
                              error: String(e && e.message || e) }, mt);
         }
-      });
+      }, true); /* callerDeadline: vedi sopra, non e' un guasto */
   }
 
   /* ================================================================

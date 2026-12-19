@@ -111,6 +111,14 @@ input[type="range"]{width:100%;accent-color:var(--accent);height:44px}
 .sq.hint-from::before{content:"";position:absolute;inset:0;background:rgba(80,160,255,.45)}
 .sq .dot{position:absolute;width:27%;height:27%;border-radius:50%;background:rgba(20,60,25,.32);z-index:3;pointer-events:none}
 .sq .ring{position:absolute;inset:3%;border-radius:50%;border:calc(3px + .6cqw) solid rgba(20,60,25,.38);z-index:3;pointer-events:none}
+/* dot/ring chiari sulle case scure: il verde scuro spariva su
+   contrasto (#3a3a3a), notte (#2e4055) e in generale sulle case
+   dark di ogni tema board (classe .board.theme-*, indipendente
+   dal tema UI html[data-theme]). Su case chiare resta il verde. */
+.sq.dark .dot{background:rgba(255,255,255,.42)}
+.sq.dark .ring{border-color:rgba(255,255,255,.5)}
+.board.theme-contrasto .sq.dark .dot,.board.theme-notte .sq.dark .dot{background:rgba(255,255,255,.58)}
+.board.theme-contrasto .sq.dark .ring,.board.theme-notte .sq.dark .ring{border-color:rgba(255,255,255,.68)}
 .coord{position:absolute;font-size:3.1cqw;font-weight:700;z-index:4;pointer-events:none;line-height:1}
 .coord.file{right:4%;bottom:3%} .coord.rank{left:4%;top:3%}
 .sq.light .coord{color:var(--sq-dark)} .sq.dark .coord{color:var(--sq-light)}
@@ -275,6 +283,13 @@ input[type="text"],input[type="number"],select,textarea{font-size:16px}
 .list-item .li-main{min-height:44px}
 .board.theme-notte .piece.b{color:#05070a;text-shadow:0 1px 2px rgba(255,255,255,.95),0 0 5px rgba(255,255,255,.85),-1px 0 2px rgba(255,255,255,.8),1px 0 2px rgba(255,255,255,.8)}
 .board.theme-notte.pieces-contorno .piece.b,.board.theme-notte.pieces-pieno .piece.b{color:#05070a;text-shadow:0 1px 2px rgba(255,255,255,.95),0 0 6px rgba(255,255,255,.9),-1px 0 2px rgba(255,255,255,.85),1px 0 2px rgba(255,255,255,.85)}
+/* contrasto: pezzo nero su casa scura #3a3a3a quasi invisibile col
+   contorno base; alone chiaro forte come notte, anche con set
+   pezzi contorno/pieno (qui in fondo per vincere sulle loro regole).
+   Tema legacy: store lo migra a grigio, ma app.js lo accetta ancora
+   in memoria e il CSS deve coprirlo. */
+.board.theme-contrasto .piece.b{color:#0a0a0a;text-shadow:0 1px 2px rgba(255,255,255,.95),0 0 5px rgba(255,255,255,.85),-1px 0 2px rgba(255,255,255,.8),1px 0 2px rgba(255,255,255,.8)}
+.board.theme-contrasto.pieces-contorno .piece.b,.board.theme-contrasto.pieces-pieno .piece.b{color:#0a0a0a;text-shadow:0 1px 2px rgba(255,255,255,.95),0 0 6px rgba(255,255,255,.9),-1px 0 2px rgba(255,255,255,.85),1px 0 2px rgba(255,255,255,.85)}
 /* 320px: in fondo per vincere sulle regole .import-summary sopra */
 @media(max-width:380px){.bar-row{grid-template-columns:minmax(0,92px) minmax(0,1fr) minmax(0,44px);gap:8px}.import-summary .bar-row{grid-template-columns:minmax(0,104px) minmax(0,1fr) minmax(0,48px)}.phase-grid{gap:6px;font-size:.92rem}.phase-grid .card{padding:10px 3px}.list-item{gap:8px;padding:12px}}
 

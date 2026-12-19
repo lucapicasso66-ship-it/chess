@@ -1829,8 +1829,18 @@
     try {
       var parsed = JSON.parse(raw);
       if (!isPlainObject(parsed)) throw new Error('stato non valido');
-      if (typeof parsed.version === 'number' && parsed.version > VERSION) {
-        throw new Error('versione futura');
+      /* Version presente ma non numerica/finita, <1 o futura: stesso
+       * rifiuto di importBackup. Prima una version stringa (es. "999"
+       * da formato futuro/corrotto) veniva sanitizzata e il save
+       * successivo sovrascriveva il blob come v1; ora scatta il
+       * percorso recovered con copia grezza in CORRUPT_KEY.
+       * Version ASSENTE resta leniente: blob legacy pre-version.
+       * I writer dell'app scrivono sempre version numerica. */
+      if (parsed.version !== undefined &&
+          (typeof parsed.version !== 'number' ||
+           !isFinite(parsed.version) || parsed.version < 1 ||
+           parsed.version > VERSION)) {
+        throw new Error('versione non supportata');
       }
       var state = sanitize(parsed);
       state.recovered = false;
@@ -2892,6 +2902,39 @@
   function exportBackup(state) {
     var copy = sanitize(isPlainObject(state) ? state : defaultState());
     delete copy.recovered;
+    /* Strip dei PGN ridondanti sulla COPIA sanitizzata (stato vivo
+     * intatto), come lo stadio quota in writeHeavyNow: senza, 500
+     * partite + 100 studi con PGN da 200KB l'uno esportavano ben
+     * oltre il cap import di 32MB e il backup non era reimportabile.
+     * importBackup NON rigenera il campo pgn: conserva movesUci e
+     * pgn:''; il PGN si ricostruisce on-demand in app.js
+     * (chessFromGame/pgnOfGame da movesUci+startFen, header da
+     * white/black/result/date). Il viewer studi usa solo
+     * movesUci/startFen/titolo, mai il pgn: anche li' e' ridondante.
+     * Perdita dichiarata: commenti, varianti, NAG e header extra
+     * (es. ErrorThemes, clock) dei record con movesUci; i record
+     * solo-PGN restano integrali. Prima del taglio si salvano nella
+     * copia gli header FEN/White/Black se i campi separati mancano
+     * (la FEN in header e' l'unica copia della posizione iniziale
+     * quando startFen/fromFenStart sono assenti). */
+    stripRedundantPgn(copy, function (field, r) {
+      function header(name) {
+        var m = String(r.pgn).match(
+          new RegExp('(?:^|\\s)\\[' + name + '\\s+"([^"]+)"\\]'));
+        return m ? m[1] : null;
+      }
+      if (!r.startFen && !r.fromFenStart) {
+        var fen = cleanFen(header('FEN') || '');
+        if (fen) r.startFen = fen;
+      }
+      ['white', 'black'].forEach(function (k) {
+        if (r[k]) return;
+        var v = (header(k === 'white' ? 'White' : 'Black') || '')
+          .replace(/[<>"\[\]\\]/g, '').trim()
+          .slice(0, field === 'studies' ? 120 : 60);
+        if (v && v !== '?') r[k] = v;
+      });
+    });
     return JSON.stringify({
       app: 'scacchi-coach',
       version: VERSION,
