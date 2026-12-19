@@ -56,6 +56,17 @@
       localStorage.removeItem(probe);
       return localStorage;
     } catch (e) {
+      /* Quota piena: la probe in scrittura lancia anche se i dati
+       * esistenti sono leggibili. Dichiarare il backend assente
+       * farebbe partire l'app su memoria volatile (dati veri
+       * ignorati, save "riusciti" nel nulla): se la chiave
+       * principale si legge, il backend resta quello vero e gli
+       * errori di scrittura li gestisce writeNow (quota/trim).
+       * null solo se la lettura e' vuota o negata a sua volta. */
+      try {
+        var existing = localStorage.getItem(KEY);
+        if (typeof existing === 'string' && existing) return localStorage;
+      } catch (e2) { /* lettura negata: backend assente */ }
       return null;
     }
   }
@@ -339,6 +350,15 @@
         ':' + strSig(m.explanation) +
         ':' + (m.intervalDays || 0) + ':' + (m.createdAt || 0));
     });
+    /* Ordine-insensibile (audit 2026-12-19 sera): app.js tiene
+     * friendGames decrescenti (recenti in testa) mentre
+     * cleanCollection/sanitizeHeavy le riordina crescenti, quindi
+     * la firma dello stato vivo non combaciava MAI con quella del
+     * payload scritto (lastHeavySig) e ogni save riscriveva
+     * IndexedDB per intero. Ordinando le parti (prefisso
+     * collezione + id + contenuto: deterministico anche con id
+     * duplicati) la firma dipende solo dal contenuto. */
+    parts.sort();
     return parts.join('|');
   }
 
@@ -921,12 +941,19 @@
       bound: cleanBool(l.bound, false)
     };
   }
-  /* Cache v2 (v1 accettata e migrata): conserva skip/wasMateMissed/
+  /* Cache v3 (v1/v2 accettate e migrate): conserva skip/wasMateMissed/
      depth/engine/degraded e top3 linee per riaprire revisione e
-     filtri senza rianalizzare. */
+     filtri senza rianalizzare. Audit 2026-12-19 sera (ALTA):
+     slimAnalysisCache in app.js scrive v:3, ma qui v3 veniva
+     rifiutata e riemessa v:2, quindi a ogni save la cache v3
+     spariva dal payload, il batch la ricontava da fare e la
+     riscrittura pesanti non si chiudeva mai. Ora v3 e' accettata
+     ed emessa, con i campi per-posizione dopo-mossa
+     (degradedAfter/engineAfter/boundAfter, piu' bound) che
+     analysesFromCache/analysisCacheDegraded leggono. */
   function sanitizeAnalysisCache(c, plyCap) {
     if (!isPlainObject(c) || !Array.isArray(c.moves)) return null;
-    if (c.v !== undefined && c.v !== 1 && c.v !== 2) return null;
+    if (c.v !== undefined && c.v !== 1 && c.v !== 2 && c.v !== 3) return null;
     var cap = (typeof plyCap === 'number' && isFinite(plyCap))
       ? Math.max(0, Math.min(MAX_MOVES, Math.floor(plyCap)))
       : MAX_MOVES;
@@ -936,7 +963,7 @@
       if (!isPlainObject(m)) return null;
       var lines = (Array.isArray(m.lines) ? m.lines : [])
         .map(sanitizeCacheLine).filter(Boolean).slice(0, 3);
-      moves.push({
+      var cleanMove = {
         cp: clampInt(m.cp, -2000, 2000, 0),
         cpAfter: clampInt(m.cpAfter, -2000, 2000, 0),
         mate: clampInt(m.mate, -100, 100, null),
@@ -956,7 +983,19 @@
         degraded: cleanBool(m.degraded, false),
         lines: lines,
         pv: cleanUciList(m.pv).slice(0, 12)
-      });
+      };
+      /* Campi dopo-mossa solo se non-default: app.js li legge
+       * come falsy/null se assenti (analysesFromCache:
+       * s.engineAfter || null, !!s.boundAfter), quindi omettere
+       * false/null e' semanticamente identico e non gonfia la
+       * cache persistita (~70 char/semimossa: rompeva la
+       * calibrazione sfratto LRU fallback e pesava in IDB). */
+      var engineAfter = cleanEngineName(m.engineAfter);
+      if (engineAfter) cleanMove.engineAfter = engineAfter;
+      if (m.degradedAfter === true) cleanMove.degradedAfter = true;
+      if (m.bound === true) cleanMove.bound = true;
+      if (m.boundAfter === true) cleanMove.boundAfter = true;
+      moves.push(cleanMove);
     }
     if (!moves.length) return null;
     var eco = null;
@@ -969,14 +1008,26 @@
       };
       if (!eco.code && !eco.name) eco = null;
     }
+    /* La versione si preserva, non si promuove: una cache v<=2
+     * ha metadati vecchi e app.js deve ricalcolarla, non riusarla
+     * come v3 solo perche' e' passata da sanitize. Assente = v2
+     * (formato storico pre-versionamento esplicito). */
+    var cacheV = (c.v === 1 || c.v === 2 || c.v === 3) ? c.v : 2;
     return {
-      v: 2,
-      version: 2,
+      v: cacheV,
+      version: cacheV,
       ms: clampInt(c.ms, 50, 30000, 300),
       at: clampNum(c.at, 0, Date.now() + DAY, Date.now()),
       engine: cleanEngineName(c.engine),
+      /* Ricalcolo (solo se degraded assente): una posizione
+       * dopo-mossa degradata/bound/fallback degrada il tutto,
+       * come posDegraded/analysisCacheDegraded in app.js. */
       degraded: cleanBool(c.degraded,
-        moves.some(function (m) { return m.degraded || m.skip; })),
+        moves.some(function (m) {
+          return m.degraded || m.degradedAfter || m.skip ||
+            m.bound || m.boundAfter ||
+            m.engine === 'fallback' || m.engineAfter === 'fallback';
+        })),
       depth: clampInt(c.depth, 0, 100,
         moves.reduce(function (a, m) { return Math.max(a, m.depth || 0); }, 0)),
       eco: eco,
@@ -2314,15 +2365,52 @@
         }
       }
       var storedHeavy = storedValid ? sanitizeHeavy(stored.data) : null;
+      /* Tombstone reset (audit 2026-12-19 sera): marcatore leggero
+       * con sig VUOTA (e counts vuoti, se presenti) + payload
+       * IndexedDB non vuoto = lo stato autorevole e' "pesanti
+       * vuoti" e il payload e' una copia stantia da non
+       * resuscitare. Casi reali: clear() + save dello stato
+       * azzerato (app.js) con delete/put-vuoto IndexedDB non
+       * completato (tab chiusa, delete fallita), cancellazione di
+       * tutte le collezioni o import di backup vuoto con scrittura
+       * pesanti persa: in tutti il marcatore vuoto e' stato scritto
+       * DOPO la decisione di svuotare (writeNow scrive il leggero
+       * prima di accodare i pesanti), quindi vince lui.
+       * Perche' non perde dati in scritture perse non-clear: un
+       * save con pesanti non vuoti scrive sempre un marcatore con
+       * sig non vuota PRIMA della scrittura IndexedDB, quindi una
+       * scrittura pesanti persa lascia sig non vuota vs payload
+       * vecchio (mismatch segnalato, payload tenuto), mai sig
+       * vuota. Resta un caso indistinguibile e accettato: altra
+       * scheda che scrive i pesanti in IndexedDB ma il suo leggero
+       * fallisce (quota) lasciando il vecchio marcatore vuoto:
+       * protocollo "marcatore vince", altrimenti il reset non e'
+       * mai durevole. Marcatore ASSENTE non e' tombstone: puo'
+       * essere localStorage perso/corrotto con IndexedDB intatto,
+       * e li' recuperare i pesanti e' la cosa giusta.
+       * Counts incoerenti con la sig vuota (marcatore corrotto):
+       * niente tombstone, si ricade nel mismatch ordinario. */
+      var expectedCountsEmpty = !expectedHeavyCounts ||
+        HEAVY_FIELDS.every(function (f) {
+          return !expectedHeavyCounts[f];
+        });
+      var tombstone = !!expectedHeavySig &&
+        expectedHeavySig === heavyMarkerSignature({}) &&
+        expectedCountsEmpty && !hasLegacy &&
+        !!storedHeavy && !heavyIsEmpty(storedHeavy);
+      var tombstoneDeleteFailed = false;
       /* Confronto col payload IndexedDB com'e' (prima di unioni
        * legacy/late): se la scrittura pesanti era fallita per quota,
        * qui ci sono i vecchi id e il marcatore leggero ne attendeva
-       * altri: partite nuove perse, da segnalare. */
-      var mismatchInfo = heavyMismatchInfoFor(
+       * altri: partite nuove perse, da segnalare. La tombstone non
+       * e' un mismatch: niente e' andato perso, era un reset. */
+      var mismatchInfo = tombstone ? null : heavyMismatchInfoFor(
         storedHeavy || sanitizeHeavy({}));
       var finalHeavy;
       var migrated = false;
-      if (storedHeavy && hasLegacy) {
+      if (tombstone) {
+        finalHeavy = sanitizeHeavy({});
+      } else if (storedHeavy && hasLegacy) {
         /* Entrambe le copie: migrazione interrotta o salvataggio
          * vecchio sopra uno nuovo. Unione, niente si perde. */
         finalHeavy = mergeHeavy(storedHeavy, legacy);
@@ -2383,6 +2471,43 @@
           if (!ok) throw new Error('Verifica migrazione IndexedDB fallita');
         });
       }
+      if (tombstone && typeof adapter.del === 'function') {
+        /* Completa il reset rimasto a meta': via payload stantio e
+         * copie di backup (come clear()). In coda sulla stessa
+         * catena delle altre scritture, con checkEpoch: un
+         * reset/import successivo non viene preceduto. Best
+         * effort: se la delete fallisce, lo stato resta vuoto e
+         * il marcatore riscritto sotto resta vuoto, quindi la
+         * prossima hydrate ritenta la tombstone. Eventuali
+         * aggiunte tardive in memoria (mergedLate sotto) si
+         * uniscono al vuoto e la loro scrittura e' accodata dopo
+         * questa delete: non vengono cancellate. */
+        chain = chain.then(function () {
+          return enqueueIdbWrite(function () {
+            checkEpoch();
+            /* Tutte e tre le chiavi tentate anche se una delete
+             * fallisce: un backup rimasto non deve sopravvivere
+             * al reset solo perche' il payload era bloccato. */
+            var delErr = null;
+            function tryDel(k) {
+              return adapter.del(k).catch(function (e) {
+                if (!delErr) delErr = e;
+              });
+            }
+            return tryDel(IDB_HEAVY_KEY).then(function () {
+              return tryDel(IDB_BACKUP_KEY);
+            }).then(function () {
+              return tryDel(IDB_UNKNOWN_BACKUP_KEY);
+            }).then(function () {
+              if (delErr) throw delErr;
+            });
+          }).catch(function (e) {
+            if (e && e.hydrateAborted) throw e;
+            lastError = e; /* ritentata alla prossima hydrate */
+            tombstoneDeleteFailed = true;
+          });
+        });
+      }
       return chain.then(function () {
         checkEpoch();
         /* Se hydrate è arrivato tardi (timeout UI) e nel frattempo
@@ -2401,7 +2526,12 @@
         idbMode = 'idb';
         legacyHeavyInLs = false;
         heavyExpectedInIdb = true;
-        lastHeavySig = heavySignature(state);
+        /* Delete tombstone fallita: payload stantio ancora in
+         * IndexedDB, quindi il prossimo save deve riscrivere i
+         * pesanti (vuoti o con le aggiunte tardive) invece di
+         * fidarsi della firma. */
+        lastHeavySig = tombstoneDeleteFailed ? null
+          : heavySignature(state);
         /* Solo ora localStorage può alleggerirsi: i pesanti sono
          * verificati in IndexedDB. Se questa scrittura fallisce, il
          * vecchio blob pieno resta e la prossima hydrate riunisce.
@@ -2428,6 +2558,7 @@
         }
         markHeavyMismatch(mismatchInfo);
         migrationInfo = { mode: 'indexeddb', migrated: migrated,
+          tombstone: tombstone,
           counts: heavyCounts(finalHeavy),
           expectedCounts: expectedHeavyCounts,
           heavyMismatch: !!mismatchInfo,
@@ -2935,12 +3066,68 @@
         if (v && v !== '?') r[k] = v;
       });
     });
-    return JSON.stringify({
+    /* JSON compatto (audit 2026-12-19 sera): il pretty-print
+     * gonfiava del ~30-40% un backup gia' vicino al cap import
+     * 32MB, rendendolo non reimportabile; app.js comunque
+     * riparsa e ristringe compatto prima del download.
+     * Oltre ~30MB (margine per l'aux che app.js aggiunge dopo):
+     * strip PROGRESSIVO delle cache analisi sulla copia, dalle
+     * piu' vecchie (LRU come pruneAnalysisCaches), finche' si
+     * rientra: le cache sono rigenerabili rianalizzando, i voti
+     * (grade/gradeW/gradeB, campi separati) restano sempre.
+     * Contratto invariato (ritorna la stringa JSON; app.js la
+     * riparsa, strippa le cache residue contandole, aggiunge
+     * aux): l'esito va in wrapper.exportInfo, campo extra che
+     * importBackup ignora (retrocompatibile anche con versioni
+     * vecchie) e che app.js conserva nel file scaricato.
+     * overImportCap=true segnala che anche senza cache il file
+     * supera il cap e NON sara' reimportabile. */
+    var wrapper = {
       app: 'scacchi-coach',
       version: VERSION,
       exportedAt: new Date().toISOString(),
       state: copy
-    }, null, 2);
+    };
+    var json = JSON.stringify(wrapper);
+    var EXPORT_SOFT_LIMIT = 30 * 1024 * 1024;
+    if (json.length > EXPORT_SOFT_LIMIT) {
+      var candidates = copy.games.filter(function (g) {
+        return g && g.analysisCache;
+      }).sort(function (a, b) {
+        return num(a.analysisCache.at, 0) - num(b.analysisCache.at, 0);
+      });
+      var strippedCaches = 0;
+      /* Stima esatta del risparmio: analysisCache:<json> diventa
+       * analysisCache:null, quindi si risparmia len(json)-4 a
+       * cache; niente ristringere decine di MB a ogni taglio.
+       * Riserva per exportInfo incluso nel conto finale. */
+      var estimated = json.length + 128;
+      for (var ci = 0; ci < candidates.length &&
+           estimated > EXPORT_SOFT_LIMIT; ci++) {
+        estimated -= JSON.stringify(candidates[ci].analysisCache).length - 4;
+        candidates[ci].analysisCache = null;
+        strippedCaches++;
+      }
+      wrapper.exportInfo = {
+        strippedAnalysisCaches: strippedCaches,
+        overImportCap: estimated > MAX_IMPORT_CHARS
+      };
+      json = JSON.stringify(wrapper);
+      /* La stima e' esatta a meno di exportInfo (riservato sopra):
+       * allinea il segnale alla lunghezza reale (il cambio
+       * true/false sposta 1 char: margine 16 evita oscillazioni
+       * esattamente sul cap, dove si resta conservativi). */
+      if (json.length > MAX_IMPORT_CHARS &&
+          !wrapper.exportInfo.overImportCap) {
+        wrapper.exportInfo.overImportCap = true;
+        json = JSON.stringify(wrapper);
+      } else if (json.length <= MAX_IMPORT_CHARS - 16 &&
+          wrapper.exportInfo.overImportCap) {
+        wrapper.exportInfo.overImportCap = false;
+        json = JSON.stringify(wrapper);
+      }
+    }
+    return json;
   }
 
   function checkObjectField(obj, field) {

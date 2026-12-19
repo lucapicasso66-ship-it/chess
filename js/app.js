@@ -2344,6 +2344,42 @@ function themeDesc(key) {
   var t = CC.content && CC.content.themesIt && CC.content.themesIt[key];
   return t && typeof t === 'object' ? (t.description || t.desc || t.text || '') : '';
 }
+/* I temi Lichess arrivano in ordine alfabetico: vantaggio/fase/
+   lunghezza/master non devono rubare chip, descrizione e indizio
+   ai motivi tattici specifici. A puzzle finito mateInN va in alto;
+   nell'indizio L1 invece e' uno spoiler (dice gia' l'esito), quindi
+   si preferisce un motivo tattico non-mate. */
+var PUZZLE_THEME_LOW = { advantage: 1, crushing: 1, opening: 1,
+  middlegame: 1, endgame: 1, bishopEndgame: 1, knightEndgame: 1,
+  pawnEndgame: 1, queenEndgame: 1, queenRookEndgame: 1,
+  rookEndgame: 1, oneMove: 1, short: 1, long: 1, veryLong: 1,
+  master: 1, masterVsMaster: 1 };
+function puzzleThemeRank(key, forHint) {
+  key = String(key || '');
+  if (/^mateIn\d+$/.test(key)) return forHint ? 90 : 0;
+  if (key === 'mate') return forHint ? 85 : 1;
+  if (/Mate$/.test(key)) return forHint ? 50 : 5;
+  if (PUZZLE_THEME_LOW[key]) return 100;
+  return 10;
+}
+function sortedPuzzleThemes(themes, forHint) {
+  return (Array.isArray(themes) ? themes : [])
+    .filter(function (t) { return typeof t === 'string' && t; })
+    .map(function (t, i) { return { t: t, i: i, r: puzzleThemeRank(t, forHint) }; })
+    .sort(function (a, b) { return a.r - b.r || a.i - b.i; })
+    .map(function (x) { return x.t; });
+}
+function hintPuzzleTheme(themes) {
+  var sorted = sortedPuzzleThemes(themes, true);
+  for (var i = 0; i < sorted.length; i++)
+    if (puzzleThemeRank(sorted[i], true) < 85) return sorted[i];
+  /* Restano solo mate/mateInN e temi generici: meglio il generico
+     (vantaggio/fase) dello spoiler; solo mate = nessun tema, il
+     coach ragiona sulla posizione senza dire l'esito. */
+  for (var j = 0; j < sorted.length; j++)
+    if (PUZZLE_THEME_LOW[sorted[j]]) return sorted[j];
+  return null;
+}
 
 function recoveredBannerHtml() {
   if (!storeRecovered) return '';
@@ -2577,8 +2613,8 @@ function renderPuzzle(container, opts) {
       }
       save();
     }
-    var themes = (puzzle.themes || []).slice(0, 3).map(function (t) { return '<span class="chip good">' + esc(themeName(t)) + '</span>'; }).join('');
-    var desc = (puzzle.themes || []).map(themeDesc).filter(Boolean)[0] || '';
+    var themes = sortedPuzzleThemes(puzzle.themes, false).slice(0, 3).map(function (t) { return '<span class="chip good">' + esc(themeName(t)) + '</span>'; }).join('');
+    var desc = sortedPuzzleThemes(puzzle.themes, false).map(themeDesc).filter(Boolean)[0] || '';
     var line = solutionLine(puzzle);
     say(solved ? 'Risolto ✓' : 'Soluzione', (note ? esc(note) + '<br>' : '') + themes + (desc ? '<p>' + esc(desc) + '</p>' : '') +
       (line ? '<p class="small muted">Linea: ' + esc(line) + '</p>' : '') +
@@ -2671,7 +2707,7 @@ function renderPuzzle(container, opts) {
     hints = Math.min(3, hints + 1);
     var expected = puzzle.moves[idx];
     var text = null;
-    if (CC.coach && CC.coach.hintFor) { try { text = CC.coach.hintFor(chess.fen(), expected, hints, (puzzle.themes || [])[0]); } catch (e) {} }
+    if (CC.coach && CC.coach.hintFor) { try { text = CC.coach.hintFor(chess.fen(), expected, hints, hintPuzzleTheme(puzzle.themes)); } catch (e) {} }
     if (!text) {
       if (hints === 1) text = 'Cerca scacchi, catture e minacce. Tema nascosto, ma guarda i pezzi indifesi e il re avversario.';
       else if (hints === 2) { text = 'Il pezzo da muovere è in ' + expected.slice(0, 2) + '.'; board.hintSquare = expected.slice(0, 2); }
@@ -4476,6 +4512,9 @@ function renderFriendGame(view, fg) {
   var sentWhat = null;   /* invite|move|offer|resign|drawAccept|link: wording banner onesto */
   var orientation = fg.myColor || chess.turn();
   var board = null;
+  /* Una sola registrazione: draw() ricrea la board a ogni render,
+     registrarla li' accumulava cleanup duplicati. */
+  onCleanup(function () { if (board) board.destroy(); });
 
   function status() { return friendStatus(fg, chess); }
   function myTurn() {
@@ -4616,8 +4655,6 @@ function renderFriendGame(view, fg) {
         return true;
       }
     });
-    onCleanup(function () { if (board) board.destroy(); });
-
     var iamW = $('#amico-iam-w', view), iamB = $('#amico-iam-b', view);
     function chooseColor(c) {
       fg.myColor = c;
@@ -5616,6 +5653,8 @@ function screenLive(view, arg) {
   var over = false, resultText = '', offerBy = null, clocks = { w: 600000, b: 600000 };
   var resultCode = '*', historyId = 'live-' + uid(), gid = 'gm-' + uid();
   var turnStartedAt = now(), clockTimer = null, chat = [], statusMsg = '';
+  var pendingRematchGid = null; /* rivincita ricevuta prima della fine/mossa ackata */
+  var chatLocalSeq = 0;
   var destroyed = false, lobbyBusy = false, autoJoined = false;
   /* --- stato connessione/protocollo --- */
   var connState = 'idle'; /* idle|connecting|connected|reconnecting|offline|failed */
@@ -6015,7 +6054,9 @@ function screenLive(view, arg) {
       buttons = '<button class="btn primary" id="live-voice-call"' +
         (ready ? '' : ' disabled') + '>🎙️ Chiama a voce</button>';
     }
-    return '<div class="card voice-card" aria-live="polite">' +
+    /* Niente aria-live sul contenitore ricostruito a ogni draw:
+       gli annunci voce passano gia' da announce(). */
+    return '<div class="card voice-card">' +
       '<div class="voice-head"><strong>' + title + '</strong>' +
       (voiceState === 'active' ? '<span class="voice-live">● LIVE</span>' : '') + '</div>' +
       '<div class="voice-body">' + body + '</div>' +
@@ -6454,6 +6495,7 @@ function screenLive(view, arg) {
     setStatus('', false);
     sendSyncOk();
     draw();
+    applyPendingRematch();
   }
   function handleSyncRequest(m, fromConn) {
     var theirPly = Number(m.ply), myPly = plyOf();
@@ -6474,7 +6516,9 @@ function screenLive(view, arg) {
     if (now() - lastSyncCheckAt < 4000) return;
     var myPly = plyOf();
     if (theirPly === myPly && theirHash === myHash()) {
-      if (pendingMove && theirPly >= pendingMove.ply) { clearPending(); updateConnUI(); }
+      if (pendingMove && theirPly >= pendingMove.ply) {
+        clearPending(); updateConnUI(); applyPendingRematch();
+      }
       clearAwaitingSync();
       return;
     }
@@ -6653,6 +6697,13 @@ function screenLive(view, arg) {
   document.addEventListener('visibilitychange', visHandler);
   window.addEventListener('online', onlineHandler);
   function cleanup() {
+    /* Avvisa l'altro PRIMA del teardown (conn/relay chiudono sotto):
+       senza, restava con invito/chiamata appesa fino a timeout. */
+    if (code && oppGuestId && voiceState !== 'idle') {
+      if (voiceState === 'incoming')
+        send({ t: 'voice-decline', reason: 'declined' });
+      else send({ t: 'voice-end' });
+    }
     destroyed = true;
     if (liveExitGuard === confirmLiveExit) liveExitGuard = null;
     liveGameActive = false;
@@ -6851,6 +6902,17 @@ function screenLive(view, arg) {
         prevChatSelEnd = prevChatInput.selectionEnd;
       } catch (e) {}
     }
+    /* Focus generico (board/pulsanti, es. Accetta voce): il
+       re-render lo distruggeva a ogni draw. Chat esclusa: ha gia'
+       il suo ripristino con selezione qui sopra/sotto. */
+    var prevFocusId = null, prevFocusSq = null;
+    var ae = document.activeElement;
+    if (ae && ae !== prevChatInput && root.contains(ae)) {
+      if (ae.id) prevFocusId = ae.id;
+      else if (ae.dataset && ae.dataset.sq) prevFocusSq = ae.dataset.sq;
+    }
+    if (!prevFocusSq && board && board.squaresEl &&
+        board.squaresEl.contains(ae)) prevFocusSq = board.focusSq;
     var turnTxt = over ? esc(resultText || 'Partita finita')
       : !oppGuestId ? 'In attesa che l’amico entri in stanza…'
       : chess.turn() === myColor ? 'Tocca a te' : 'Tocca a ' + esc(oppName) + '…';
@@ -6894,7 +6956,10 @@ function screenLive(view, arg) {
       '<button class="btn danger" id="live-resign"' +
       (over || !oppGuestId ? ' disabled' : '') + '>🏳 Abbandona</button>' +
       '<button class="btn" id="live-rematch"' +
-      (over && connected ? '' : ' disabled title="Disponibile a partita finita e connessi"') + '>↻ Rivincita</button>' +
+      (over && connected && !pendingMove ? ''
+        : ' disabled title="' + (pendingMove
+          ? 'Aspetta la conferma dell’ultima mossa'
+          : 'Disponibile a partita finita e connessi') + '"') + '>↻ Rivincita</button>' +
       '<button class="btn" id="live-leave">Esci</button></div>' +
       '<div class="move-list" id="live-moves"></div>' +
       '<div class="chat-log" id="live-chat">' + (chat.length ? chat.map(function (m) {
@@ -6929,6 +6994,7 @@ function screenLive(view, arg) {
         return Promise.resolve(true);
       }
     });
+    if (prevFocusSq) board.focusSq = prevFocusSq;
     board.lastMove = last; board.render();
     var hist = chess.history({ verbose: true }), out = [];
     hist.forEach(function (m, i) {
@@ -7022,6 +7088,7 @@ function screenLive(view, arg) {
     };
     $('#live-rematch', root).onclick = function () {
       if (!over || !connAlive()) return;
+      if (pendingMove) { toast('Aspetta la conferma dell’ultima mossa.'); return; }
       /* Gid deterministico: se entrambi premono Rivincita insieme,
          derivano lo stesso gid e restano nella stessa partita. */
       var newGid = nextRematchGid(gid);
@@ -7043,6 +7110,9 @@ function screenLive(view, arg) {
       var input = $('#live-chat-in', root);
       var text = String(input.value || '').trim().slice(0, 200);
       if (!text) return;
+      /* Id locale: con testi duplicati il fail relay deve togliere
+         QUESTO messaggio, non l'occorrenza piu' recente uguale. */
+      var localId = 'c' + (++chatLocalSeq);
       var sentOk = send({ t: 'chat', text: text }, {
         onRelayFail: function () {
           /* Solo percorso relay fallito (WebRTC consegna da solo):
@@ -7050,7 +7120,7 @@ function screenLive(view, arg) {
              campo se non ne hai gia' scritto un altro, e dillo. */
           if (destroyed) return;
           for (var ci = chat.length - 1; ci >= 0; ci--) {
-            if (chat[ci].who === myName && chat[ci].text === text) {
+            if (chat[ci].localId === localId) {
               chat.splice(ci, 1); break;
             }
           }
@@ -7066,10 +7136,23 @@ function screenLive(view, arg) {
         return; /* testo resta nel campo */
       }
       input.value = '';
-      pushChat({ who: myName, text: text });
+      pushChat({ who: myName, text: text, localId: localId });
     }
     $('#live-chat-send', root).onclick = sendChat;
     $('#live-chat-in', root).onkeydown = function (e) { if (e.key === 'Enter') sendChat(); };
+    if (prevFocusId || prevFocusSq) {
+      var focusEl = null;
+      try {
+        focusEl = prevFocusId ? $('#' + prevFocusId, root)
+          : root.querySelector('[data-sq="' + prevFocusSq + '"]');
+      } catch (e) {}
+      /* Solo se esiste ancora ed e' attivo: un pulsante sparito o
+         disabilitato (es. Rivincita in attesa ack) non si forza. */
+      if (focusEl && !focusEl.disabled) {
+        try { focusEl.focus({ preventScroll: true }); }
+        catch (e) { try { focusEl.focus(); } catch (e2) {} }
+      }
+    }
     if (clockTimer) clearInterval(clockTimer);
     clockTimer = setInterval(function () {
       if (destroyed || !ct.alive()) { clearInterval(clockTimer); return; }
@@ -7107,6 +7190,15 @@ function screenLive(view, arg) {
     } else state.games.push(entry);
     save(true);
   }
+  function applyPendingRematch() {
+    if (!pendingRematchGid || !over || pendingMove || destroyed)
+      return false;
+    var rgid = pendingRematchGid;
+    pendingRematchGid = null;
+    resetGame(myColor === 'w' ? 'b' : 'w', rgid);
+    toast(oppName + ' chiede la rivincita: colori invertiti.');
+    return true;
+  }
   function endGame(text, code2) {
     if (over) return;
     over = true; closeModal(); resultText = text; liveGameActive = false;
@@ -7116,6 +7208,7 @@ function screenLive(view, arg) {
     saveLiveHistory();
     draw();
     if (swUpdateManager) swUpdateManager.scheduleAfterGame();
+    applyPendingRematch();
   }
   function nextRematchGid(oldGid) {
     var base = String(oldGid || 'gm');
@@ -7132,7 +7225,8 @@ function screenLive(view, arg) {
     chess = newChess(); myColor = newMyColor; over = false; resultText = '';
     resultCode = '*'; historyId = 'live-' + uid();
     if (newGid) gid = String(newGid).slice(0, 64);
-    offerBy = null; clocks = { w: 600000, b: 600000 }; turnStartedAt = now();
+    offerBy = null; pendingRematchGid = null;
+    clocks = { w: 600000, b: 600000 }; turnStartedAt = now();
     clockAnnounced30 = clockAnnounced10 = false;
     lastOppMoveText = '';
     clearPending(); clearAwaitingSync();
@@ -7149,6 +7243,12 @@ function screenLive(view, arg) {
       over = true; resultText = 'Patta.'; resultCode = '1/2-1/2';
       saveLiveHistory();
     }
+    /* Rivincita bufferizzata: applica a fine partita, ma non in
+       sincrono: chi chiama checkEnd deve ancora accodare la mossa
+       vincente (pendingMove) o mandare l'ack. Al tick dopo, se la
+       mossa e' in attesa ack, ci pensano ack/sync-ok. */
+    if (over && pendingRematchGid)
+      setTimeout(function () { applyPendingRematch(); }, 0);
   }
   function handleMove(m) {
     var uci = String(m.uci || '');
@@ -7268,13 +7368,14 @@ function screenLive(view, arg) {
           clearPending();
           setStatus('Connesso con ' + oppName + ' ✓ — mossa confermata.', false);
           draw();
+          applyPendingRematch();
         }
         break;
       case 'sync-ok':
         clearAwaitingSync();
         if (pendingMove && Number(m.ply) >= pendingMove.ply &&
             (Number(m.ply) > pendingMove.ply || m.lastUci === pendingMove.uci)) {
-          clearPending(); draw();
+          clearPending(); draw(); applyPendingRematch();
         } else updateConnUI();
         break;
       case 'state': applyState(m); break;
@@ -7313,15 +7414,29 @@ function screenLive(view, arg) {
         if (remaining(oppColor) > 2000) return;
         endGame('Tempo scaduto per ' + oppName + ': hai vinto! 🏆', oppColor === 'w' ? '0-1' : '1-0');
         break;
-      case 'rematch':
+      case 'rematch': {
         /* Rivincita simultanea: ho gia' resettato con lo stesso gid
            deterministico (colori gia' invertiti una volta): ignora,
            niente seconda inversione. */
         if (!over && m.gid && m.gid === gid) break;
-        if (!rateOk('ctrl') || !over) return;
+        if (!rateOk('ctrl')) return;
+        var rematchGid = typeof m.gid === 'string' && m.gid
+          ? m.gid.slice(0, 64) : null;
+        if (!over || pendingMove) {
+          /* Arrivata presto (fine non ancora vista qui, o ultima
+             mossa non ackata): bufferizza, non perderla. Parte da
+             sola a partita finita e mossa confermata. */
+          if (rematchGid && rematchGid !== gid) {
+            pendingRematchGid = rematchGid;
+            toast('Rivincita di ' + oppName +
+              ' ricevuta: parte appena la partita è chiusa.');
+          }
+          break;
+        }
         resetGame(myColor === 'w' ? 'b' : 'w', m.gid);
         toast(oppName + ' chiede la rivincita: colori invertiti.');
         break;
+      }
       case 'voice-invite':
         if (!rateOk('ctrl')) return;
         onVoiceInvite(m);
@@ -8494,6 +8609,11 @@ function renderGame(view, game) {
     if (over) { toast('Partita finita: il consiglio non serve più.'); return; }
     if (busy || hintBusy) { toast('Aspetta un attimo: il motore sta già calcolando.'); return; }
     if (chess.turn() !== game.playerColor) { toast('Tocca al motore: il consiglio arriva al tuo turno.'); return; }
+    if (hintLevel >= 3) {
+      /* Gia' al massimo: niente ri-analisi ne' hintsUsed gonfiato. */
+      toast('Consiglio già al massimo (3/3): la mossa è già indicata.');
+      return;
+    }
     hintBusy = true;
     if (!engineReady()) { hintBusy = false; toast('Motore non disponibile per i consigli.'); return; }
     /* Contato solo se davvero mostrato: livello/contatore salgono

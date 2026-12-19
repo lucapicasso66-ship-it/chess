@@ -205,10 +205,30 @@
       norm.push(r.uci); fen = r.fen;
     }
     if (from.ply + norm.length > LIMITS.depth) return null;
+    /* Precalcolo atomico dei limiti: si segue il prefisso gia'
+       presente (dedupe, nessun nodo nuovo); dal primo ramo nuovo
+       in poi ogni mossa crea un nodo (un nodo nuovo non ha figli
+       da dedupare). Se nodi totali o figli del punto di diramazione
+       sforano, si ritorna null SENZA aver mutato nulla: prima
+       playUci inseriva un prefisso parziale (nodi + lastChild)
+       e poi ritornava null al limite. */
+    var probe = from, newNodes = 0;
+    for (var k = 0; k < norm.length; k++) {
+      var existing = null;
+      for (var c = 0; c < probe.children.length; c++) {
+        var child = nodeAt(tree, probe.children[c]);
+        if (child && child.uci === norm[k]) { existing = child; break; }
+      }
+      if (existing) { probe = existing; continue; }
+      if (probe.children.length >= LIMITS.children) return null;
+      newNodes = norm.length - k;
+      break;
+    }
+    if (nodeCount(tree) + newNodes > LIMITS.nodes) return null;
     var cur = from;
     for (var j = 0; j < norm.length; j++) {
       cur = playUci(tree, cur.id, norm[j], src);
-      if (!cur) return null; // limite nodi/figli: linea parziale già dedupata
+      if (!cur) return null; // irraggiungibile: limiti pre-verificati
     }
     return cur;
   }

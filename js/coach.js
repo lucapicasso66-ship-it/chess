@@ -524,7 +524,14 @@
         : (isNum(cls.wpLoss) ? cls.wpLoss : 0);
       if (isBook) bookMoves++;
       if (m.skipped || m.skip) skippedMoves++;
-      if (m.degraded) degradedMoves++;
+      /* Degradata = QUALSIASI segnale di valutazione non piena,
+         non solo m.degraded: bound prima/dopo, degraded
+         prima/dopo, motore di riserva prima/dopo. I caller/cache
+         non sempre popolano m.degraded aggregato. Conteggio sotto,
+         sulle sole mosse significative (denominatore di reliable). */
+      var isDegradedMove = !!(m.degraded || m.bound || m.boundAfter ||
+        m.degradedBefore || m.degradedAfter ||
+        m.engine === 'fallback' || m.engineAfter === 'fallback');
       if (isNum(m.depth) && m.depth > 0) { depthSum += m.depth; depthN++; }
       if (!isForced && !isBook && key !== 'sconosciuta') {
         if (wpLoss > maxWpLoss) maxWpLoss = wpLoss;
@@ -543,7 +550,10 @@
       if (key === 'sconosciuta') { weight = 0; isSig = false; }
       var wpBefore = winPctFor(color, isNum(m.cpBest) ? m.cpBest : m.cpBefore);
       if (wpBefore !== null && (wpBefore > 92 || wpBefore < 8)) weight = Math.min(weight, 0.4);
-      if (isSig) significant++;
+      if (isSig) {
+        significant++;
+        if (isDegradedMove) degradedMoves++;
+      }
 
       wSum += weight; accSum += acc * weight;
 
@@ -614,7 +624,12 @@
       degradedMoves: degradedMoves,
       avgDepth: depthN ? Math.round(depthSum / depthN * 10) / 10 : 0,
       maxWpLoss: Math.round(maxWpLoss * 10) / 10,
-      reliable: significant >= 8 && skippedMoves === 0,
+      /* reliable: campione sufficiente, nessuna saltata e meno di
+         meta' delle mosse significative degradate. A meta' o oltre
+         il voto poggia soprattutto su bound/fallback: indicativo,
+         non affidabile (pagelle pulite o quasi intatte). */
+      reliable: significant >= 8 && skippedMoves === 0 &&
+        degradedMoves * 2 < significant,
       significantMoves: significant,
       moves: mine.length,
       playerColor: color
@@ -767,13 +782,25 @@
     return null;
   }
 
+  // Promozioni da provare per una cattura fromSq->toSq: tutte e
+  // quattro. La sotto-promozione a cavallo puo' essere la migliore
+  // per chi cattura (pezzo promosso piu' economico da ricatturare,
+  // es. dxe1=C vince la torre difesa dall'alfiere, dxe1=D no).
+  function promoTypesFor(map, fromSq, toSq) {
+    var piece = map[fromSq];
+    if (piece && piece.type === 'p' && (toSq[1] === '8' || toSq[1] === '1'))
+      return ['q', 'n', 'r', 'b'];
+    return [null];
+  }
+
   // Simula una cattura sulla mappa e verifica la legalita' essenziale:
   // dopo la cattura il proprio re non deve restare sotto scacco. Questo
   // esclude difensori/attaccanti inchiodati (a meno che catturino lungo la
   // linea dell'inchiodatura), catture che non risolvono uno scacco e
   // catture del re di pezzi difesi. epCapturedSq: casa del pedone catturato
-  // en passant (diversa dalla casa di arrivo).
-  function simulateCapture(map, fromSq, toSq, epCapturedSq) {
+  // en passant (diversa dalla casa di arrivo). promoType: pezzo di
+  // promozione scelto (default donna se omesso).
+  function simulateCapture(map, fromSq, toSq, epCapturedSq, promoType) {
     var piece = map[fromSq];
     if (!piece) return null;
     var target = epCapturedSq ? map[epCapturedSq] : map[toSq];
@@ -782,10 +809,14 @@
     delete next[fromSq];
     if (epCapturedSq) delete next[epCapturedSq];
     var promoted = piece.type === 'p' && (toSq[1] === '8' || toSq[1] === '1');
-    next[toSq] = { type: promoted ? 'q' : piece.type, color: piece.color };
+    var placedType = promoted
+      ? (VALUES[promoType] && promoType !== 'p' && promoType !== 'k'
+          ? promoType : 'q')
+      : piece.type;
+    next[toSq] = { type: placedType, color: piece.color };
     var kSq = kingSqOf(next, piece.color);
     if (kSq && attackersOf(next, kSq, opp(piece.color)).length) return null;
-    return { board: next, value: promoted ? VALUES.q : VALUES[piece.type] };
+    return { board: next, value: VALUES[placedType] };
   }
 
   // Sequenza di scambi legali su sq: guadagno netto per `side`, che puo'
@@ -795,10 +826,15 @@
     var best = 0;
     var atks = attackersOf(board, sq, side);
     for (var i = 0; i < atks.length; i++) {
-      var sim = simulateCapture(board, atks[i].square, sq, null);
-      if (!sim) continue; // inchiodato / illegale: non puo' ricatturare
-      var gain = valueOnSq - exchangeNet(sim.board, sq, opp(side), sim.value);
-      if (gain > best) best = gain;
+      /* Ricattura con promozione: chi cattura sceglie il pezzo
+         promosso migliore per se' (donna o sotto-promozione). */
+      var promos = promoTypesFor(board, atks[i].square, sq);
+      for (var p = 0; p < promos.length; p++) {
+        var sim = simulateCapture(board, atks[i].square, sq, null, promos[p]);
+        if (!sim) continue; // inchiodato / illegale: non puo' ricatturare
+        var gain = valueOnSq - exchangeNet(sim.board, sq, opp(side), sim.value);
+        if (gain > best) best = gain;
+      }
     }
     return best;
   }
@@ -806,15 +842,25 @@
   // Guadagno netto (cp) per `attackerColor` catturando in sq con la mossa
   // fromSq->toSq, ricatture legali incluse. En passant: isEp=true, il
   // pedone catturato sta in toSq[0]+fromSq[1], la ricattura avviene su toSq.
-  function seeCaptureNet(map, fromSq, toSq, isEp) {
+  // promoType: se il chiamante valuta una promozione specifica vale
+  // quella; se omesso, chi cattura sceglie la promozione migliore
+  // (sotto-promozione inclusa).
+  function seeCaptureNet(map, fromSq, toSq, isEp, promoType) {
     var epSq = isEp ? toSq[0] + fromSq[1] : null;
     var captured = epSq ? map[epSq] : map[toSq];
     if (!captured) return 0;
-    var sim = simulateCapture(map, fromSq, toSq, epSq);
-    if (!sim) return -100000;
     var attacker = map[fromSq];
-    return VALUES[captured.type] -
-      exchangeNet(sim.board, toSq, opp(attacker.color), sim.value);
+    if (!attacker) return -100000;
+    var promos = promoType ? [promoType] : promoTypesFor(map, fromSq, toSq);
+    var best = null;
+    for (var p = 0; p < promos.length; p++) {
+      var sim = simulateCapture(map, fromSq, toSq, epSq, promos[p]);
+      if (!sim) continue;
+      var net = VALUES[captured.type] -
+        exchangeNet(sim.board, toSq, opp(attacker.color), sim.value);
+      if (best === null || net > best) best = net;
+    }
+    return best === null ? -100000 : best;
   }
 
   // Miglior guadagno netto (cp) per `attackerColor` catturando il pezzo in
@@ -876,6 +922,12 @@
       });
       if (!atks.length) return 0; // matto con pezzo al sicuro: nessun sacrificio
       var attackerVal = atks[0].type === 'k' ? 0 : atks[0].value;
+      /* Cattura con promozione: se difeso, la ricattura vince il
+         pezzo promosso; chi cattura sotto-promuove a cavallo (300),
+         non regala una donna da ricatturare. */
+      if (atks[0].type === 'p' &&
+          promoTypesFor(after.map, atks[0].square, parts.to).length > 1)
+        attackerVal = VALUES.n;
       var gain = capturedVal + (defended ? attackerVal : 0) - movedVal;
       return gain < 0 ? -gain : 0;
     }
@@ -903,7 +955,10 @@
     var epSq = isEp ? parts.to[0] + parts.from[1] : null;
     var captured = epSq ? startMap.map[epSq] : startMap.map[parts.to];
     if (!captured) return null;
-    var firstSim = simulateCapture(startMap.map, parts.from, parts.to, epSq);
+    /* Promozione della prima cattura: quella dichiarata in UCI
+       (dxe1c non diventa dxe1d nella ricerca). */
+    var firstSim = simulateCapture(startMap.map, parts.from, parts.to, epSq,
+      parts.promotion);
     if (!firstSim) return null;
     var firstGain = VALUES[captured.type] +
       (firstSim.value > VALUES[firstPiece.type] ? firstSim.value - VALUES.p : 0);
@@ -926,11 +981,15 @@
         if (target.color === side || target.type === 'k') continue;
         var atks = attackersOf(board, sq, side);
         for (var i = 0; i < atks.length; i++) {
-          var sim = simulateCapture(board, atks[i].square, sq, null);
-          if (!sim) continue;
-          var gain = VALUES[target.type] +
-            (sim.value > VALUES[atks[i].type] ? sim.value - VALUES.p : 0);
-          options.push({ board: sim.board, gain: gain });
+          var promos = promoTypesFor(board, atks[i].square, sq);
+          for (var p = 0; p < promos.length; p++) {
+            var sim = simulateCapture(board, atks[i].square, sq, null,
+              promos[p]);
+            if (!sim) continue;
+            var gain = VALUES[target.type] +
+              (sim.value > VALUES[atks[i].type] ? sim.value - VALUES.p : 0);
+            options.push({ board: sim.board, gain: gain });
+          }
         }
       }
       for (var psq in board) {
@@ -940,12 +999,16 @@
         if (psq[1] !== promoRank) continue;
         var ahead = psq[0] + (side === 'w' ? '8' : '1');
         if (board[ahead]) continue;
-        var next = cloneMap(board);
-        delete next[psq];
-        next[ahead] = { type: 'q', color: side };
-        var kSq = kingSqOf(next, side);
-        if (kSq && attackersOf(next, kSq, opp(side)).length) continue;
-        options.push({ board: next, gain: VALUES.q - VALUES.p });
+        /* Donna e cavallo: la sotto-promozione puo' perdere meno
+           se il pezzo promosso viene catturato subito. */
+        ['q', 'n'].forEach(function (promoType) {
+          var next = cloneMap(board);
+          delete next[psq];
+          next[ahead] = { type: promoType, color: side };
+          var kSq = kingSqOf(next, side);
+          if (kSq && attackersOf(next, kSq, opp(side)).length) return;
+          options.push({ board: next, gain: VALUES[promoType] - VALUES.p });
+        });
       }
       options.sort(function (a, b) { return b.gain - a.gain; });
 
@@ -987,7 +1050,9 @@
       entries.push({
         mv: mv,
         capturedSq: isEp ? mv.to[0] + mv.from[1] : mv.to,
-        net: seeCaptureNet(parsed.map, mv.from, mv.to, isEp)
+        /* Promozione specifica della mossa: dxe1=D e dxe1=C hanno
+           netti diversi, la SAN mostrata deve corrispondere. */
+        net: seeCaptureNet(parsed.map, mv.from, mv.to, isEp, mv.promotion)
       });
     });
     if (!entries.length) return null;
@@ -1040,14 +1105,22 @@
     var oppColor = opp(moverColor);
     var attackers = attackersOf(map, toSq, oppColor);
     for (var i = 0; i < attackers.length; i++) {
-      if (seeCaptureNet(map, attackers[i].square, toSq, false) < -50) continue;
-      var sim = simulateCapture(map, attackers[i].square, toSq, null);
+     /* Ogni promozione del catturante e' una neutralizzazione
+        distinta (scacchiera e valore in presa diversi). */
+     var promos = promoTypesFor(map, attackers[i].square, toSq);
+     for (var p = 0; p < promos.length; p++) {
+      if (seeCaptureNet(map, attackers[i].square, toSq, false,
+          promos[p]) < -50) continue;
+      var sim = simulateCapture(map, attackers[i].square, toSq, null,
+        promos[p]);
       if (!sim) continue;
       var boards = [sim.board];
       attackersOf(sim.board, toSq, moverColor).forEach(function (a) {
         if (seeCaptureNet(sim.board, a.square, toSq, false) < -50) return;
-        var r = simulateCapture(sim.board, a.square, toSq, null);
-        if (r) boards.push(r.board);
+        promoTypesFor(sim.board, a.square, toSq).forEach(function (rp) {
+          var r = simulateCapture(sim.board, a.square, toSq, null, rp);
+          if (r) boards.push(r.board);
+        });
       });
       var losesTarget = boards.some(function (board) {
         return targetSqs.some(function (sq) {
@@ -1057,6 +1130,7 @@
         });
       });
       if (!losesTarget) return true;
+     }
     }
     return false;
   }
@@ -1954,7 +2028,8 @@
         if (pinByMovedPiece(res.chess.fen(), bestUci.slice(2, 4), mover)) return THEME_HINT.pin;
         if (res.move.captured &&
             seeCaptureNet(parsed.map, bestUci.slice(0, 2), bestUci.slice(2, 4),
-              !!(res.move.flags && res.move.flags.indexOf('e') !== -1)) > 0) {
+              !!(res.move.flags && res.move.flags.indexOf('e') !== -1),
+              parts && parts.promotion) > 0) {
           return THEME_HINT.hangingPiece;
         }
         if (res.chess.inCheck()) return 'Cerca uno scacco che crea anche una seconda minaccia.';

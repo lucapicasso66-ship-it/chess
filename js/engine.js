@@ -761,13 +761,22 @@
         if (results.length > multipv) results.length = multipv;
       }
     }
+    /* Budget esaurito: la ricerca a `depth` NON e' completata
+       (punteggi parziali/statici, PV anche di 1 semimossa).
+       Dichiarare la profondita' piena sarebbe falso: si dichiara
+       al massimo la lunghezza PV effettiva e comunque meno di
+       `depth` (0 se depth 1). degraded/exhausted restano veri. */
+    var exhaustedFb = !!searchBudget.exhausted;
     var lines = results.slice(0, multipv).map(function (r, idx) {
-      return scoreToLine(r.score, r.pv, depth, turn, idx + 1);
+      var lineDepth = exhaustedFb
+        ? Math.min(r.pv.length, Math.max(0, depth - 1)) : depth;
+      return scoreToLine(r.score, r.pv, lineDepth, turn, idx + 1);
     });
     var fbOut = { bestmove: lines.length ? lines[0].pv[0] : null,
-             lines: lines, engine: 'fallback', depth: depth,
-             degraded: !!searchBudget.exhausted,
-             exhausted: !!searchBudget.exhausted };
+             lines: lines, engine: 'fallback',
+             depth: lines.length ? lines[0].depth : 0,
+             degraded: exhaustedFb,
+             exhausted: exhaustedFb };
     emitInfo(opts, fen, fbOut, true);
     return fbOut;
     } finally {
@@ -1935,11 +1944,29 @@
         return;
       }
 
+      /* Utente ha annullato (stop) e Stockfish e' appeso oltre la
+         deadline dura: chiusura cancelled, MAI fallback/timeout e
+         nessun failures++ (l'annullo non e' un guasto motore; prima
+         il timer duro vinceva sulla grace di stop() e consegnava
+         un fallback timeout contando un guasto). Il worker appeso
+         va comunque ucciso, o la prossima ricerca partirebbe su un
+         worker ancora occupato dalla vecchia. */
+      function finishStoppedHung() {
+        killWorker();
+        if (engineMode !== 'fallback') engineMode = null;
+        initPromise = null;
+        finish({ bestmove: null, lines: [], engine: null,
+                 cancelled: true });
+      }
       hardTimer = setTimeout(function () {
+        if (settled) return;
+        if (search.stopped) { finishStoppedHung(); return; }
         /* Stockfish non ha risposto: stop + breve grazia, poi riavvio. */
         try { worker && worker.postMessage('stop'); } catch (e) { /* ignora */ }
         stopTimer = setTimeout(function () {
           if (settled) return;
+          /* Stop arrivato durante la grazia del timer duro. */
+          if (search.stopped) { finishStoppedHung(); return; }
           killWorker();
           failures++;
           engineMode = failures >= 2 ? 'fallback' : null;
@@ -2900,9 +2927,14 @@
     recoveryAttempts = 0;
     lastRecoveryAt = 0;
     lastBypassAt = 0;
-    /* abort, non fail: fail calcolerebbe un fallback sincrono
-       (fino a 1,5 s per Max) per una posizione gia' scartata. */
-    if (search && search.abort) search.abort(new Error('motore terminato'));
+    /* cancel, non abort/fail: terminate() e' un annullo esplicito
+       (retry/reset UI), coerente con stop() e col ramo senza
+       ricerca qui sotto (cancelActive = cancelled). Prima la
+       ricerca in corso chiudeva timeout/fallback, come fosse un
+       guasto, e i caller potevano usarne la mossa. fail inoltre
+       calcolerebbe un fallback sincrono (fino a 1,5 s per Max)
+       per una posizione gia' scartata. */
+    if (search && search.cancel) search.cancel();
     else if (search) search.fail(new Error('motore terminato'));
     else if (ctx && ctx.cancelActive) {
       /* Operazione attiva senza ricerca: e' in fetch asset /
