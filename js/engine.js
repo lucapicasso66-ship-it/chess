@@ -729,47 +729,85 @@
     searchBudget = { deadline: Date.now() + budgetMs, nodes: 0,
                      maxNodes: opts.full ? 1500000 : 400000, exhausted: false };
     try {
-    orderMoves(st, moves);
-    var turn = st.turn, results = [], i, m, undo, child;
-    /* Pre-ricerca superficiale per ordinare le mosse alla radice:
-       le candidate migliori per prime alzano subito la soglia. */
-    if (depth >= 3 && moves.length > multipv) {
-      var pre = moves.map(function (mv) {
-        var u = makeMove(st, mv);
-        var c = search(st, depth - 2, -INF, INF, 1);
-        unmakeMove(st, mv, u);
-        return { m: mv, s: -c.score };
-      });
-      pre.sort(function (x, y) { return y.s - x.s; });
-      moves = pre.map(function (x) { return x.m; });
-    }
-    /* Ricerca radice con soglia: una mossa entra nelle prime `multipv`
-       solo se supera la K-esima; la finestra beta=-soglia rende il
-       punteggio esatto quando la supera, e pota forte quando no. */
-    for (i = 0; i < moves.length; i++) {
-      m = moves[i];
-      var threshold = results.length >= multipv
-        ? results[multipv - 1].score : -INF;
-      undo = makeMove(st, m);
-      child = search(st, depth - 1, -INF,
-                     threshold === -INF ? INF : -threshold, 1);
-      unmakeMove(st, m, undo);
-      var score = -child.score;
-      if (score > threshold) {
-        results.push({ score: score, pv: [moveUci(m)].concat(child.pv) });
-        results.sort(function (x, y) { return y.score - x.score; });
-        if (results.length > multipv) results.length = multipv;
+    var turn = st.turn;
+    /* Una passata radice a profondita' d, col budget condiviso.
+       Ritorna {results, exhausted}: exhausted = budget finito a
+       meta' passata, punteggi misti parziali/statici. */
+    function runRoot(d) {
+      searchBudget.exhausted = false;
+      var rootMoves = moves.slice();
+      orderMoves(st, rootMoves);
+      var results = [], i, m, undo, child;
+      /* Pre-ricerca superficiale per ordinare le mosse alla radice:
+         le candidate migliori per prime alzano subito la soglia. */
+      if (d >= 3 && rootMoves.length > multipv) {
+        var pre = rootMoves.map(function (mv) {
+          var u = makeMove(st, mv);
+          var c = search(st, d - 2, -INF, INF, 1);
+          unmakeMove(st, mv, u);
+          return { m: mv, s: -c.score };
+        });
+        pre.sort(function (x, y) { return y.s - x.s; });
+        rootMoves = pre.map(function (x) { return x.m; });
       }
+      /* Ricerca radice con soglia: una mossa entra nelle prime
+         `multipv` solo se supera la K-esima; la finestra
+         beta=-soglia rende il punteggio esatto quando la supera,
+         e pota forte quando no. */
+      for (i = 0; i < rootMoves.length; i++) {
+        m = rootMoves[i];
+        var threshold = results.length >= multipv
+          ? results[multipv - 1].score : -INF;
+        undo = makeMove(st, m);
+        child = search(st, d - 1, -INF,
+                       threshold === -INF ? INF : -threshold, 1);
+        unmakeMove(st, m, undo);
+        var score = -child.score;
+        if (score > threshold) {
+          results.push({ score: score, pv: [moveUci(m)].concat(child.pv) });
+          results.sort(function (x, y) { return y.score - x.score; });
+          if (results.length > multipv) results.length = multipv;
+        }
+      }
+      return { results: results, exhausted: !!searchBudget.exhausted };
     }
-    /* Budget esaurito: la ricerca a `depth` NON e' completata
-       (punteggi parziali/statici, PV anche di 1 semimossa).
-       Dichiarare la profondita' piena sarebbe falso: si dichiara
-       al massimo la lunghezza PV effettiva e comunque meno di
-       `depth` (0 se depth 1). degraded/exhausted restano veri. */
-    var exhaustedFb = !!searchBudget.exhausted;
+    var finalRun, finalDepth = depth;
+    if (multipv > 20 && depth > 2 && !opts.full) {
+      /* Pool ampio (selezione debole bot: TUTTE le mosse legali,
+         multipv oltre il cap 20 di analyze): a depth 3+ con
+         400 ms la passata non si chiudeva mai in mediogioco e i
+         punteggi del pool mescolavano ricerche complete, parziali
+         e statiche (fasce di perdita incoerenti). Approfondimento
+         iterativo sullo stesso budget: si tiene l'ultima
+         iterazione COMPLETA (depth dichiarata onesta), quella che
+         esaurisce il budget viene scartata. Se gia' depth 2
+         esaurisce, resta lei con exhausted/degraded veri. */
+      var complete = null;
+      for (var iterD = 2; iterD <= depth; iterD++) {
+        if (complete && Date.now() >= searchBudget.deadline - 30) break;
+        var run = runRoot(iterD);
+        if (run.exhausted) {
+          if (!complete) { complete = run; finalDepth = iterD; }
+          break;
+        }
+        complete = run;
+        finalDepth = iterD;
+      }
+      finalRun = complete;
+    } else {
+      finalRun = runRoot(depth);
+    }
+    var results = finalRun.results;
+    /* Budget esaurito senza iterazione completa: la ricerca a
+       `finalDepth` NON e' completata (punteggi parziali/statici,
+       PV anche di 1 semimossa). Dichiarare la profondita' piena
+       sarebbe falso: si dichiara al massimo la lunghezza PV
+       effettiva e comunque meno di `finalDepth` (0 se depth 1).
+       degraded/exhausted restano veri. */
+    var exhaustedFb = !!finalRun.exhausted;
     var lines = results.slice(0, multipv).map(function (r, idx) {
       var lineDepth = exhaustedFb
-        ? Math.min(r.pv.length, Math.max(0, depth - 1)) : depth;
+        ? Math.min(r.pv.length, Math.max(0, finalDepth - 1)) : finalDepth;
       return scoreToLine(r.score, r.pv, lineDepth, turn, idx + 1);
     });
     var fbOut = { bestmove: lines.length ? lines[0].pv[0] : null,
@@ -2032,6 +2070,11 @@
     var ctx = {
       gen: gen,
       aborted: false,
+      /* stop() utente sull'operazione attiva: la deadline dura che
+         scade durante la grace di stop (800 ms) deve chiudere
+         cancelled, mai consegnare il valore di timeout (fallback
+         con bestmove usabile) a chi ha annullato. */
+      userStopped: false,
       deadlineAt: Date.now() + (deadlineMs || 12000)
     };
     var settled = false;
@@ -2054,7 +2097,10 @@
        interna zombie (fetch/handshake) si chiude dopo; i suoi
        controlli di generazione le impediscono di toccare lo stato.
        Stesso schema della deadline dura qui sotto. */
-    ctx.cancelActive = function () { settle(cancelledValue); };
+    ctx.cancelActive = function () {
+      ctx.userStopped = true;
+      settle(cancelledValue);
+    };
     pendingOps.push(ctx);
     function timeoutResult() {
       try {
@@ -2067,6 +2113,19 @@
       if (settled) return;
       ctx.aborted = true;
       var wasActive = activeOp === ctx;
+      /* Stop utente intervenuto prima della deadline (tipicamente
+         durante la grace di 800 ms in attesa della bestmove, con
+         worker appeso): vince l'annullo, non il timeout. Niente
+         timeoutResult() (fallback con bestmove usabile per
+         bot/Max, timeout per analyze), niente failures: chiusura
+         cancelled come stop/terminate. Il controllo di generazione
+         copre anche stop arrivati senza flag sul ctx attivo. */
+      if (ctx.userStopped || gen !== generation) {
+        settle(cancelledValue);
+        if (wasActive) abortCurrentOperation(engineError('cancelled',
+          'operazione annullata dall\'utente'), false, true);
+        return;
+      }
       var reason = engineError('timeout',
         'timeout totale motore (' +
         Math.round((deadlineMs || 12000) / 1000) +
@@ -2691,7 +2750,14 @@
       /* fallback: valuta TUTTE le mosse legali a profondita' ridotta */
       var legalCount = 20;
       try { legalCount = legalMoves(parseFen(fen)).length; } catch (e) { /* preCheck ha gia' validato */ }
-      var fbDepth = level < 1100 ? 2 : (level >= 2000 ? 4 : 3);
+      /* 1100-1999 a depth 3 col pool ampio non completava mai i
+         400 ms in mediogioco: punteggi misti e freeze pieno a ogni
+         mossa. Depth 2 completa (coerente, ~100 ms tipici) e la
+         calibrazione a fasce di perdita resta quella: cambia la
+         precisione dei punteggi, non le probabilita' per livello.
+         2000+ con personalita': depth 4 tentata in iterativo
+         (fallbackAnalyzeSync tiene l'ultima iterazione completa). */
+      var fbDepth = level < 2000 ? 2 : 4;
       noteEngine('fallback', lastEngineErr || engineError('worker', 'Stockfish non disponibile'));
       try {
         /* movetime esplicito: senza, il default sincrono e' 1200 ms
@@ -2730,7 +2796,10 @@
           var level = clamp(Math.round(isNum(levelElo) ? levelElo : 1300),
                             600, 2800);
           /* Deadline gia' scaduta: 400 ms sincroni, non 1000, o il
-             recupero dal timeout congela la UI un altro secondo. */
+             recupero dal timeout congela la UI un altro secondo.
+             Pool ampio a depth 3: fallbackAnalyzeSync lo gira in
+             iterativo e tiene l'ultima iterazione completa, mai
+             punteggi misti parziali/statici. */
           var weak = fallbackAnalyzeSync(fen, {
             multipv: legalCount, depth: level < 1100 ? 2 : 3,
             movetime: 400
@@ -2883,6 +2952,10 @@
     var ctx = activeOp;
     if (!ctx) return; /* nessuna operazione attiva: worker a riposo
                          (o init di preload) non si tocca */
+    /* Flag prima di tutto: se la deadline dura scade durante la
+       grace qui sotto, enqueue chiude cancelled invece di
+       consegnare il fallback di timeout. */
+    ctx.userStopped = true;
     var reason = engineError('cancelled',
       'operazione annullata dall\'utente');
     if (!currentSearch) {

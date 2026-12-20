@@ -187,6 +187,64 @@
     });
   }
 
+  /* Matto in 1 disponibile? Con halfmove >= 100 la patta per 50
+     mosse non va dichiarata prima di averlo chiesto: il matto in
+     1 vince la partita (stessa logica di engine.preCheck). */
+  function hasMateIn1(fen) {
+    var ChessCtor = root.ChessJS && root.ChessJS.Chess;
+    if (!ChessCtor) return false;
+    try {
+      var chess = new ChessCtor(fen);
+      var moves = chess.moves({ verbose: true });
+      for (var i = 0; i < moves.length; i++) {
+        chess.move(moves[i]);
+        var mate = chess.isCheckmate();
+        chess.undo();
+        if (mate) return true;
+      }
+    } catch (e) { return false; }
+    return false;
+  }
+
+  /* Patta terminale gia' sulla scacchiera, o null se si puo'
+     predire: materiale insufficiente (R vs R, R+A/C vs R, soli
+     alfieri su case dello stesso colore: stessa logica di
+     engine.materialInfo/chess.js) oppure halfmove >= 100 senza
+     matto in 1. Le mosse legali esistono ancora in questi casi,
+     quindi il solo controllo legalMoves non basta: senza questo
+     rifiuto predict scaricava il modello e prediceva una mossa in
+     una partita gia' patta. */
+  function terminalDrawReason(fen) {
+    var parts = String(fen || '').trim().split(/\s+/);
+    var rows = (parts[0] || '').split('/');
+    if (rows.length !== 8) return null; /* FEN invalida: altrove */
+    var pieces = 0, bishops = 0, knights = 0, bishopColors = 0;
+    for (var r = 0; r < 8; r++) {
+      var file = 0;
+      for (var i = 0; i < rows[r].length; i++) {
+        var ch = rows[r][i];
+        if (ch >= '1' && ch <= '8') { file += Number(ch); continue; }
+        var type = ch.toLowerCase();
+        if (PIECE_CHANNEL[type] === undefined) return null;
+        pieces++;
+        if (type === 'b') {
+          bishops++;
+          bishopColors |= 1 << ((r + file) & 1);
+        } else if (type === 'n') knights++;
+        file++;
+      }
+      if (file !== 8) return null;
+    }
+    var insufficient =
+      pieces === 2 ||
+      (pieces === 3 && (bishops === 1 || knights === 1)) ||
+      (pieces === bishops + 2 && bishopColors !== 3);
+    if (insufficient) return 'materiale insufficiente';
+    var half = /^\d+$/.test(parts[4] || '') ? parseInt(parts[4], 10) : 0;
+    if (half >= 100 && !hasMateIn1(fen)) return 'regola delle 50 mosse';
+    return null;
+  }
+
   function softmax(values) {
     var max = -Infinity;
     for (var i = 0; i < values.length; i++) {
@@ -620,6 +678,17 @@
          encodeFen accetta scacchiera vuota/pedone in ottava/turno x. */
       if (!legalMoves(fen).length)
         throw new Error('Maia: nessuna mossa legale in questa posizione');
+      /* Patta terminale (materiale insufficiente / 50 mosse senza
+         matto in 1): rifiuta PRIMA di download e inferenza, con
+         errore terminale chiaro invece di una mossa predetta in
+         una partita gia' finita. */
+      var drawReason = terminalDrawReason(fen);
+      if (drawReason) {
+        var drawErr = new Error('Maia: posizione terminale (patta: ' +
+          drawReason + '), nessuna mossa da predire');
+        drawErr.terminal = 'draw';
+        throw drawErr;
+      }
     }
     catch (e) { return Promise.reject(e); } /* mai throw sincrono */
     var idleMs = isNum(opts.timeoutMs) && opts.timeoutMs > 0
@@ -795,6 +864,7 @@
       policyFromLogits: policyFromLogits,
       wdlFromLogits: wdlFromLogits,
       legalMoves: legalMoves,
+      terminalDrawReason: terminalDrawReason,
       fetchAsset: fetchAsset,
       FETCH_IDLE_MS: FETCH_IDLE_MS,
       PREDICT_IDLE_MS: PREDICT_IDLE_MS,

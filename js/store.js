@@ -140,9 +140,33 @@
   var lastHeavySig = null;
   var heavyQueueTimer = null;
   var heavyPendingState = null;
+  var heavyQueuedJob = null; // job pesanti in coda non ancora partito
   var heavyWriteChain = Promise.resolve();
   var heavyErrorHandler = null;
   var migrationInfo = null;
+  /* Timeout hydrate (audit 2026-12-20): se IndexedDB e' appeso,
+   * hydrate() si risolve comunque entro HYDRATE_TIMEOUT_MS con un
+   * esito degradato esplicito (mode 'localstorage', timedOut/
+   * degraded true): app.js sblocca export/reset/import solo alla
+   * risoluzione della promise, quindi senza timeout restavano
+   * bloccati per sempre. La risoluzione tardiva e' gestita in
+   * sicurezza (vedi hydrate/checkLate): applicata solo se i
+   * pesanti non sono cambiati dopo il timeout, altrimenti ignorata
+   * e segnalata in hydrateStatus()/migrationInfo(), mai
+   * sovrascritta sopra dati piu' nuovi o cancellazioni. */
+  var HYDRATE_TIMEOUT_MS = 9000;
+  var hydrateStatus = null;      // ultimo esito hydrate, via hydrateStatus()
+  var hydrateInFlight = null;    // promise hydrate in corso (coalescenza)
+  var hydrateInFlightState = null;
+  /* Hook quota registrabile (onQuotaPrune): chiamato sincrono su
+   * quota piena PRIMA di ridurre/cancellare record o fallire, per
+   * liberare spazio ausiliario (tipico: chiavi cc-review-* via
+   * pruneReviewKeys()). Default null = no-op sicuro: niente viene
+   * cancellato finche' app.js non registra una policy. Il callback
+   * riceve {storage, reason:'quota', pruneReviewKeys} e ritorna
+   * quante chiavi ha liberato (o true). */
+  var quotaPruneHandler = null;
+  var quotaPrunedThisSave = 0;
   /* Epoch anti-resurrezione: clear() e importBackup() lo incrementano.
    * Una hydrate() ancora pendente (IndexedDB lento, timeout UI già
    * scaduto) cattura l'epoch all'avvio e abortisce senza toccare
@@ -273,82 +297,166 @@
      * letture/hash di stringhe corte, niente deep-scan di cache o
      * nodi esplorazione (contenuto coperto da at/hash; il caso
      * residuo lo chiude lastHeavySig=null in importBackup).
-     * Formato solo in memoria: cambiarlo forza una riscrittura. */
+     * Formato solo in memoria: cambiarlo forza una riscrittura.
+     * Normalizzazione come sanitize (audit 2026-12-20): ogni campo
+     * passa dagli stessi cleaner/troncamenti del payload scritto
+     * (titolo studio 200, nomi amico 24, white/black 60, spiegazione
+     * errori 2000, pgn/mosse cappati, whitelist...), cosi' la firma
+     * dello stato vivo combacia con quella del payload sanitizzato
+     * e un valore oltre il cap non forza una riscrittura IndexedDB
+     * a ogni save. Eccezione: i timestamp restano grezzi (il clamp
+     * sanitize usa now+DAY, un tetto mobile: normalizzarli qui
+     * farebbe cambiare la firma a ogni save per date future; quel
+     * caso lo chiude la baseline live in writeHeavyNow). */
     function gradeSig(gr) {
-      return gr ? (gr.grade == null ? '' : gr.grade) + '.' +
-        (gr.accuracy || 0) + '.' + (gr.acpl || 0) : '';
+      if (!isPlainObject(gr)) return '';
+      return clampNum(gr.grade, 0, 10, '') + '.' +
+        clampNum(gr.accuracy, 0, 100, 0) + '.' +
+        clampInt(gr.acpl, 0, 2000, 0);
+    }
+    function resultSig(v) {
+      return ['1-0', '0-1', '1/2-1/2', '*'].indexOf(v) >= 0 ? v : '*';
+    }
+    function pgnSig(v) {
+      var pgn = cleanStr(v, MAX_PGN_CHARS, '');
+      return pgn.length + ':' + strSig(pgn);
+    }
+    function movesSig(v, cap) {
+      var moves = cleanUciList(v);
+      if (cap) moves = moves.slice(0, cap);
+      return moves.length + ':' + listSig(moves);
+    }
+    function cacheDegraded(c) {
+      if (typeof c.degraded === 'boolean') return c.degraded;
+      return (Array.isArray(c.moves) ? c.moves : []).some(function (m) {
+        return isPlainObject(m) && (m.degraded || m.degradedAfter ||
+          m.skip || m.skipped || m.bound || m.boundAfter ||
+          m.engine === 'fallback' || m.engineAfter === 'fallback');
+      });
     }
     var parts = [];
     (Array.isArray(state.games) ? state.games : []).forEach(function (g) {
       if (!g) return;
-      parts.push('g' + g.id + ':' + (g.movesUci ? g.movesUci.length : 0) +
-        ':' + listSig(g.movesUci) +
-        ':' + (g.pgn ? g.pgn.length : 0) + ':' + strSig(g.pgn) +
-        ':' + g.result +
-        ':' + (g.analysisCache ? g.analysisCache.at + '.' +
-          (g.analysisCache.moves ? g.analysisCache.moves.length : 0) +
-          '.' + (g.analysisCache.ms || 0) + '.' +
-          strSig(g.analysisCache.engine) + '.' +
-          (g.analysisCache.degraded ? 1 : 0) : 0) +
-        ':' + (g.exploration ? (g.exploration.updatedAt || 0) + '.' +
-          (g.exploration.nodes ? g.exploration.nodes.length : 0) + '.' +
-          (g.exploration.cursor == null ? '' : g.exploration.cursor) + '.' +
-          strSig(g.exploration.hash) : '') +
+      var moves = cleanUciList(g.movesUci);
+      var cacheCap = moves.length ? moves.length : MAX_CACHE_PLIES_PGN_ONLY;
+      var maia = cleanBool(g.maia, false);
+      var maiaElo = maia ? cleanMaiaElo(g.maiaElo) : null;
+      var engineMax = cleanBool(g.engineMax, false);
+      var botName = cleanBotName(g.botName) ||
+        (maia && maiaElo ? 'Maia ' + maiaElo : null) ||
+        (engineMax ? 'Stockfish 19 Max' : null);
+      var openingName = typeof g.opening === 'string'
+        ? cleanStr(g.opening, 120, '').replace(/[<>]/g, '')
+        : (isPlainObject(g.opening)
+          ? cleanStr(g.opening.name, 120, '').replace(/[<>]/g, '') : '');
+      parts.push('g' + cleanId(g.id) + ':' + moves.length +
+        ':' + listSig(moves) +
+        ':' + pgnSig(g.pgn) +
+        ':' + resultSig(g.result) +
+        ':' + (isPlainObject(g.analysisCache) &&
+          Array.isArray(g.analysisCache.moves) &&
+          g.analysisCache.moves.length
+          ? (g.analysisCache.at || 0) + '.' +
+            Math.min(g.analysisCache.moves.length, cacheCap) +
+            '.' + clampInt(g.analysisCache.ms, 50, 30000, 300) + '.' +
+            strSig(cleanEngineName(g.analysisCache.engine)) + '.' +
+            (cacheDegraded(g.analysisCache) ? 1 : 0) : 0) +
+        ':' + (isPlainObject(g.exploration)
+          ? (g.exploration.updatedAt || 0) + '.' +
+            Math.min(Array.isArray(g.exploration.nodes)
+              ? g.exploration.nodes.length : 0, MAX_EXPLORATION_NODES) + '.' +
+            (g.exploration.cursor == null ? '' : g.exploration.cursor) + '.' +
+            strSig((cleanStr(g.exploration.hash, 64, '') || '')
+              .replace(/[^A-Za-z0-9_-]/g, '')) : '') +
         ':' + gradeSig(g.grade) +
         ':' + gradeSig(g.gradeW) +
         ':' + gradeSig(g.gradeB) +
-        ':' + strSig(g.white) + ':' + strSig(g.black) +
-        ':' + (g.date || 0) + ':' + (g.playerColor || '') +
-        ':' + strSig(g.mode) +
-        ':' + strSig(g.opening && g.opening.name) +
-        ':' + strSig(g.opening && g.opening.eco) +
-        ':' + (g.hintsUsed || 0) +
-        ':' + (g.level == null ? '' : g.level) +
-        ':' + (g.gradeSide || '') +
-        ':' + strSig(g.botId) + ':' + strSig(g.botName) + ':' +
-        strSig(g.botStyle) +
-        ':' + (g.maia ? 1 : 0) + '.' + (g.maiaElo || '') + '.' +
-        (g.engineMax ? 1 : 0) + '.' + (g.engineMaxMs || '') +
-        ':' + strSig(g.source) + ':' + strSig(g.sourceId) + ':' +
-        strSig(g.timeClass) +
-        ':' + strSig(g.startFen) + ':' + strSig(g.fromFenStart) +
+        ':' + strSig((cleanStr(g.white, 60, '') || '').replace(/[<>\"]/g, '')) +
+        ':' + strSig((cleanStr(g.black, 60, '') || '').replace(/[<>\"]/g, '')) +
+        ':' + (typeof g.date === 'number' && isFinite(g.date) ? g.date : 0) +
+        ':' + cleanColor(g.playerColor) +
+        ':' + cleanMode(g.mode) +
+        ':' + strSig(openingName) +
+        ':' + strSig(isPlainObject(g.opening)
+          ? cleanEcoCode(g.opening.eco) : '') +
+        ':' + clampInt(g.hintsUsed, 0, 10000, 0) +
+        ':' + (cleanLevel(g.level) == null ? '' : cleanLevel(g.level)) +
+        ':' + (cleanGradeSide(g.gradeSide) || '') +
+        ':' + strSig(cleanBotId(g.botId)) + ':' + strSig(botName) + ':' +
+        strSig(cleanTimeClass(g.botStyle)) +
+        ':' + (maia ? 1 : 0) + '.' + (maiaElo || '') + '.' +
+        (engineMax ? 1 : 0) + '.' +
+        (engineMax ? (cleanEngineMaxMs(g.engineMaxMs) || '') : '') +
+        ':' + strSig(cleanSource(g.source)) + ':' +
+        strSig(cleanSourceId(g.sourceId)) + ':' +
+        strSig(cleanTimeClass(g.timeClass)) +
+        ':' + strSig(cleanFen(g.startFen)) + ':' +
+        strSig(cleanFen(g.fromFenStart)) +
         ':' + (g.playerSideKnown === false ? 0 : 1));
     });
-    (Array.isArray(state.studies) ? state.studies : []).forEach(function (s) {
-      if (s) parts.push('s' + s.id + ':' + (s.pgn ? s.pgn.length : 0) +
-        ':' + strSig(s.pgn) +
-        ':' + (s.movesUci ? s.movesUci.length : 0) +
-        ':' + listSig(s.movesUci) +
-        ':' + strSig(s.title) + ':' + strSig(s.white) +
-        ':' + strSig(s.black) + ':' + strSig(s.event) +
-        ':' + (s.year || '') + ':' + (s.result || '') +
-        ':' + strSig(s.startFen) + ':' + (s.createdAt || 0));
+    (Array.isArray(state.studies) ? state.studies : []).forEach(function (st) {
+      if (!st) return;
+      var year = (typeof st.year === 'number' && isFinite(st.year))
+        ? String(Math.round(st.year)) : cleanTitle(st.year, 20);
+      parts.push('s' + cleanId(st.id) + ':' + pgnSig(st.pgn) +
+        ':' + movesSig(st.movesUci) +
+        ':' + strSig(cleanTitle(st.title, 200) || 'Studio senza titolo') +
+        ':' + strSig(cleanTitle(st.white, 120)) +
+        ':' + strSig(cleanTitle(st.black, 120)) +
+        ':' + strSig(cleanTitle(st.event, 200)) +
+        ':' + year + ':' + resultSig(st.result) +
+        ':' + strSig(cleanFen(st.startFen)) +
+        ':' + (st.createdAt || 0));
     });
-    (Array.isArray(state.personalPuzzles) ? state.personalPuzzles : []).forEach(function (p) {
-      if (p) parts.push('p' + p.id + ':' + (p.moves ? p.moves.length : 0) +
-        ':' + listSig(p.moves) +
-        ':' + strSig(p.fen) + ':' + strSig(p.title) +
-        ':' + (p.createdAt || 0));
-    });
+    (Array.isArray(state.personalPuzzles) ? state.personalPuzzles : [])
+      .forEach(function (pz) {
+        if (!pz) return;
+        parts.push('p' + cleanId(pz.id) + ':' +
+          movesSig(pz.moves, MAX_PUZZLE_MOVES) +
+          ':' + strSig(cleanFen(pz.fen)) +
+          ':' + strSig(cleanTitle(pz.title, 200) || 'Puzzle personale') +
+          ':' + (pz.createdAt || 0));
+      });
     (Array.isArray(state.friendGames) ? state.friendGames : []).forEach(function (g) {
-      if (g) parts.push('f' + g.id + ':' + (g.moves ? g.moves.length : 0) +
-        ':' + listSig(g.moves) +
-        ':' + (g.updatedAt || 0) + ':' + (g.resigned || '') +
-        ':' + (g.drawAgreed ? 1 : 0) +
-        ':' + (g.offerDraw ? 1 : 0) + ':' + (g.offerBy || '') +
-        ':' + strSig(g.names && g.names.w) +
-        ':' + strSig(g.names && g.names.b) +
-        ':' + (g.myColor || '') + ':' + (g.createdAt || 0));
+      if (!g) return;
+      var names = isPlainObject(g.names) ? g.names : {};
+      function friendName(v, fallback) {
+        var n = (cleanStr(v, 24, '') || '').replace(/[<>"']/g, '').trim();
+        return n || fallback;
+      }
+      parts.push('f' + cleanId(g.id) + ':' +
+        movesSig(g.moves, MAX_FRIEND_MOVES) +
+        ':' + (g.updatedAt || 0) +
+        ':' + ((g.resigned === 'w' || g.resigned === 'b') ? g.resigned : '') +
+        ':' + (g.drawAgreed === true ? 1 : 0) +
+        ':' + (g.offerDraw === true ? 1 : 0) +
+        ':' + ((g.offerBy === 'w' || g.offerBy === 'b') ? g.offerBy : '') +
+        ':' + strSig(friendName(names.w, 'Bianco')) +
+        ':' + strSig(friendName(names.b, 'Nero')) +
+        ':' + ((g.myColor === 'w' || g.myColor === 'b') ? g.myColor : '') +
+        ':' + (g.createdAt || 0));
     });
     (Array.isArray(state.mistakes) ? state.mistakes : []).forEach(function (m) {
-      if (m) parts.push('m' + m.id + ':' + (m.due || 0) + ':' + (m.reps || 0) +
-        ':' + (m.occurrences || 0) + ':' + (m.lapses || 0) +
+      if (!m) return;
+      var played = isUci(m.playedUci) ? m.playedUci
+        : (isUci(m.move) ? m.move : '');
+      parts.push('m' + cleanId(m.id) + ':' + (m.due || 0) +
+        ':' + clampInt(m.reps, 0, 10000, 0) +
+        ':' + clampInt(m.occurrences, 1, 10000, 1) +
+        ':' + clampInt(m.lapses, 0, 10000, 0) +
         ':' + (m.lastReviewedAt || 0) + ':' + (m.lastSeenAt || 0) +
-        ':' + strSig(m.fen) + ':' + strSig(m.playedUci) +
-        ':' + strSig(m.bestUci) + ':' + strSig(m.sanPlayed) +
-        ':' + strSig(m.sanBest) + ':' + strSig(m.theme) +
-        ':' + strSig(m.explanation) +
-        ':' + (m.intervalDays || 0) + ':' + (m.createdAt || 0));
+        ':' + strSig(cleanFen(m.fen)) + ':' + strSig(played) +
+        ':' + strSig(isUci(m.bestUci) ? m.bestUci : '') +
+        ':' + strSig((cleanStr(m.sanPlayed, 20) || '')
+          .replace(/[^a-zA-Z0-9+#=x-]/g, '')) +
+        ':' + strSig((cleanStr(m.sanBest, 20) || '')
+          .replace(/[^a-zA-Z0-9+#=x-]/g, '')) +
+        ':' + strSig((cleanStr(m.theme, 60) || '')
+          .replace(/[^a-zA-Z0-9_-]/g, '')) +
+        ':' + strSig((cleanStr(m.explanation, 2000) || '')
+          .replace(/[<>]/g, '')) +
+        ':' + clampNum(m.intervalDays, 0, 365, INTERVALS[0]) +
+        ':' + (m.createdAt || 0));
     });
     /* Ordine-insensibile (audit 2026-12-19 sera): app.js tiene
      * friendGames decrescenti (recenti in testa) mentre
@@ -2073,6 +2181,48 @@
     return dropped;
   }
 
+  /* Prune chiavi ausiliarie cc-review-* (note/varianti revisione):
+   * helper per l'hook quota, NON chiamato di default. Ritorna
+   * quante chiavi ha rimosso; limit opzionale. */
+  function pruneReviewKeys(limit) {
+    var cap = (typeof limit === 'number' && isFinite(limit) && limit > 0)
+      ? Math.floor(limit) : Infinity;
+    var keys = [];
+    try {
+      if (backend) {
+        if (typeof backend.key !== 'function' ||
+            typeof backend.length !== 'number') return 0;
+        for (var i = 0; i < backend.length; i++) {
+          var k = backend.key(i);
+          if (k && k.indexOf('cc-review-') === 0) keys.push(k);
+        }
+      } else {
+        Object.keys(memoryStore).forEach(function (k) {
+          if (k.indexOf('cc-review-') === 0) keys.push(k);
+        });
+      }
+    } catch (e) { return 0; }
+    var removed = 0;
+    keys.slice(0, cap).forEach(function (k) {
+      try { storageRemove(k); removed++; } catch (e) {}
+    });
+    return removed;
+  }
+
+  /* Invoca l'hook quota registrato (se c'e'): sincrono, mai lancia.
+   * Ritorna quante chiavi risultano liberate (0 = niente da fare,
+   * si prosegue con gli sfratti/trim esistenti). */
+  function runQuotaPruneHook(storage) {
+    if (!quotaPruneHandler) return 0;
+    try {
+      var r = quotaPruneHandler({ storage: storage, reason: 'quota',
+        pruneReviewKeys: pruneReviewKeys });
+      if (typeof r === 'number' && isFinite(r) && r > 0)
+        return Math.floor(r);
+      return r ? 1 : 0;
+    } catch (e) { return 0; }
+  }
+
   /* Scrittura pesanti in IndexedDB, serializzata e coalescente.
    * Su quota piena: sfratta TUTTE le cache analisi (rigenerabili),
    * poi i PGN ricostruibili da movesUci, poi se serve le
@@ -2095,12 +2245,19 @@
     }
     var heavy = sanitizeHeavy(extractHeavy(state));
     var payload = { v: 1, savedAt: Date.now(), counts: heavyCounts(heavy), data: heavy };
-    var payloadSig = heavySignature(heavy);
+    /* Baseline = firma dello stato vivo fotografata ORA, in sincrono
+     * con la sanitize del payload (audit 2026-12-20): il payload e'
+     * sanitize(questo stato), quindi la sua firma normalizzata e'
+     * quella viva; usare la firma del payload reintroduceva mismatch
+     * per i campi che sanitize trasforma oltre la normalizzazione
+     * (date future clampate a now+DAY, id generati) e riscriveva
+     * IndexedDB a ogni save. Mutazioni durante il put async non
+     * toccano la stringa gia' catturata: la loro firma differira'
+     * dalla baseline e il prossimo save riscrive, come deve. */
+    var liveSig = heavySignature(state);
+    var quotaPrunedHeavy = 0;
     return adapter.put(IDB_HEAVY_KEY, payload).then(function () {
-      /* Firma del payload fotografato, non dello stato (mutato nel
-         frattempo da mosse senza save): altrimenti risulta salvato
-         cio' che in IndexedDB non c'e'. */
-      lastHeavySig = payloadSig;
+      lastHeavySig = liveSig;
       return { ok: true, droppedCache: 0 };
     }).catch(function (e) {
       if (!isQuotaError(e)) throw e;
@@ -2158,10 +2315,14 @@
             }
           });
         });
+        /* Baseline dal payload tagliato: la memoria allineata sopra
+         * ha la stessa firma normalizzata, salvo mutazioni arrivate
+         * durante i retry (nuove partite: firma diversa, riscrive). */
         lastHeavySig = heavySignature(work);
         var info = Object.assign({ ok: true, trimmed: true }, noDropped(), {
           droppedCache: dropped, droppedAnalysisCaches: dropped,
           droppedExplorations: droppedExpl, droppedPgn: droppedPgn,
+          quotaPruned: quotaPrunedHeavy,
           reason: 'quota-indexeddb', storage: 'indexeddb', at: Date.now()
         });
         lastSaveInfo = info;
@@ -2176,6 +2337,7 @@
        * sfratto incrementale delle più vecchie, batch 1,2,4,...:
        * si sacrifica circa il minimo necessario con O(log n) put,
        * invece di cancellarle tutte al primo retry. */
+      var quotaPruneTried = false;
       function tryExplorations(batch, lastErr) {
         var candidates = work.games.filter(function (g) {
           return g && g.exploration;
@@ -2183,7 +2345,24 @@
           return num(a.exploration.updatedAt, 0) -
             num(b.exploration.updatedAt, 0);
         });
-        if (!candidates.length) throw lastErr;
+        if (!candidates.length) {
+          /* Ultima spiaggia prima del fallimento (mai prima degli
+           * sfratti rigenerabili cache/PGN/esplorazioni): hook quota
+           * registrato, es. prune cc-review-* in localStorage (la
+           * quota origine e' condivisa con IndexedDB). Una volta
+           * sola, poi si riprova lo stesso payload tagliato. */
+          if (!quotaPruneTried) {
+            quotaPruneTried = true;
+            quotaPrunedHeavy = runQuotaPruneHook('indexeddb');
+            if (quotaPrunedHeavy > 0) {
+              return attempt().then(commit).catch(function (e2) {
+                if (!isQuotaError(e2)) throw e2;
+                throw lastErr;
+              });
+            }
+          }
+          throw lastErr;
+        }
         candidates.slice(0, batch).forEach(function (g) {
           droppedExplAt[g.id] = num(g.exploration.updatedAt, 0);
           delete g.exploration; droppedExpl++;
@@ -2224,8 +2403,24 @@
       var s = heavyPendingState;
       heavyPendingState = null;
       if (!s) return heavyWriteChain;
-      heavyWriteChain = heavyWriteChain.then(function () {
-        return writeHeavyNow(s);
+      /* Coalescenza anche in coda (audit 2026-12-20, con gli
+       * immediate veri): un job accodato ma non ancora partito
+       * assorbe lo stato piu' recente invece di scrivere due volte
+       * (la seconda fotografia sarebbe identica: writeHeavyNow
+       * sanitizza all'esecuzione). Guard epoch: dopo clear/import
+       * il job vecchio resta prima della delete nella catena e NON
+       * deve assorbire lo stato nuovo, che va in un job dopo. */
+      if (heavyQueuedJob && !heavyQueuedJob.started &&
+          heavyQueuedJob.epoch === storeEpoch) {
+        heavyQueuedJob.state = s;
+        return heavyQueuedJob.promise;
+      }
+      var job = { state: s, started: false, epoch: storeEpoch,
+        promise: null };
+      job.promise = heavyWriteChain.then(function () {
+        job.started = true;
+        if (heavyQueuedJob === job) heavyQueuedJob = null;
+        return writeHeavyNow(job.state);
       }).catch(function (e) {
         lastError = e;
         var info = Object.assign({ ok: false, trimmed: false }, noDropped(), {
@@ -2239,6 +2434,8 @@
         }
         return { ok: false, droppedCache: 0 };
       });
+      heavyQueuedJob = job;
+      heavyWriteChain = job.promise;
       return heavyWriteChain;
     };
     if (immediate) return run();
@@ -2266,7 +2463,7 @@
    * {mode:'indexeddb'|'localstorage', migrated, counts, error} e non
    * lancia mai: in caso di guasto lo stato resta com'era (dati in
    * memoria/localStorage) e i save restano sul fallback pieno. */
-  function hydrate(state) {
+  function hydrateInner(state, ctx) {
     var adapter = getIdbAdapter();
     var legacy = extractHeavy(state);
     var hasLegacy = legacyHeavyInLs && !heavyIsEmpty(legacy);
@@ -2303,6 +2500,9 @@
       migrationInfo = {
         mode: idbMode === 'idb' ? 'indexeddb' : 'localstorage',
         migrated: false, aborted: true,
+        timedOut: !!(ctx && ctx.timedOut),
+        lateIgnored: !!(ctx && ctx.timedOut),
+        degraded: !!(ctx && ctx.timedOut),
         counts: heavyCounts(extractHeavy(state)),
         expectedCounts: expectedHeavyCounts,
         error: 'hydrate-annullata-reset-o-import'
@@ -2313,6 +2513,21 @@
       if (epochChanged()) {
         var err = new Error('Hydrate annullata: reset o import nel frattempo');
         err.hydrateAborted = true;
+        throw err;
+      }
+    }
+    /* Risoluzione tardiva dopo il timeout degradato: se i pesanti
+     * sono cambiati da quando l'app e' stata sbloccata (aggiunte,
+     * cancellazioni, modifiche), questa hydrate e' stantia e va
+     * ignorata per intero: applicarla/unirla resusciterebbe record
+     * cancellati o sovrascriverebbe dati piu' nuovi. Se nulla e'
+     * cambiato, puo' idratare normalmente (late-applied). */
+    function checkLate() {
+      if (ctx && ctx.timedOut && ctx.sigAtTimeout !== null &&
+          heavySignature(state) !== ctx.sigAtTimeout) {
+        var err = new Error('Hydrate tardiva ignorata: dati modificati ' +
+          'dopo il timeout di caricamento');
+        err.hydrateLateIgnored = true;
         throw err;
       }
     }
@@ -2328,6 +2543,7 @@
     }
     return adapter.get(IDB_HEAVY_KEY).then(function (stored) {
       checkEpoch();
+      checkLate();
       /* Payload presente ma di forma ignota o versione non supportata
        * (es. scritto da una versione più nuova dell'app): NON va
        * distrutto. Niente put sopra heavy-v1, niente alleggerimento
@@ -2344,6 +2560,8 @@
         lastError = new Error('Payload IndexedDB di forma o versione non supportata');
         var unknownMismatch = markHeavyMismatch(heavyMismatchInfoFor(null));
         migrationInfo = { mode: 'localstorage', migrated: false,
+          timedOut: !!(ctx && ctx.timedOut),
+          degraded: true,
           counts: heavyCounts(legacy),
           heavyMismatch: !!unknownMismatch,
           heavyMismatchInfo: unknownMismatch,
@@ -2354,6 +2572,7 @@
            * cancella anche questa copia, non la precede. */
           return enqueueIdbWrite(function () {
             checkEpoch();
+            checkLate();
             return adapter.put(IDB_UNKNOWN_BACKUP_KEY, {
               at: Date.now(), raw: stored
             });
@@ -2436,6 +2655,7 @@
         chain = chain.then(function () {
           return enqueueIdbWrite(function () {
             checkEpoch();
+            checkLate();
             var raw = null;
             try { raw = storageGet(); } catch (e) {}
             return adapter.put(IDB_BACKUP_KEY, {
@@ -2454,6 +2674,7 @@
            * se arriva dopo, la sua delete è in coda dopo il put. */
           return enqueueIdbWrite(function () {
             checkEpoch();
+            checkLate();
             return adapter.put(IDB_HEAVY_KEY, {
               v: 1, savedAt: Date.now(),
               counts: heavyCounts(finalHeavy), data: finalHeavy
@@ -2461,6 +2682,7 @@
           });
         }).then(function () {
           checkEpoch();
+          checkLate();
           return adapter.get(IDB_HEAVY_KEY);
         }).then(function (verify) {
           var ok = verify && isPlainObject(verify.data) &&
@@ -2485,6 +2707,7 @@
         chain = chain.then(function () {
           return enqueueIdbWrite(function () {
             checkEpoch();
+            checkLate();
             /* Tutte e tre le chiavi tentate anche se una delete
              * fallisce: un backup rimasto non deve sopravvivere
              * al reset solo perche' il payload era bloccato. */
@@ -2510,6 +2733,7 @@
       }
       return chain.then(function () {
         checkEpoch();
+        checkLate();
         /* Se hydrate è arrivato tardi (timeout UI) e nel frattempo
          * l'utente ha già salvato partite nuove sul fallback, unisci
          * invece di sovrascrivere: niente si perde in nessuna corsa. */
@@ -2524,6 +2748,7 @@
         }
         HEAVY_FIELDS.forEach(function (f) { state[f] = finalHeavy[f]; });
         idbMode = 'idb';
+        if (ctx) ctx.applied = true;
         legacyHeavyInLs = false;
         heavyExpectedInIdb = true;
         /* Delete tombstone fallita: payload stantio ancora in
@@ -2558,6 +2783,9 @@
         }
         markHeavyMismatch(mismatchInfo);
         migrationInfo = { mode: 'indexeddb', migrated: migrated,
+          timedOut: !!(ctx && ctx.timedOut),
+          lateApplied: !!(ctx && ctx.timedOut),
+          degraded: false,
           tombstone: tombstone,
           counts: heavyCounts(finalHeavy),
           expectedCounts: expectedHeavyCounts,
@@ -2592,6 +2820,7 @@
         if (backupsCoherent && typeof adapter.del === 'function') {
           return enqueueIdbWrite(function () {
             checkEpoch();
+            checkLate();
             return adapter.del(IDB_BACKUP_KEY).then(function () {
               return adapter.del(IDB_UNKNOWN_BACKUP_KEY);
             });
@@ -2601,6 +2830,19 @@
         return migrationInfo;
       });
     }).catch(function (e) {
+      /* Tardiva e dati cambiati dopo il timeout: ignorata e
+       * segnalata, stato/storage/modo restano quelli degradati
+       * (localstorage) con i dati nuovi dell'utente intatti. */
+      if (e && e.hydrateLateIgnored) {
+        lastError = e;
+        migrationInfo = { mode: 'localstorage', migrated: false,
+          timedOut: true, degraded: true, lateIgnored: true,
+          counts: heavyCounts(extractHeavy(state)),
+          expectedCounts: expectedHeavyCounts,
+          heavyMismatch: !!state.heavyMismatch,
+          error: 'hydrate-tardiva-ignorata-dati-modificati' };
+        return migrationInfo;
+      }
       /* Reset/import durante hydrate: abort pulito, nessun cambio di
        * modo/stato/storage da parte di questa hydrate stantia. */
       if ((e && e.hydrateAborted) || epochChanged()) return abortedInfo();
@@ -2619,6 +2861,137 @@
     });
   }
 
+  /* hydrate(state, opts?): wrapper con timeout store-level.
+   * Contratto compatibile con app.js (che chiama hydrate(state) e
+   * sblocca export/reset/import alla risoluzione): la promise si
+   * risolve sempre, entro opts.timeoutMs (default 9000, 0 = nessun
+   * timeout) anche se IndexedDB e' appeso, con esito degradato
+   * esplicito {mode:'localstorage', timedOut:true, degraded:true,
+   * error:'indexeddb-timeout', counts, expectedCounts}. Lo stato
+   * resta leggibile via hydrateStatus()/migrationInfo() anche dopo:
+   * 'timeout' -> 'late-applied' (nulla cambiato, dati arrivati) o
+   * 'late-ignored' (dati cambiati, tardiva scartata) o 'aborted'
+   * (reset/import nel frattempo). Chiamate concorrenti sullo stesso
+   * stato coalescono sulla stessa promise. */
+  function hydrate(state, opts) {
+    if (hydrateInFlight && hydrateInFlightState === state)
+      return hydrateInFlight;
+    var timeoutMs = HYDRATE_TIMEOUT_MS;
+    if (opts && typeof opts.timeoutMs === 'number' &&
+        isFinite(opts.timeoutMs))
+      timeoutMs = Math.max(0, Math.min(60000, opts.timeoutMs));
+    var status = { state: 'pending', startedAt: Date.now(),
+      timeoutMs: timeoutMs, timedOut: false, degraded: false,
+      lateApplied: false, lateIgnored: false, error: null };
+    hydrateStatus = status;
+    var ctx = { timedOut: false, sigAtTimeout: null, applied: false };
+    var inner;
+    try {
+      inner = Promise.resolve(hydrateInner(state, ctx));
+    } catch (e) {
+      inner = Promise.resolve({ mode: 'localstorage', migrated: false,
+        degraded: true, counts: heavyCounts(extractHeavy(state)),
+        expectedCounts: expectedHeavyCounts,
+        error: String((e && e.message) || e || 'hydrate-error') });
+    }
+    var wrapper = new Promise(function (resolve) {
+      var settled = false;
+      var timer = null;
+      function finish(info) {
+        if (settled) return;
+        settled = true;
+        if (timer) { clearTimeout(timer); timer = null; }
+        resolve(info);
+      }
+      if (timeoutMs > 0 && typeof setTimeout === 'function') {
+        timer = setTimeout(function () {
+          timer = null;
+          ctx.timedOut = true;
+          try { ctx.sigAtTimeout = heavySignature(state); }
+          catch (e) { ctx.sigAtTimeout = null; }
+          status.timedOut = true;
+          if (ctx.applied && migrationInfo) {
+            /* Dati gia' applicati, appeso solo un passo finale
+             * (pulizia backup): esito vero, non degradato. */
+            status.state = 'timeout';
+            status.error = 'indexeddb-timeout';
+            finish(Object.assign({}, migrationInfo,
+              { timedOut: true, latePending: true }));
+            return;
+          }
+          if (idbMode === 'unknown') idbMode = 'unavailable';
+          status.state = 'timeout';
+          status.degraded = true;
+          status.error = 'indexeddb-timeout';
+          lastError = new Error('IndexedDB non risponde: caricamento ' +
+            'archivio in timeout, dati locali temporaneamente parziali');
+          migrationInfo = { mode: 'localstorage', migrated: false,
+            timedOut: true, degraded: true, latePending: true,
+            counts: heavyCounts(extractHeavy(state)),
+            expectedCounts: expectedHeavyCounts,
+            heavyMismatch: !!state.heavyMismatch,
+            error: 'indexeddb-timeout' };
+          finish(migrationInfo);
+        }, timeoutMs);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+      }
+      inner.then(function (info) {
+        if (!ctx.timedOut) {
+          status.state = (info && info.aborted) ? 'aborted' : 'done';
+          status.degraded = !!(info && info.mode === 'localstorage');
+          status.error = (info && info.error) || null;
+          finish(info);
+          return;
+        }
+        /* Settled dopo il timeout: aggiorna lo stato esposto; la
+         * promise dell'app e' gia' risolta con l'esito degradato. */
+        if (info && info.lateIgnored) {
+          status.state = 'late-ignored';
+          status.lateIgnored = true;
+          status.degraded = true;
+        } else if (info && info.aborted) {
+          status.state = 'aborted';
+          status.lateIgnored = true;
+          status.degraded = true;
+        } else if (info && info.mode === 'indexeddb') {
+          status.state = 'late-applied';
+          status.lateApplied = true;
+          status.degraded = false;
+        } else {
+          status.state = 'late-settled-degraded';
+          status.degraded = true;
+        }
+        status.error = (info && info.error) || status.error;
+      }, function (e) {
+        /* hydrateInner non rigetta per contratto: rete di sicurezza. */
+        status.state = ctx.timedOut ? 'late-settled-degraded' : 'done';
+        status.degraded = true;
+        status.error = String((e && e.message) || e || 'hydrate-error');
+        finish({ mode: 'localstorage', migrated: false, degraded: true,
+          timedOut: ctx.timedOut,
+          counts: heavyCounts(extractHeavy(state)),
+          expectedCounts: expectedHeavyCounts, error: status.error });
+      });
+    });
+    hydrateInFlight = wrapper;
+    hydrateInFlightState = state;
+    /* Coalescenza solo finche' l'inner e' davvero in corso: dopo il
+     * timeout la promise e' risolta ma una seconda hydrate sullo
+     * stesso stato non deve partire in parallelo alla tardiva. */
+    inner.then(function () {
+      if (hydrateInFlight === wrapper) {
+        hydrateInFlight = null;
+        hydrateInFlightState = null;
+      }
+    }, function () {
+      if (hydrateInFlight === wrapper) {
+        hydrateInFlight = null;
+        hydrateInFlightState = null;
+      }
+    });
+    return wrapper;
+  }
+
   function isQuotaError(e) {
     return !!e && (e.name === 'QuotaExceededError' ||
       e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014);
@@ -2634,7 +3007,14 @@
   }
 
   var prunedExplorations = 0;
-  function writeNow(state) {
+  /* immediate=true (save(state,true)/flush): anche i pesanti
+   * IndexedDB partono subito, senza il debounce di 800 ms, cosi'
+   * marcatore leggero e payload pesanti non restano disallineati
+   * se la scheda chiude subito dopo un salvataggio "immediato".
+   * Il debounce resta solo per i save non immediati; coalescenza
+   * (ultimo stato vince sul timer) e ordine (heavyWriteChain)
+   * invariati in queueHeavyWrite. */
+  function writeNow(state, immediate) {
     /* Anti-conflitto multi-scheda PRIMA di qualsiasi mutazione
      * (prune cache inclusa) o scrittura leggera/pesante: se un'altra
      * scheda ha salvato dopo il nostro load/ultimo save, rifiuta e
@@ -2644,6 +3024,7 @@
       return false;
     }
     prunedExplorations = 0;
+    quotaPrunedThisSave = 0;
     /* Sfratto LRU cache oltre tetto, in entrambi i modi: allinea la
      * memoria e viene riportato in lastSaveInfo (mai silenzioso). */
     var prunedCache = pruneAnalysisCaches(state);
@@ -2656,13 +3037,14 @@
         lastError = null;
         var sig = heavySignature(state);
         var heavyPending = sig !== lastHeavySig;
-        if (heavyPending) queueHeavyWrite(state, false);
+        if (heavyPending) queueHeavyWrite(state, !!immediate);
         lastSaveInfo = Object.assign(
           { ok: true, trimmed: prunedCache > 0 || trimmedQuota },
           noDropped(), {
             droppedCache: prunedCache,
             droppedAnalysisCaches: prunedCache,
             droppedSeenReview: droppedSeenReview || 0,
+            quotaPruned: quotaPrunedThisSave,
             reason: trimmedQuota ? 'quota'
               : (prunedCache > 0 ? 'cache-lru' : null),
             storage: 'indexeddb', heavyPending: heavyPending,
@@ -2697,6 +3079,17 @@
         } catch (e1) {
           if (!isQuotaError(e1)) e = e1;
         }
+        /* Hook quota registrato (prune cc-review-*): prima di
+         * tagliare seen/review. Default no-op: nessun cambio. */
+        quotaPrunedThisSave = runQuotaPruneHook('localstorage');
+        if (quotaPrunedThisSave > 0) {
+          try {
+            storageSet(serializeLight(state));
+            return lightSaved(true, 0);
+          } catch (e1b) {
+            if (!isQuotaError(e1b)) e = e1b;
+          }
+        }
         var puzzles = isPlainObject(state.puzzles) ? state.puzzles : null;
         var savedSeen = puzzles ? puzzles.seen : undefined;
         var savedReview = puzzles ? puzzles.review : undefined;
@@ -2727,7 +3120,8 @@
         lastError = e;
         /* Anche se il blob leggero non entra in localStorage, i
            pesanti vanno comunque in IndexedDB: li' spazio c'e'. */
-        if (heavySignature(state) !== lastHeavySig) queueHeavyWrite(state, false);
+        if (heavySignature(state) !== lastHeavySig)
+          queueHeavyWrite(state, !!immediate);
         lastSaveInfo = Object.assign({ ok: false, trimmed: true },
           noDropped(), { reason: isQuotaError(e) ? 'quota' : 'error',
             storage: 'indexeddb', at: Date.now() });
@@ -2784,6 +3178,7 @@
           droppedCache: prunedCache,
           droppedAnalysisCaches: prunedCache,
           droppedExplorations: prunedExplorations,
+          quotaPruned: quotaPrunedThisSave,
           reason: prunedCache > 0 ? 'cache-lru'
             : (prunedExplorations > 0 ? 'quota' : null),
           storage: 'localstorage', at: Date.now()
@@ -2811,6 +3206,34 @@
         { games: 0, mistakes: 0, seen: false, review: false, studies: 0, personalPuzzles: 0, friendGames: 0 }
       ];
       for (var i = 0; i < attempts.length; i++) {
+        /* Hook quota registrato (prune cc-review-*): dopo gli
+         * sfratti rigenerabili a conteggi pieni (cache/PGN, primi
+         * due tentativi), prima della riduzione dei conteggi: un
+         * tentativo col blob pieno se libera spazio. Default
+         * no-op: nessun cambio di comportamento. */
+        if (i === 2) {
+          quotaPrunedThisSave = runQuotaPruneHook('localstorage');
+          if (quotaPrunedThisSave > 0) {
+            try {
+              storageSet(serialize(state));
+              commitSavedAt();
+              lastError = null;
+              lastSaveInfo = Object.assign(
+                { ok: true, trimmed: prunedCache > 0 }, noDropped(), {
+                  droppedCache: prunedCache,
+                  droppedAnalysisCaches: prunedCache,
+                  droppedExplorations: prunedExplorations,
+                  quotaPruned: quotaPrunedThisSave,
+                  reason: 'quota', storage: 'localstorage',
+                  at: Date.now()
+                });
+              return true;
+            } catch (eHook) {
+              lastError = eHook;
+              if (!isQuotaError(eHook)) break;
+            }
+          }
+        }
         var a = attempts[i];
         try {
           var trimmed = clone(state);
@@ -2915,6 +3338,7 @@
             dropped, {
               /* Alias storico: la UI esistente legge questo nome. */
               droppedAnalysisCaches: dropped.droppedCache,
+              quotaPruned: quotaPrunedThisSave,
               reason: 'quota', at: Date.now()
             });
           return true;
@@ -2926,7 +3350,8 @@
       /* Nessun taglio è riuscito a persistere: contatori a zero,
        * niente è stato salvato (e la memoria non è stata toccata). */
       lastSaveInfo = Object.assign({ ok: false, trimmed: true },
-        noDropped(), { reason: 'quota', at: Date.now() });
+        noDropped(), { reason: 'quota',
+          quotaPruned: quotaPrunedThisSave, at: Date.now() });
       return false;
     }
   }
@@ -2938,7 +3363,7 @@
     if (immediate) {
       if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
       pendingState = null;
-      return writeNow(state);
+      return writeNow(state, true);
     }
     pendingState = state;
     if (pendingTimer) clearTimeout(pendingTimer);
@@ -2947,22 +3372,24 @@
         pendingTimer = null;
         var s = pendingState;
         pendingState = null;
-        if (s) writeNow(s);
+        if (s) writeNow(s, false);
       }, DEBOUNCE_MS);
       // In Node non tenere vivo il processo per un salvataggio pendente.
       if (pendingTimer && typeof pendingTimer.unref === 'function') pendingTimer.unref();
     } else {
-      return writeNow(state);
+      return writeNow(state, false);
     }
     return true;
   }
 
+  /* flush() forza un save pendente (pagehide/chiusura): immediato
+   * anche per i pesanti, come save(state, true). */
   function flush() {
     if (!pendingState) return true;
     if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
     var s = pendingState;
     pendingState = null;
-    return writeNow(s);
+    return writeNow(s, true);
   }
 
   function clear() {
@@ -2970,6 +3397,7 @@
     if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
     pendingState = null;
     heavyPendingState = null;
+    heavyQueuedJob = null;
     if (heavyQueueTimer) { clearTimeout(heavyQueueTimer); heavyQueueTimer = null; }
     try {
       storageRemove();
@@ -3401,6 +3829,24 @@
     onHeavyError: function (fn) {
       heavyErrorHandler = (typeof fn === 'function') ? fn : null;
     },
+    /* Stato hydrate leggibile anche dopo un timeout degradato:
+     * {state:'pending'|'done'|'timeout'|'late-applied'|
+     * 'late-ignored'|'late-settled-degraded'|'aborted', timedOut,
+     * degraded, lateApplied, lateIgnored, error, timeoutMs} o null
+     * se hydrate non e' mai partita. */
+    hydrateStatus: function () {
+      return hydrateStatus ? clone(hydrateStatus) : null;
+    },
+    /* Hook quota: fn({storage, reason:'quota', pruneReviewKeys})
+     * sincrono, ritorna quante chiavi ha liberato (o true). Chiamato
+     * su quota piena prima di ridurre record/fallire. null = rimuovi
+     * (default no-op sicuro). */
+    onQuotaPrune: function (fn) {
+      quotaPruneHandler = (typeof fn === 'function') ? fn : null;
+    },
+    /* Rimuove le chiavi cc-review-* da localStorage (helper per
+     * l'hook quota; mai chiamato di default). Ritorna il conteggio. */
+    pruneReviewKeys: pruneReviewKeys,
     save: save,
     flush: flush,
     clear: clear,
@@ -3444,7 +3890,12 @@
       idbMode = 'unknown';
       lastHeavySig = null;
       heavyPendingState = null;
+      heavyQueuedJob = null;
       migrationInfo = null;
+      hydrateStatus = null;
+      hydrateInFlight = null;
+      hydrateInFlightState = null;
+      quotaPruneHandler = null;
     },
     _heavyForTests: {
       extractHeavy: extractHeavy, mergeHeavy: mergeHeavy,
@@ -3453,6 +3904,7 @@
       sanitizeExploration: sanitizeExploration,
       mergeGameSubfields: mergeGameSubfields,
       heavySignature: heavySignature,
+      HYDRATE_TIMEOUT_MS: HYDRATE_TIMEOUT_MS,
       MAX_ANALYSIS_CACHES: MAX_ANALYSIS_CACHES,
       LS_SOFT_LIMIT_CHARS: LS_SOFT_LIMIT_CHARS
     }

@@ -1983,12 +1983,21 @@
   var hintCache = new Map();
   function hintFor(fen, bestUci, level, theme, opts) {
     var lv = clamp(isNum(level) ? Math.round(level) : 1, 1, 3);
-    var cacheKey = [fen, bestUci, lv, theme || '',
-      opts ? JSON.stringify(opts) : ''].join('|');
-    if (hintCache.has(cacheKey)) return hintCache.get(cacheKey);
+    /* opts non serializzabili (riferimenti circolari, BigInt,
+       toJSON/getter che lanciano): la cache si salta, l'hint si
+       calcola comunque. Mai un throw per una chiave di cache. */
+    var cacheKey = null;
+    try {
+      cacheKey = [fen, bestUci, lv, theme || '',
+        opts ? JSON.stringify(opts) : ''].join('|');
+    } catch (e) { cacheKey = null; }
+    if (cacheKey !== null && hintCache.has(cacheKey))
+      return hintCache.get(cacheKey);
     var out = hintForUncached(fen, bestUci, lv, theme, opts);
-    hintCache.set(cacheKey, out);
-    if (hintCache.size > 64) hintCache.delete(hintCache.keys().next().value);
+    if (cacheKey !== null) {
+      hintCache.set(cacheKey, out);
+      if (hintCache.size > 64) hintCache.delete(hintCache.keys().next().value);
+    }
     return out;
   }
 
