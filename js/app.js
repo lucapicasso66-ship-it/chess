@@ -2559,7 +2559,17 @@ function renderPuzzle(container, opts) {
   var puzzle = opts.puzzle || pickPuzzle();
   if (!puzzle) { container.innerHTML = '<div class="feedback warn"><div class="fb-title">Nessun puzzle disponibile</div>Il database dei puzzle non è caricato.</div>'; if (opts.onDone) container.innerHTML += '<button class="btn primary block" id="pz-next">Avanti</button>', $('#pz-next', container).onclick = function () { opts.onDone(false); }; return; }
   var chess = tryChess(puzzle.fen);
-  if (!chess) { container.innerHTML = '<div class="feedback bad">Puzzle con posizione non valida, saltato.</div>'; return; }
+  if (!chess) {
+    /* Via d'uscita anche fuori sessione: senza pulsante restava
+       solo il back, e in sessione contava come esercizio saltato. */
+    container.innerHTML = '<div class="feedback bad">Puzzle con posizione non valida, saltato.</div>' +
+      '<button class="btn primary block" id="pz-next">Avanti</button>';
+    $('#pz-next', container).onclick = function () {
+      if (opts.onDone) opts.onDone(false);
+      else { var o2 = {}; for (var k in opts) o2[k] = opts[k]; delete o2.puzzle; renderPuzzle(container, o2); }
+    };
+    return;
+  }
   var userColor = chess.turn() === 'w' ? 'b' : 'w'; /* prima mossa = avversario */
   var idx = 0, hints = Math.max(0, Math.floor(numOr(opts.carryHints, 0))),
     errors = Math.max(0, Math.floor(numOr(opts.carryErrors, 0))),
@@ -2821,9 +2831,12 @@ function renderMistake(container, mistake, opts) {
   var chess = tryChess(mistake.fen);
   if (!chess || !mistake.bestUci) {
     container.innerHTML = '<div class="feedback warn">Posizione salvata incompleta, rimossa dal ripasso.</div>' +
-      (opts.onDone ? '<button class="btn primary block" id="mk-next">Avanti</button>' : '');
+      '<button class="btn primary block" id="mk-next">Avanti</button>';
     state.mistakes = (state.mistakes || []).filter(function (m) { return m.id !== mistake.id; }); save();
-    if (opts.onDone) $('#mk-next', container).onclick = function () { opts.onDone(false); };
+    $('#mk-next', container).onclick = function () {
+      if (opts.onDone) opts.onDone(false);
+      else { var due = dueMistakes(); if (due.length) renderMistake(container, due[0], opts); else go('allenati'); }
+    };
     return;
   }
   var userColor = chess.turn(), finished = false, hints = 0, busy = false;
@@ -3174,7 +3187,14 @@ function renderEndgame(container, eg, opts) {
   opts = opts || {};
   if (!eg) { container.innerHTML = '<div class="feedback warn">Finale non disponibile.</div>'; if (opts.onDone) { var ct0 = compToken(container); ct0.later(function () { if (ct0.alive()) opts.onDone(false); }, 600); } return; }
   var chess = tryChess(eg.fen);
-  if (!chess) { container.innerHTML = '<div class="feedback bad">Posizione finale non valida.</div>'; return; }
+  if (!chess) {
+    container.innerHTML = '<div class="feedback bad">Posizione finale non valida.</div>' +
+      '<button class="btn primary block" id="eg-next">Avanti</button>';
+    $('#eg-next', container).onclick = function () {
+      if (opts.onDone) opts.onDone(false); else go('finali');
+    };
+    return;
+  }
   var userColor = eg.playerColor || chess.turn(), hintsUsed = 0, userMoves = 0, finished = false, busy = false;
   var ct = compToken(container);
   var engineFirst = chess.turn() !== userColor;
@@ -3216,9 +3236,9 @@ function renderEndgame(container, eg, opts) {
     focusCtaIfLost(next);
   }
   function checkEnd() {
-    if (chess.isCheckmate() || chess.isStalemate() || chess.isDraw() ||
-        chess.isThreefoldRepetition() || chess.isInsufficientMaterial())
-      freezeClocks();
+    /* Niente freezeClocks qui: e' locale a screenLive, chiamarla
+       lanciava ReferenceError a ogni finale terminale e complete()
+       non partiva mai (esercizio bloccato, Avanti disabilitato). */
     if (chess.isCheckmate()) {
       var winner = chess.turn() === 'w' ? 'b' : 'w';
       complete(eg.goal === 'vinci' && winner === userColor, winner === userColor ? 'Scacco matto: tecnica pulita.' : 'Sei stato mattato: riprova ragionando sull’idea chiave.');
@@ -7318,6 +7338,12 @@ function screenLive(view, arg) {
     draw();
   }
   function checkEnd() {
+    /* Congela l'orologio PRIMA di over=true (come endGame): senza,
+       remaining() tornava al valore di inizio turno e il tempo del
+       lato al tratto "risaliva" a partita finita per matto/patta. */
+    if (chess.isCheckmate() || chess.isStalemate() || chess.isDraw() ||
+        chess.isThreefoldRepetition() || chess.isInsufficientMaterial())
+      freezeClocks();
     if (chess.isCheckmate()) {
       var winner = chess.turn() === 'w' ? 'b' : 'w';
       over = true; resultCode = winner === 'w' ? '1-0' : '0-1';

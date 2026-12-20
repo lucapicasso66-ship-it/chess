@@ -378,6 +378,25 @@
     return Math.round(clamp(cap, 4.5, 10) * 10) / 10;
   }
 
+  /* Classificazione data dal chiamante/cache grossolanamente
+     incoerente con la wpLoss della stessa mossa = stantia (cache di
+     un'analisi precedente, soglie cambiate): non rispettarla, vale
+     la riclassificazione dai dati. Solo incoerenze nette, con
+     margine sulle soglie di classifyMove (brillante/ottima/migliore
+     wpLoss<=1, buona<=5, imprecisione 5-10, errore 10-20,
+     blunder>20): i casi borderline restano rispettati, perche' il
+     chiamante puo' avere dati che qui non arrivano. */
+  function staleGivenKey(key, wp) {
+    if (!isNum(wp)) return false;
+    if (key === 'brillante' || key === 'ottima' || key === 'migliore')
+      return wp > 5;
+    if (key === 'buona') return wp > 20;
+    if (key === 'imprecisione') return wp <= 1 || wp > 20;
+    if (key === 'errore') return wp <= 5 || wp > 30;
+    if (key === 'blunder') return wp <= 10;
+    return false;
+  }
+
   /* Filtri revisione: indici nell'array originale.
      filter: 'critical'|'blunder'|'errore'|'imprecisione'|'brillante'|
      'ottima'|'mateMissed'|'onlyMove'|'book'|'skipped'|'all' */
@@ -414,6 +433,10 @@
       }
       if (!key) key = ensureCls().key;
       var wp = isNum(m.wpLoss) ? m.wpLoss : ensureCls().wpLoss;
+      /* Chiave da cache stantia (incoerente con la wpLoss): vale la
+         riclassificazione, o un blunder fantasma resta nei critici. */
+      if (staleGivenKey(key, wp) && ensureCls().key !== 'sconosciuta')
+        key = ensureCls().key;
       var hit = false;
       /* wasMateMissed: solo l'esito di classifyMove e' autoritativo.
          Il flag dichiarato dal chiamante puo' essere un falso positivo
@@ -496,8 +519,17 @@
       /* 'sconosciuta' dichiarata dal chiamante va onorata: senza,
          riclassificare dai cp (magari stantii) la farebbe rientrare
          in conteggi/ACPL/critici come se fosse stata valutata. */
+      /* Classificazione da cache grossolanamente incoerente con la
+         wpLoss della mossa (stantia): non rispettarla, vale cls.
+         Prima un blunder fantasma con wpLoss 0.2 contava in
+         conteggi/critici e una brillante con wpLoss 60 sfuggiva
+         al conteggio blunder (e al cap del voto). */
+      var wpForKey = isNum(m.wpLoss) ? clamp(m.wpLoss, 0, 100)
+        : (isNum(cls.wpLoss) ? cls.wpLoss : null);
       var key = givenKey === 'sconosciuta' ? 'sconosciuta'
-        : (givenKey && counts.hasOwnProperty(givenKey)) ? givenKey : cls.key;
+        : (givenKey && counts.hasOwnProperty(givenKey) &&
+           !(staleGivenKey(givenKey, wpForKey) &&
+             cls.key !== 'sconosciuta')) ? givenKey : cls.key;
       // Mossa saltata (motore muto su quella posizione): mai
       // giudicata, peso 0, fuori da conteggi/ACPL/critici.
       if (m.skipped || m.skip) key = 'sconosciuta';

@@ -584,9 +584,16 @@
     state.games.forEach(function (g, i) {
       if (g && g.analysisCache) {
         /* Stima economica (~180 byte/semimossa nel JSON reale): niente
-         * stringify di MB a ogni salvataggio. */
-        var bytes = 200 + (g.analysisCache.moves || []).reduce(function (a, m) {
-          return a + 220 + ((m && m.lines) ? m.lines.length * 160 : 0);
+         * stringify di MB a ogni salvataggio. moves/lines non-array
+         * (cache malformata in memoria, es. da versioni vecchie):
+         * niente throw — writeNow chiama qui prima di serialize e
+         * un crash bloccherebbe ogni save; la sanitize a valle
+         * scarta comunque la cache invalida. */
+        var cacheMoves = Array.isArray(g.analysisCache.moves)
+          ? g.analysisCache.moves : [];
+        var bytes = 200 + cacheMoves.reduce(function (a, m) {
+          return a + 220 + ((m && Array.isArray(m.lines))
+            ? m.lines.length * 160 : 0);
         }, 0);
         cached.push({ i: i, at: num(g.analysisCache.at, 0), bytes: bytes });
       }
@@ -1777,7 +1784,13 @@
         var entry = {
           id: id,
           fen: fen,
-          moves: cleanUciList(r.moves),
+          /* Cap come i puzzle personali (MAX_PUZZLE_MOVES): review
+           * vive nel blob LEGGERO localStorage, e 500 entry x 2000
+           * UCI (cap generico cleanUciList) da backup ostile erano
+           * ~6,7 MB: ogni save leggero in quota, con trim di
+           * seen/review interi. Le soluzioni puzzle reali sono
+           * poche semimosse. */
+          moves: cleanUciList(r.moves).slice(0, MAX_PUZZLE_MOVES),
           rating: clampInt(r.rating, 400, 3000, 1300),
           themes: (Array.isArray(r.themes) ? r.themes : [])
             .filter(function (t) { return typeof t === 'string'; })
@@ -3402,6 +3415,19 @@
     try {
       storageRemove();
       storageRemove(CORRUPT_KEY); // azzeramento esplicito: via anche il backup corrotto
+      /* Probe di detectStorage: se un crash l'ha lasciata tra set e
+       * remove, non deve restare per sempre dopo un azzera-tutto. */
+      try { storageRemove(KEY + '__probe__'); } catch (e) {}
+      /* Backend volatile (niente localStorage): le chiavi ausiliarie
+       * vivono in memoryStore e il ramo backend qui sotto non le
+       * vede; azzera tutto = tutto anche li'. */
+      if (!backend) {
+        Object.keys(memoryStore).forEach(function (k) {
+          if (k.indexOf('cc-review-') === 0 ||
+              k === 'scacchi-coach-live-name' ||
+              k === 'scacchi-coach-live-guest-id') delete memoryStore[k];
+        });
+      }
       /* Azzera tutto = tutto: note/varianti revisione (cc-review-*) e
          nome live non devono sopravvivere al reset. */
       try {

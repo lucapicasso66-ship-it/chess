@@ -91,6 +91,13 @@
      no-op un reset differito schedulato prima del reset stesso. */
   var generation = 0;
   var resetEpoch = 0;
+  /* Fast-fail dopo timeout di un predict PARTITO (sess.run/create/
+     download appesi): finche' il lavoro zombie non si assesta, i
+     nuovi predict rifiutano subito invece di accodarsi dietro lo
+     zombie fino al watchdog lungo (4x idle) per poi fallire comunque.
+     Legato alla generazione: il reset differito a lavoro assestato
+     incrementa generation e il fast-fail si spegne da solo. */
+  var broken = null; /* {gen, message} */
   var wasmPathsCache = null; /* blob URL ORT creati una volta sola */
 
   /* Timeout per operazioni Cache Storage: se si appendono, il
@@ -653,6 +660,7 @@
       progress: state.progress,
       error: state.error,
       provider: state.provider,
+      broken: !!(broken && broken.gen === generation),
       engine: 'maia3',
       model: MODEL.name,
       modelBytes: MODEL.bytes,
@@ -691,6 +699,20 @@
       }
     }
     catch (e) { return Promise.reject(e); } /* mai throw sincrono */
+    /* Fast-fail broken: un predict precedente e' scaduto col lavoro
+       vero ancora appeso (sess.run/create/download zombie). Accodarsi
+       significherebbe aspettare il watchdog lungo per fallire comunque
+       (o partire in parallelo con doppia sessione): rifiuta subito,
+       il chiamante ripiega su un altro motore. Tradeoff dichiarato:
+       se lo zombie si assesta un attimo dopo, questo predict ha gia'
+       fallito; il successivo ricrea la sessione e funziona. */
+    if (broken && broken.gen === generation) {
+      var brokenErr = new Error('Maia: inferenza precedente bloccata ' +
+        '(' + broken.message + '), Maia non disponibile finche\' il ' +
+        'lavoro appeso non si assesta');
+      brokenErr.broken = true;
+      return Promise.reject(brokenErr);
+    }
     var idleMs = isNum(opts.timeoutMs) && opts.timeoutMs > 0
       ? opts.timeoutMs : PREDICT_IDLE_MS;
     var gen = generation;
@@ -777,6 +799,11 @@
         var generationAtTimeout = generation;
         var sessionAtTimeout = session;
         var timeoutMessage = String(e.message || e);
+        /* Fast-fail da subito (vedi predict): lo zombie tiene la
+           catena, i nuovi predict non devono accodarsi dietro.
+           status onesto gia' ora, non solo a lavoro assestato. */
+        broken = { gen: generation, message: timeoutMessage };
+        state.phase = 'error'; state.error = timeoutMessage;
         var resetAfterSettle = function () {
           if (epochAtTimeout !== resetEpoch) return;
           /* Un altro reset e' gia' scattato dopo questo timeout
@@ -880,6 +907,7 @@
       _reset: function () {
         resetEpoch++; /* reset differiti pre-reset: no-op */
         generation++;
+        broken = null;
         session = null;
         loadPromise = null;
         downloadPromise = null;

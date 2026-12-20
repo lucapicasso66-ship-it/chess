@@ -443,6 +443,13 @@
     opts = opts || {};
     headers = (headers && typeof headers === 'object' && !Array.isArray(headers)) ? headers : {};
     var order = ['Event', 'Site', 'Date', 'Round', 'White', 'Black', 'Result'];
+    /* Result whitelist: finisce anche nudo in coda al movetext,
+     * dove un valore ostile tipo '1-0 } {evil' iniettava un
+     * commento PGN e rendeva l'export malformato. */
+    function cleanResult(v) {
+      return ['1-0', '0-1', '1/2-1/2', '*'].indexOf(v) >= 0 ? v : '*';
+    }
+    var result = cleanResult(headers.Result || opts.result || '*');
     var out = [], seen = {};
     function headerLine(k, v) {
       v = cleanText(String(v === undefined || v === null ? '' : v), 200)
@@ -450,9 +457,12 @@
       return '[' + k + ' "' + v + '"]';
     }
     order.forEach(function (k) {
-      if (headers[k] !== undefined) { out.push(headerLine(k, headers[k])); seen[k] = 1; }
+      if (headers[k] !== undefined) {
+        out.push(headerLine(k, k === 'Result' ? result : headers[k]));
+        seen[k] = 1;
+      }
     });
-    if (!seen.Result) out.push(headerLine('Result', opts.result || '*'));
+    if (!seen.Result) out.push(headerLine('Result', result));
     Object.keys(headers).forEach(function (k) {
       if (seen[k] || !/^[A-Za-z][A-Za-z0-9_]*$/.test(k)) return;
       out.push(headerLine(k, headers[k]));
@@ -467,7 +477,6 @@
     var rc = commentText(rootNode, opts).trim();
     if (rc) body += rc + ' ';
     body += emitLine(tree, rootNode, opts, true);
-    var result = cleanText(String(headers.Result || opts.result || '*'), 10) || '*';
     body = (body ? body + ' ' : '') + result;
     // wrap a ~80 colonne senza spezzare i commenti in modo distruttivo
     var lines = [], line = '';

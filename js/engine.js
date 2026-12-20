@@ -2824,18 +2824,24 @@
   function fullShape(res, movetime) {
     var line = res && res.lines && res.lines.length ? res.lines[0] : null;
     var uci = (res && res.bestmove) || (line && line.pv && line.pv[0]) || null;
+    /* bestmove senza linea con punteggio (bestmoveUnscored da
+       collectLines): lines[0] e' un'ALTRA mossa valutata, il suo
+       cp/mate/pv non sono della bestmove consegnata. Attribuirglieli
+       mostrava una valutazione inventata per quella mossa: cp/mate
+       null, pv = sola bestmove, degraded resta dichiarato sotto. */
+    var lineIsUci = !!(line && line.pv && line.pv[0] === uci);
     var out = {
       uci: uci,
       bestmove: uci,
-      cp: line && line.cp != null ? line.cp : null,
-      mate: line && line.mate != null ? line.mate : null,
-      depth: line && line.depth ? line.depth : 0,
-      pv: line && line.pv && line.pv.length ? line.pv.slice()
+      cp: lineIsUci && line.cp != null ? line.cp : null,
+      mate: lineIsUci && line.mate != null ? line.mate : null,
+      depth: lineIsUci && line.depth ? line.depth : 0,
+      pv: lineIsUci && line.pv.length ? line.pv.slice()
         : (uci ? [uci] : []),
       engine: res && 'engine' in res ? res.engine
         : (engineMode || 'fallback'),
-      bound: !!(line && line.bound),
-      degraded: !!(res && res.degraded),
+      bound: !!(lineIsUci && line.bound),
+      degraded: !!(res && (res.degraded || res.bestmoveUnscored)),
       movetime: movetime
     };
     if (res && res.terminal) out.terminal = res.terminal;
