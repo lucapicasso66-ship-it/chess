@@ -906,11 +906,16 @@
   function sanitizeBotLadder(v) {
     var src = isPlainObject(v) ? v : {};
     var beaten = [];
-    (Array.isArray(src.beaten) ? src.beaten : []).forEach(function (id) {
-      if (typeof id !== 'string' || beaten.length >= 16) return;
+    /* Scan cappato (audit 2026-12-21): forEach su array ostile da
+       milioni di voci congelava l'import per tenere 16 id. */
+    var beatenSrc = Array.isArray(src.beaten) ? src.beaten : [];
+    for (var bi = 0; bi < beatenSrc.length && bi < 256 &&
+         beaten.length < 16; bi++) {
+      var id = beatenSrc[bi];
+      if (typeof id !== 'string') continue;
       var clean = id.trim().slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '');
       if (clean && beaten.indexOf(clean) < 0) beaten.push(clean);
-    });
+    }
     return {
       unlocked: clampInt(src.unlocked, 1, 8, 1),
       beaten: beaten
@@ -1001,7 +1006,9 @@
         mediogioco: phase(phases.mediogioco),
         finale: phase(phases.finale)
       },
-      critical: (Array.isArray(g.critical) ? g.critical : [])
+      /* Scan cappato prima del filter (audit 2026-12-21): milioni
+         di numeri ostili per tenere 8 indici = freeze import. */
+      critical: (Array.isArray(g.critical) ? g.critical.slice(0, 64) : [])
         .filter(function (n) { return typeof n === 'number' && isFinite(n); })
         .slice(0, 8).map(function (n) { return Math.round(n); }),
       cappedByBlunder: cleanBool(g.cappedByBlunder, false),
@@ -1076,7 +1083,10 @@
     for (var i = 0; i < c.moves.length && i < cap; i++) {
       var m = c.moves[i];
       if (!isPlainObject(m)) return null;
-      var lines = (Array.isArray(m.lines) ? m.lines : [])
+      /* Scan cappato (audit 2026-12-21): map/filter su milioni di
+         lines ostili (backup entro il cap 32 MB) congelava l'import
+         ~6 s per tenere 3 linee; l'app ne scrive al massimo 3. */
+      var lines = (Array.isArray(m.lines) ? m.lines.slice(0, 12) : [])
         .map(sanitizeCacheLine).filter(Boolean).slice(0, 3);
       var cleanMove = {
         cp: clampInt(m.cp, -2000, 2000, 0),
@@ -1792,7 +1802,8 @@
            * poche semimosse. */
           moves: cleanUciList(r.moves).slice(0, MAX_PUZZLE_MOVES),
           rating: clampInt(r.rating, 400, 3000, 1300),
-          themes: (Array.isArray(r.themes) ? r.themes : [])
+          /* Scan cappato come lines/critical (audit 2026-12-21). */
+          themes: (Array.isArray(r.themes) ? r.themes.slice(0, 100) : [])
             .filter(function (t) { return typeof t === 'string'; })
             .slice(0, 10)
             .map(function (t) { return t.slice(0, 60).replace(/[^a-zA-Z0-9_-]/g, ''); })

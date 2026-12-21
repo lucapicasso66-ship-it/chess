@@ -789,6 +789,40 @@ function refocusAfterRender(root, selector) {
   if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '-1');
   try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
 }
+/* Re-render totale di una view (amico-link draw()): cattura il focus
+   prima di distruggere il DOM e ripristinalo dopo, come gia' fa il
+   draw() live. Focus fuori dalla view: non si ruba nulla. */
+function captureFocusIn(root, board) {
+  var ae = document.activeElement;
+  if (!ae || !root || !root.contains || !root.contains(ae)) return null;
+  if (ae.id) {
+    var saved = { id: ae.id };
+    if ((ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA') &&
+        typeof ae.value === 'string') saved.value = ae.value;
+    return saved;
+  }
+  if (ae.dataset && ae.dataset.sq) return { sq: ae.dataset.sq };
+  if (board && board.squaresEl && board.squaresEl.contains(ae))
+    return { sq: board.focusSq };
+  return null;
+}
+function restoreFocusIn(root, saved, fallbackSelector) {
+  if (!root || !saved) return false;
+  var el = null;
+  try {
+    el = saved.id ? $('#' + saved.id, root)
+      : saved.sq ? root.querySelector('[data-sq="' + saved.sq + '"]') : null;
+  } catch (e) {}
+  if ((!el || el.disabled) && fallbackSelector) {
+    try { el = $(fallbackSelector, root); } catch (e) { el = null; }
+  }
+  if (!el || el.disabled || !el.focus) return false;
+  if (typeof saved.value === 'string' && 'value' in el &&
+      el.value !== saved.value) el.value = saved.value;
+  try { el.focus({ preventScroll: true }); }
+  catch (e) { try { el.focus(); } catch (e2) { return false; } }
+  return true;
+}
 function focusCtaIfLost(el) {
   if (el && !el.disabled && focusIsLost()) {
     try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) {} }
@@ -3866,6 +3900,19 @@ function screenStudioPartita(view, arg) {
     $('#sg-next', view).disabled = ply >= moves.length || !!q;
     $('#sg-end', view).disabled = ply >= moves.length;
     saveProgress();
+    /* L'elemento cliccato puo' essere stato rimosso (opzione quiz,
+       mossa in lista ricreata) o disabilitato (Fine/Avanti a fine
+       partita): focus su body = tastiera/SR persi. Ripristina solo
+       se perso davvero, mai rubarlo a un controllo vivo. */
+    if (focusIsLost()) {
+      var focusTarget = (q && !quizFeedback)
+        ? quizEl.querySelector('.quiz-opt')
+        : quizFeedback
+          ? (!$('#sg-next', view).disabled ? $('#sg-next', view) : $('#sg-prev', view))
+          : movesEl.querySelector('[data-ply="' + ply + '"]:not([disabled])') ||
+            (!$('#sg-next', view).disabled ? $('#sg-next', view) : $('#sg-prev', view));
+      focusCtaIfLost(focusTarget);
+    }
   }
   function answerQuiz(q, chosen) {
     if (!ct.alive() || answeredQuiz[ply]) return;
@@ -4543,6 +4590,7 @@ function renderFriendGame(view, fg) {
   var sentWhat = null;   /* invite|move|offer|resign|drawAccept|link: wording banner onesto */
   var orientation = fg.myColor || chess.turn();
   var board = null;
+  var lastStatusText = null; /* announce SR solo su cambio stato */
   /* Una sola registrazione: draw() ricrea la board a ogni render,
      registrarla li' accumulava cleanup duplicati. */
   onCleanup(function () { if (board) board.destroy(); });
@@ -4569,6 +4617,10 @@ function renderFriendGame(view, fg) {
 
   function draw() {
     if (!ct.alive()) return;
+    /* draw() ricrea tutta la view: senza cattura il focus tastiera/SR
+       cadeva su body a ogni mossa o pulsante (come nel live prima
+       del fix 2026-12-19). */
+    var prevFocus = captureFocusIn(view, board);
     var st = status();
     var opp = orientation === 'w' ? 'b' : 'w';
     var last = hist.length ? hist[hist.length - 1] : null;
@@ -4637,7 +4689,7 @@ function renderFriendGame(view, fg) {
       '<div class="board-wrap"><div class="board-shell"><div id="amico-board" style="flex:1"></div></div></div>' +
       '<div class="player-row"><span class="player-name">' + (orientation === 'w' ? '♔' : '♚') + ' ' +
         esc(fg.names[orientation]) + ' <span class="captured">' + capturedHtml(chess, orientation) + '</span></span></div>' +
-      '<div class="feedback' + (st.over ? ' good' : '') + '" id="amico-status">' +
+      '<div class="feedback' + (st.over ? ' good' : '') + '" id="amico-status" aria-live="polite" tabindex="-1">' +
         '<div class="fb-title">' + esc(st.text) + '</div>' +
         (fg.offerDraw && !st.over && fg.offerBy
           ? '<span class="muted">Proposta di patta di ' + esc(fg.names[fg.offerBy]) + ' in sospeso.</span>' : '') +
@@ -4690,6 +4742,7 @@ function renderFriendGame(view, fg) {
         return true;
       }
     });
+    if (prevFocus && prevFocus.sq) { board.focusSq = prevFocus.sq; board.render(); }
     var iamW = $('#amico-iam-w', view), iamB = $('#amico-iam-b', view);
     function chooseColor(c) {
       fg.myColor = c;
@@ -4712,6 +4765,9 @@ function renderFriendGame(view, fg) {
     var sharingFriend = false;
     if (sendBtn) sendBtn.onclick = function () {
       if (sharingFriend) return;
+      /* Disabilitare il pulsante focalizzato fa cadere il focus su
+         body subito: ricordalo per ripristinarlo dopo lo share. */
+      var sendWasFocused = document.activeElement === sendBtn;
       sharingFriend = true; sendBtn.disabled = true;
       var kind = fg.resigned && fg.resigned === fg.myColor ? 'resign'
         : fg.drawAgreed ? 'drawAccept'
@@ -4723,12 +4779,17 @@ function renderFriendGame(view, fg) {
         : (pending && fg.offerDraw ? 'offer' : 'link');
       shareFriendLink(fg, friendShareText(fg, chess, hist, kind)).then(function (shared) {
         sharingFriend = false;
-        if (!shared || !ct.alive()) { if (sendBtn) sendBtn.disabled = false; return; }
+        if (!shared || !ct.alive()) {
+          if (sendBtn) { sendBtn.disabled = false; if (sendWasFocused) sendBtn.focus(); }
+          return;
+        }
         upsertFriendGame(fg);
         pending = false; pendingMove = false; sent = true; sentWhat = what;
         lastFriendHash = '#amico=' + friendPayload(fg);
         try { history.replaceState(null, '', lastFriendHash); } catch (e) {}
         draw();
+        if (sendWasFocused)
+          restoreFocusIn(view, { id: 'amico-status' }, '#amico-send, #amico-status');
       });
     };
     var undoBtn = $('#amico-undo', view);
@@ -4832,6 +4893,13 @@ function renderFriendGame(view, fg) {
         draw();
       });
     };
+    /* Focus ripristinato sull'elemento equivalente (o Invia/stato se
+       sparito: es. Annulla mossa, Accetta patta, scelta colore) e
+       stato annunciato allo screen reader solo quando cambia. */
+    restoreFocusIn(view, prevFocus, '#amico-send, #amico-status');
+    if (lastStatusText !== null && lastStatusText !== st.text)
+      announce(st.text);
+    lastStatusText = st.text;
   }
   draw();
 }
@@ -5558,7 +5626,9 @@ function screenImporta(view) {
         var endMsg = cancelled ? 'Analisi annullata: ' + done + ' partite completate e salvate.'
           : 'Analisi completata: ' + done + ' partite' + (failed ? ', ' + failed + ' fallite' : '') + '.';
         status(endMsg, cancelled ? 'warn' : 'good');
-        announce(endMsg);
+        /* Navigato via durante il batch: niente annuncio stantio
+           sulla schermata nuova (status() e' gia' no-op senza DOM). */
+        if ($('#imp-status', view)) announce(endMsg);
         renderActions();
         refocusAfterRender(view, '#imp-status .feedback');
         return;
@@ -11966,10 +12036,67 @@ function renderSettings(el) {
     });
   };
 }
+/* Linee analisi posizione: terminali detti per quello che sono
+   (matto/stallo, non "nessuna linea"), linee senza cp/mate scartate
+   (non +0,00 inventato), motore etichettato senza ambiguita'
+   (Stockfish attivo vs motore di riserva) ed eval lato Bianco. */
+function positionAnalysisHtml(r, fen) {
+  var probe = tryChess(fen);
+  if (probe && probe.isCheckmate()) {
+    var winner = probe.turn() === 'w' ? 'Nero' : 'Bianco';
+    return { html: '<div class="fb-title">Scacco matto</div>' +
+      'Vince il ' + winner + ': la posizione è terminale, ' +
+      'non c’è nessuna linea da calcolare.', bestmove: null, terminal: true };
+  }
+  if (probe && (probe.isStalemate() || probe.isDraw() ||
+      probe.isInsufficientMaterial())) {
+    return { html: '<div class="fb-title">' +
+      (probe.isStalemate() ? 'Stallo: patta' : 'Patta') + '</div>' +
+      'Posizione terminale: non c’è nessuna linea da calcolare.',
+      bestmove: null, terminal: true };
+  }
+  var lines = ((r && r.lines) || []).filter(function (l) {
+    return l && (l.cp != null || l.mate != null) && l.pv && l.pv.length;
+  });
+  if (!lines.length) {
+    return { html: '<div class="fb-title">Analisi non riuscita</div>' +
+      'Il motore non ha dato linee valutate: riprova tra un attimo.',
+      bestmove: null };
+  }
+  var engineLabel = r && r.engine === 'fallback' ? 'motore di riserva'
+    : r && r.engine === 'stockfish' ? 'Stockfish attivo' : 'motore';
+  var degraded = !!(r && (r.degraded || r.degradedRetry || r.timeout ||
+    r.cancelled)) || lines.some(function (l) { return !!l.bound; });
+  var linesHtml = lines.map(function (l, i) {
+    var pvSan = [], c = tryChess(fen);
+    try {
+      (l.pv || []).slice(0, 6).forEach(function (u) {
+        pvSan.push(sanIt(applyUci(c, u).san));
+      });
+    } catch (e) {}
+    return '<p><strong>' + (i + 1) + '. ' + esc(pvSan[0] || '') +
+      '</strong> <span class="muted">(' + esc(evalText(l.cp, l.mate)) +
+      ')</span><br><span class="small muted">' + esc(pvSan.join(' ')) +
+      '</span></p>';
+  }).join('');
+  return { html: '<div class="fb-title">Linee del ' + engineLabel +
+      '</div>' +
+      (degraded ? '<p class="small muted">Valutazione degradata ' +
+        '(timeout o linea bound): prendila come indicativa.</p>' : '') +
+      linesHtml,
+    bestmove: (r && r.bestmove) || lines[0].pv[0] || null };
+}
 function screenPosizione(view, arg) {
   var fen = arg && arg.fen;
   var chess = tryChess(fen);
-  if (!chess) { view.innerHTML = '<div class="feedback bad">Posizione non valida.</div>'; return; }
+  if (!chess) {
+    view.innerHTML = backBtn('progressi', 'Progressi') +
+      '<div class="feedback bad">Posizione non valida.</div>' +
+      '<button class="btn primary block" id="pos-exit">Vai a Progressi</button>';
+    bindBack(view);
+    $('#pos-exit', view).onclick = function () { go('progressi'); };
+    return;
+  }
   view.innerHTML = backBtn('progressi', 'Progressi') + header('Studio posizione', 'Tocca a ' + (chess.turn() === 'w' ? 'Bianco' : 'Nero') + '. Puoi muovere entrambi i colori o chiedere al motore.') +
     '<div class="board-wrap"><div id="pos-board"></div></div>' +
     '<div id="pos-msg" class="feedback" aria-live="polite" tabindex="-1"></div>' +
@@ -11977,7 +12104,7 @@ function screenPosizione(view, arg) {
     '<button class="btn" id="pos-flip">⇅ Capovolgi</button><button class="btn" id="pos-play">Gioca da qui</button></div>';
   bindBack(view);
   var ct = compToken(view);
-  var posToken = 0;
+  var posToken = 0, posAnalyzing = false;
   var board = new Board($('#pos-board', view), {
     chess: chess, orientation: chess.turn(), movableColor: null, interactive: true,
     onMove: function (from, to, promo) {
@@ -12004,20 +12131,28 @@ function screenPosizione(view, arg) {
   }
   renderPosMsg('');
   $('#pos-analyze', view).onclick = function () {
+    if (posAnalyzing) return; /* doppio tap: una sola analisi in volo */
+    var msg = $('#pos-msg', view);
+    var fenNow = chess.fen();
+    var terminal = positionAnalysisHtml(null, fenNow);
+    if (terminal.terminal) {
+      posToken++; board.setArrows([]);
+      msg.innerHTML = terminal.html;
+      return;
+    }
     if (!engineReady()) { toast('Motore non disponibile.'); return; }
-    var msg = $('#pos-msg', view); msg.innerHTML = '<span class="spin"></span> Analizzo…';
-    var fenNow = chess.fen(), token = ++posToken;
+    posAnalyzing = true;
+    msg.innerHTML = '<span class="spin"></span> Analizzo…';
+    var token = ++posToken;
     analyze(fenNow, { movetime: 1200, multipv: 3 }).then(function (r) {
+      posAnalyzing = false;
       if (!ct.alive() || token !== posToken || chess.fen() !== fenNow) return;
-      var lines = (r.lines || []).map(function (l, i) {
-        var pvSan = [], c = tryChess(fenNow);
-        try { (l.pv || []).slice(0, 6).forEach(function (u) { pvSan.push(sanIt(applyUci(c, u).san)); }); } catch (e) {}
-        var evalTxt = l.mate === 0 ? 'matto' : l.mate != null ? ('matto in ' + Math.abs(l.mate) + (l.mate > 0 ? ' per il Bianco' : ' per il Nero')) : ((l.cp >= 0 ? '+' : '−') + Math.abs(l.cp / 100).toFixed(2).replace('.', ','));
-        return '<p><strong>' + (i + 1) + '. ' + esc(pvSan[0] || '') + '</strong> <span class="muted">(' + evalTxt + ')</span><br><span class="small muted">' + esc(pvSan.join(' ')) + '</span></p>';
-      }).join('');
-      msg.innerHTML = '<div class="fb-title">Linee del motore</div>' + (lines || 'Nessuna linea disponibile.');
-      if (r.bestmove) board.setArrows([{ from: r.bestmove.slice(0, 2), to: r.bestmove.slice(2, 4) }]);
+      var out = positionAnalysisHtml(r, fenNow);
+      msg.innerHTML = out.html;
+      if (out.bestmove) board.setArrows([{ from: out.bestmove.slice(0, 2), to: out.bestmove.slice(2, 4) }]);
+      else board.setArrows([]);
     }).catch(function () {
+      posAnalyzing = false;
       if (ct.alive() && token === posToken && chess.fen() === fenNow)
         msg.textContent = 'Analisi non riuscita.';
     });

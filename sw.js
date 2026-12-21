@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+a225f40dd54c';
+var APP_VERSION = '1.0.0+95b29086295b';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -207,7 +207,13 @@ function validatePrecacheResponse(url, response, contentOnly) {
   var isHtmlCt = ct.indexOf('text/html') >= 0 ||
     ct.indexOf('application/xhtml+xml') >= 0;
   if (/index\.html$/.test(path)) {
-    return response.clone().text().then(function (body) {
+    /* Solo prefisso (audit 2026-12-21): la lettura text() del clone leggeva in
+       memoria l'intero body, un portale captive con body enorme
+       poteva far OOM il SW in install. Il marker sta nel <title>
+       (primi byte dell'index vero, ~2,6 KB); 256 KB di prefisso
+       bastano anche se l'index cresce. */
+    return readResponsePrefix(response, 262144).then(function (prefix) {
+      var body = prefix ? prefixText(prefix) : '';
       if (body.indexOf('Scacchi Coach') < 0 &&
           body.indexOf('js/app.js') < 0) {
         bad('index senza marker app (captive portal?)');
@@ -624,7 +630,11 @@ self.addEventListener('fetch', function (event) {
                l'app. Cacha solo se il body contiene il marker
                dell'app; altrimenti servi senza cachare, cosi' la
                prossima navigazione riprova la rete vera. */
-            return response.clone().text().then(function (body) {
+            /* Prefisso cappato come in validatePrecacheResponse:
+               niente body intero in memoria da un portale. */
+            return readResponsePrefix(response, 262144)
+              .then(function (prefix) {
+              var body = prefix ? prefixText(prefix) : '';
               if (body.indexOf('Scacchi Coach') < 0 &&
                   body.indexOf('js/app.js') < 0) {
                 cacheWriteDone();

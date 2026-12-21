@@ -119,20 +119,36 @@
 
     var wpLoss;
     var hasEval = true;
+    /* wpLoss attesa dai cp/mate della stessa mossa (mate convertito:
+       il cp grezzo di una linea mate puo' essere un placeholder).
+       Serve anche a smascherare una wpLoss da cache stantia. */
+    var refCp = (isNum(input.mateBest) && input.mateBest !== 0)
+      ? mateToCp(input.mateBest)
+      : (isNum(input.cpBest) ? input.cpBest
+        : (isNum(input.cpBefore) ? input.cpBefore : null));
+    var afterCp = (isNum(input.mateAfter) && input.mateAfter !== 0)
+      ? mateToCp(input.mateAfter)
+      : (isNum(input.cpAfter) ? input.cpAfter : null);
+    var cpWpLoss = (refCp === null || afterCp === null) ? null
+      : clamp(winPctFor(color, refCp) - winPctFor(color, afterCp), 0, 100);
     if (isNum(input.wpLoss)) {
       wpLoss = clamp(input.wpLoss, 0, 100);
+      /* Grossolanamente incoerente con i cp della stessa mossa
+         (>10 punti: cache di un'analisi precedente, cp aggiornati
+         e wpLoss no, o viceversa): vale il ricalcolo dai cp, o un
+         blunder vero esce 'buona' e una mossa sana 'blunder'.
+         Borderline rispettata: il chiamante puo' avere arrotondamenti
+         o un modello win% leggermente diverso. Il cap isBest sotto
+         resta sovrano in entrambi i casi. */
+      if (cpWpLoss !== null && Math.abs(wpLoss - cpWpLoss) > 10)
+        wpLoss = cpWpLoss;
+    } else if (cpWpLoss === null) {
+      // Senza valutazione non si inventa un giudizio: solo isBest
+      // (dichiarato dal motore) giustifica 'migliore'.
+      hasEval = false;
+      wpLoss = isBestMove ? 0 : null;
     } else {
-      var refCp = isNum(input.cpBest) ? input.cpBest
-        : (isNum(input.cpBefore) ? input.cpBefore : null);
-      var afterCp = isNum(input.cpAfter) ? input.cpAfter : null;
-      if (refCp === null || afterCp === null) {
-        // Senza valutazione non si inventa un giudizio: solo isBest
-        // (dichiarato dal motore) giustifica 'migliore'.
-        hasEval = false;
-        wpLoss = isBestMove ? 0 : null;
-      } else {
-        wpLoss = clamp(winPctFor(color, refCp) - winPctFor(color, afterCp), 0, 100);
-      }
+      wpLoss = cpWpLoss;
     }
     if (isBestMove && wpLoss !== null) wpLoss = Math.min(wpLoss, 1);
 
@@ -397,6 +413,31 @@
     return false;
   }
 
+  /* wpLoss effettiva di una mossa analizzata: quella dichiarata se
+     coerente coi cp/mate della stessa mossa (o se i cp mancano),
+     altrimenti quella ricalcolata da classifyMove (clsWp, gia'
+     col cap isBest). Il confronto e' wpLoss<->cp, non wpLoss<->
+     clsWp: clsWp e' cappata a 1 per la best giocata, e una wpLoss
+     dichiarata alta ma coerente coi cp non e' stantia. */
+  function effectiveWpLoss(m, color, clsWp) {
+    var refCp = (isNum(m.mateBest) && m.mateBest !== 0)
+      ? mateToCp(m.mateBest)
+      : (isNum(m.cpBest) ? m.cpBest
+        : (isNum(m.cpBefore) ? m.cpBefore : null));
+    var afterCp = (isNum(m.mateAfter) && m.mateAfter !== 0)
+      ? mateToCp(m.mateAfter)
+      : (isNum(m.cpAfter) ? m.cpAfter : null);
+    if (isNum(m.wpLoss)) {
+      var declared = clamp(m.wpLoss, 0, 100);
+      if (refCp === null || afterCp === null) return declared;
+      var cpWp = clamp(winPctFor(color, refCp) -
+        winPctFor(color, afterCp), 0, 100);
+      return Math.abs(declared - cpWp) <= 10 ? declared
+        : (isNum(clsWp) ? clsWp : cpWp);
+    }
+    return isNum(clsWp) ? clsWp : null;
+  }
+
   /* Filtri revisione: indici nell'array originale.
      filter: 'critical'|'blunder'|'errore'|'imprecisione'|'brillante'|
      'ottima'|'mateMissed'|'onlyMove'|'book'|'skipped'|'all' */
@@ -432,26 +473,40 @@
         return cls;
       }
       if (!key) key = ensureCls().key;
-      var wp = isNum(m.wpLoss) ? m.wpLoss : ensureCls().wpLoss;
+      /* wpLoss effettiva: quella di classifyMove se la wpLoss da
+         cache e' grossolanamente incoerente coi cp (stantia, v.
+         classifyMove) o manca; altrimenti quella dichiarata. */
+      var wp = effectiveWpLoss(m, m.color === 'b' ? 'b' : 'w',
+        ensureCls().wpLoss);
       /* Chiave da cache stantia (incoerente con la wpLoss): vale la
-         riclassificazione, o un blunder fantasma resta nei critici. */
-      if (staleGivenKey(key, wp) && ensureCls().key !== 'sconosciuta')
+         riclassificazione, o un blunder fantasma resta nei critici.
+         'sconosciuta' dichiarata va onorata come in gradeGame:
+         mai riclassificarla dai cp stantii. */
+      if (key !== 'sconosciuta' && staleGivenKey(key, wp) &&
+          ensureCls().key !== 'sconosciuta')
         key = ensureCls().key;
       var hit = false;
+      /* Coerenza con gradeGame: forzata/di libro/saltata/non
+         valutata non e' una scelta giudicabile, fuori da critical,
+         dai filtri per classificazione, da mateMissed e onlyMove
+         anche se cache/classificazione stantie dicono altro.
+         Restano i filtri espliciti all/book/skipped. */
+      var excluded = !!(m.forced || m.book || m.skipped || m.skip ||
+        key === 'sconosciuta');
       /* wasMateMissed: solo l'esito di classifyMove e' autoritativo.
          Il flag dichiarato dal chiamante puo' essere un falso positivo
          (matto dato ma non-best: classifyMove lo azzera, v. playedMate);
          riaggiungerlo qui lo farebbe rientrare come occasione mancata. */
       if (f === 'all') hit = true;
+      else if (f === 'book') hit = !!m.book;
+      else if (f === 'skipped') hit = !!(m.skipped || m.skip);
+      else if (excluded && f !== 'sconosciuta') hit = false;
       else if (f === 'critical')
-        hit = !m.forced && !m.book && !m.skipped &&
-          ((wp !== null && wp >= 10) || key === 'blunder' ||
-           key === 'brillante' || !!ensureCls().wasMateMissed);
+        hit = (wp !== null && wp >= 10) || key === 'blunder' ||
+           key === 'brillante' || !!ensureCls().wasMateMissed;
       else if (f === 'mateMissed')
         hit = !!ensureCls().wasMateMissed;
       else if (f === 'onlyMove') hit = !!(m.onlyMove || ensureCls().onlyMove);
-      else if (f === 'book') hit = !!m.book;
-      else if (f === 'skipped') hit = !!(m.skipped || m.skip);
       else hit = key === f;
       if (hit) out.push(idx);
     });
@@ -524,8 +579,11 @@
          Prima un blunder fantasma con wpLoss 0.2 contava in
          conteggi/critici e una brillante con wpLoss 60 sfuggiva
          al conteggio blunder (e al cap del voto). */
-      var wpForKey = isNum(m.wpLoss) ? clamp(m.wpLoss, 0, 100)
-        : (isNum(cls.wpLoss) ? cls.wpLoss : null);
+      /* wpLoss effettiva: classifyMove ha gia' scartato una wpLoss
+         grossolanamente incoerente coi cp (stantia); qui vale la
+         sua se la dichiarata la contraddice, o conteggi/critici/
+         cap del voto resterebbero sulla wpLoss vecchia. */
+      var wpForKey = effectiveWpLoss(m, color, cls.wpLoss);
       var key = givenKey === 'sconosciuta' ? 'sconosciuta'
         : (givenKey && counts.hasOwnProperty(givenKey) &&
            !(staleGivenKey(givenKey, wpForKey) &&
@@ -552,8 +610,7 @@
         if (key === 'blunder') blunders++;
       }
 
-      var wpLoss = isNum(m.wpLoss) ? clamp(m.wpLoss, 0, 100)
-        : (isNum(cls.wpLoss) ? cls.wpLoss : 0);
+      var wpLoss = wpForKey !== null ? wpForKey : 0;
       if (isBook) bookMoves++;
       if (m.skipped || m.skip) skippedMoves++;
       /* Degradata = QUALSIASI segnale di valutazione non piena,
@@ -572,7 +629,15 @@
         if (cls.wasMateMissed) missedMates++;
         if (cls.onlyMove || m.onlyMove) onlyMoves++;
       }
-      var acc = isNum(m.accuracy) ? clamp(m.accuracy, 0, 100) : accuracyForWpLoss(wpLoss);
+      /* Accuracy da cache grossolanamente incoerente con la wpLoss
+         effettiva (>15 punti dal modello Lichess: stantia come la
+         wpLoss sopra) viene ricalcolata: prima accuracy 100 con
+         wpLoss 46 dava rawGrade 10 e accuracy di partita 100%
+         nonostante i blunder contati. Borderline rispettata. */
+      var acc = isNum(m.accuracy) ? clamp(m.accuracy, 0, 100)
+        : accuracyForWpLoss(wpLoss);
+      if (Math.abs(acc - accuracyForWpLoss(wpLoss)) > 15)
+        acc = accuracyForWpLoss(wpLoss);
 
       // Peso: mosse forzate escluse, di libro e posizioni gia' decise pesano meno
       var weight = 1;
@@ -1864,7 +1929,8 @@
         seenColor[m.color] = true;
         var k = typeof m.classification === 'string' ? m.classification
           : (m.classification && m.classification.key);
-        if (!m.forced && !m.book &&
+        if (!m.forced && !m.book && !m.skipped && !m.skip &&
+            k !== 'sconosciuta' &&
             (k === 'errore' || k === 'blunder' || (isNum(m.wpLoss) && m.wpLoss > 10))) {
           errByColor[m.color]++;
         }
@@ -1880,10 +1946,13 @@
     var themeCount = {};
     var phaseErrors = { apertura: 0, mediogioco: 0, finale: 0 };
     list.forEach(function (m) {
-      if (!m || m.forced || m.book) return;
+      /* Saltata/non valutata: mai un errore da lezione, anche con
+         classificazione o wpLoss stantie (coerente con gradeGame). */
+      if (!m || m.forced || m.book || m.skipped || m.skip) return;
       if (color && m.color !== color) return;
       var key = typeof m.classification === 'string' ? m.classification
         : (m.classification && m.classification.key);
+      if (key === 'sconosciuta') return;
       var isError = key === 'errore' || key === 'blunder' ||
         (isNum(m.wpLoss) && m.wpLoss > 10);
       if (!isError) return;

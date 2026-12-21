@@ -463,8 +463,18 @@
       }
     });
     if (!seen.Result) out.push(headerLine('Result', result));
+    /* SetUp/FEN sono riservati: li genera treeToPgn da startFen qui
+       sotto. Prima un headers ostile li emetteva PRIMA di quelli veri
+       (doppio header FEN/SetUp, il primo vince in molti parser: PGN
+       esportato con posizione iniziale sbagliata). Cap anche su
+       numero/lunghezza chiavi extra: headers enormi gonfiavano
+       l'export senza limite. */
+    var extraCount = 0;
     Object.keys(headers).forEach(function (k) {
-      if (seen[k] || !/^[A-Za-z][A-Za-z0-9_]*$/.test(k)) return;
+      if (seen[k] || k === 'SetUp' || k === 'FEN' ||
+          extraCount >= 32 || k.length > 64 ||
+          !/^[A-Za-z][A-Za-z0-9_]*$/.test(k)) return;
+      extraCount++;
       out.push(headerLine(k, headers[k]));
     });
     var parts = tree.startFen.split(/\s+/);

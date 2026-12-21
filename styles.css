@@ -355,3 +355,13 @@ h1,h2,h3,p,.card,.hero,.feedback,.toast,.seg button,.btn,.chip,
    transizioni e scrollIntoView (revealStart, momenti critici) */
 h1,h2,h3,.board-wrap,#view,[role="tabpanel"]{
   scroll-margin-top:calc(76px + env(safe-area-inset-top))}
+
+/* audit 2026-12-21: forced-colors (Windows HC) appiattiva board,
+   evalbar e progressi su Canvas: case e pezzi bianchi/neri
+   indistinguibili. I colori di gioco restano quelli del tema,
+   il focus usa Highlight di sistema. */
+@media (forced-colors:active){
+  .board,.evalbar,.eval-bar,.progress,.bar-track,.theme-swatch .mini{
+    forced-color-adjust:none}
+  :focus-visible,.sq:focus-visible{outline-color:Highlight}
+}
