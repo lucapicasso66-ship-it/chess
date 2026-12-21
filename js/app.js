@@ -1001,7 +1001,10 @@ function updateEngineLabel(kind) {
     if (versionNote) status.title = 'Motore in verifica.' + versionNote;
     return;
   }
-  status.textContent = kind === 'stockfish' ? 'Stockfish attivo ✓' : 'motore di riserva';
+  /* Live region (index.html): riscrivere lo stesso testo a ogni
+     ricerca lo farebbe riannunciare; annuncia solo il cambio. */
+  var label = kind === 'stockfish' ? 'Stockfish attivo ✓' : 'motore di riserva';
+  if (status.textContent !== label) status.textContent = label;
   if (kind === 'stockfish') {
     status.title = 'Stockfish è attivo e ha calcolato l’ultima ricerca.' + versionNote;
   } else {
@@ -2125,6 +2128,7 @@ Board.prototype.render = function () {
         ' tabindex="' + (sq === this.focusSq ? '0' : '-1') +
         '" aria-pressed="' + (this.selected === sq ? 'true' : 'false') +
         '" aria-label="' + sq + ' ' + pieceLabelIt(piece) +
+        (checkSq === sq ? ', sotto scacco' : '') +
         (this.selected === sq ? ', selezionata' : '') +
         (legalMap[sq] ? (legalMap[sq].captured ? ', cattura possibile' : ', mossa legale') : '') + '">';
     }
@@ -7100,7 +7104,7 @@ function screenLive(view, arg) {
         '<div class="grid2"><button class="btn" id="live-sync">↻ Risincronizza</button>' +
         '<button class="btn primary" id="live-reconnect"' + (connected ? ' hidden' : '') + '>🔌 Riprova / Riconnetti</button></div></div>';
     root.innerHTML = codeCard +
-      '<div class="feedback live-turn' + (over ? ' warn' : chess.turn() === myColor ? ' good' : '') + '">' +
+      '<div class="feedback live-turn' + (over ? ' warn' : chess.turn() === myColor ? ' good' : '') + '" id="live-turn" tabindex="-1">' +
       '<div class="fb-title">' + turnTxt + '</div>' +
       (lastOppMoveText && !over ? '<p class="live-banner">' + esc(lastOppMoveText) + '</p>' : '') +
       (pendingMove ? '<p class="muted small">' + esc(connStatusText()) + '</p>' : '') +
@@ -7319,8 +7323,12 @@ function screenLive(view, arg) {
         focusEl = prevFocusId ? $('#' + prevFocusId, root)
           : root.querySelector('[data-sq="' + prevFocusSq + '"]');
       } catch (e) {}
-      /* Solo se esiste ancora ed e' attivo: un pulsante sparito o
-         disabilitato (es. Rivincita in attesa ack) non si forza. */
+      /* Pulsante sparito/disabilitato/nascosto nel re-render
+         (Patta appena proposta, Accetta voce, Riconnetti a
+         connessione tornata): fallback sul riquadro turno, mai
+         focus su body. Come draw() amico-link. */
+      if (!focusEl || focusEl.disabled || focusEl.hidden)
+        focusEl = $('#live-turn', root);
       if (focusEl && !focusEl.disabled) {
         try { focusEl.focus({ preventScroll: true }); }
         catch (e) { try { focusEl.focus(); } catch (e2) {} }
@@ -8806,6 +8814,10 @@ function renderGame(view, game) {
     ['btn-hint', 'btn-undo', 'btn-draw', 'btn-resign', 'btn-eval-max'].forEach(function (id) {
       var b = $('#' + id, view); if (b) b.disabled = true;
     });
+    /* Focus sul controllo appena disabilitato (Patta accettata,
+       Abbandona dalla modale): va sulla CTA di fine partita,
+       come puzzle/finale/errore. Focus altrove: non si ruba. */
+    focusCtaIfLost($('#end-analyze', view));
     var evalBoxEnd = $('#eval-line', view);
     if (evalBoxEnd) evalBoxEnd.style.display = 'none';
     board.render(); drawClocks();

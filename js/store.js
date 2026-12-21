@@ -287,6 +287,9 @@
     return Array.isArray(v) && v.length ? strSig(v.join(',')) : '';
   }
 
+  /* Memo firma PGN per record (vedi pgnSig in heavySignature). */
+  var pgnSigMemo = (typeof WeakMap === 'function') ? new WeakMap() : null;
+
   function heavySignature(state) {
     /* Oltre ai campi storici: scalari/stringhe brevi prima omessi
      * (livello, bot/Maia/Max, provenienza, FEN iniziale, accuracy,
@@ -317,7 +320,25 @@
     function resultSig(v) {
       return ['1-0', '0-1', '1/2-1/2', '*'].indexOf(v) >= 0 ? v : '*';
     }
-    function pgnSig(v) {
+    function pgnSig(rec) {
+      /* Memo esatta per oggetto (audit 2026-12-21 sera): il PGN e'
+         l'unico campo lungo della firma (cap 200 KB/record) e
+         heavySignature gira a ogni save: con molte partite da
+         import ostile (150 x 200 KB) si ri-hashavano ~30 MB a
+         ogni mossa salvata. WeakMap record->{pgn,sig}: hit solo
+         se la stringa e' identica (===), quindi una mutazione a
+         parita' di lunghezza cambia firma come prima; oggetti
+         nuovi (payload sanitizzato, hydrate) ricalcolano una
+         volta. Nessun campionamento: esattezza invariata. */
+      var v = rec && rec.pgn;
+      if (pgnSigMemo && rec && typeof rec === 'object') {
+        var hit = pgnSigMemo.get(rec);
+        if (hit && hit.pgn === v) return hit.sig;
+        var pgnM = cleanStr(v, MAX_PGN_CHARS, '');
+        var sigM = pgnM.length + ':' + strSig(pgnM);
+        pgnSigMemo.set(rec, { pgn: v, sig: sigM });
+        return sigM;
+      }
       var pgn = cleanStr(v, MAX_PGN_CHARS, '');
       return pgn.length + ':' + strSig(pgn);
     }
@@ -351,7 +372,7 @@
           ? cleanStr(g.opening.name, 120, '').replace(/[<>]/g, '') : '');
       parts.push('g' + cleanId(g.id) + ':' + moves.length +
         ':' + listSig(moves) +
-        ':' + pgnSig(g.pgn) +
+        ':' + pgnSig(g) +
         ':' + resultSig(g.result) +
         ':' + (isPlainObject(g.analysisCache) &&
           Array.isArray(g.analysisCache.moves) &&
@@ -398,7 +419,7 @@
       if (!st) return;
       var year = (typeof st.year === 'number' && isFinite(st.year))
         ? String(Math.round(st.year)) : cleanTitle(st.year, 20);
-      parts.push('s' + cleanId(st.id) + ':' + pgnSig(st.pgn) +
+      parts.push('s' + cleanId(st.id) + ':' + pgnSig(st) +
         ':' + movesSig(st.movesUci) +
         ':' + strSig(cleanTitle(st.title, 200) || 'Studio senza titolo') +
         ':' + strSig(cleanTitle(st.white, 120)) +
@@ -681,6 +702,22 @@
    * Stesso trattamento hash: id stabile, distinto e innocuo. */
   function cleanId(v) {
     if (typeof v !== 'string') return '';
+    /* Scan cappato (audit 2026-12-21 sera): un id ostile da decine
+       di MB (entro il cap import 32 MB) costava regex+hash su tutta
+       la stringa a preview E commit (~1,3 s desktop same-realm per
+       30 MB, di piu' sul telefono) per tenere 64 char. Oltre 1024
+       char si pulisce solo la testa e si hasha un campione
+       testa+lunghezza+coda: id legittimi (<<1024) invariati bit a
+       bit; due id enormi che differiscono solo nel mezzo, a parita'
+       di testa/coda/lunghezza, collidono in dedup (solo record
+       propri da backup abnorme, mai id veri). */
+    if (v.length > 1024) {
+      var bigSuffix = hashSuffix(v.slice(0, 512) + '#' + v.length +
+        '#' + v.slice(-512));
+      var head = v.slice(0, 512).replace(/[^a-zA-Z0-9_-]/g, '');
+      return (head || 'id').slice(0, 64 - bigSuffix.length - 1) +
+        '-' + bigSuffix;
+    }
     var clean = v.replace(/[^a-zA-Z0-9_-]/g, '');
     if (clean === '__proto__' || clean === 'constructor' ||
         clean === 'prototype') {
@@ -735,10 +772,11 @@
 
   function cleanFen(v) {
     if (!(typeof v === 'string' && v.length <= 200 && FEN_RE.test(v.trim()))) return null;
-    var fen = v.trim(), rows = fen.split(' ')[0].split('/');
+    var fen = v.trim(), fields = fen.split(' '), rows = fields[0].split('/');
     var wk = 0, bk = 0, wp = 0, bp = 0, wkPos = null, bkPos = null;
+    var board = [];
     for (var i = 0; i < 8; i++) {
-      var sum = 0;
+      var sum = 0, row = [null, null, null, null, null, null, null, null];
       for (var j = 0; j < rows[i].length; j++) {
         var ch = rows[i][j];
         if (ch >= '1' && ch <= '8') sum += ch.charCodeAt(0) - 48;
@@ -747,11 +785,13 @@
           if (ch === 'k') { bk++; bkPos = [i, sum]; }
           if (ch === 'P') wp++;
           if (ch === 'p') bp++;
+          if (sum < 8) row[sum] = ch;
           sum++;
           if ((ch === 'p' || ch === 'P') && (i === 0 || i === 7)) return null;
         }
       }
       if (sum !== 8) return null;
+      board.push(row);
     }
     if (wk !== 1 || bk !== 1) return null;
     /* Posizioni impossibili che chess.js rifiuterebbe o gestirebbe
@@ -760,6 +800,74 @@
     if (Math.abs(wkPos[0] - bkPos[0]) <= 1 &&
         Math.abs(wkPos[1] - bkPos[1]) <= 1) return null;
     if (wp > 8 || bp > 8) return null;
+    /* Audit 2026-12-21 sera: altre tre impossibilita' che chess.js
+       NON rifiuta ma esegue male (verificato sul vendor):
+       - re del NON-movente sotto scacco: la mossa precedente era
+         illegale e chess.js genera la cattura del re (Rxe8,
+         dxe8=Q): puzzle/partita ripresa da backup ostile finivano
+         senza re. In una posizione legale puo' essere sotto scacco
+         solo chi deve muovere.
+       - diritto di arrocco senza re/torre in casa: chess.js genera
+         O-O teletrasportando il re (d1->g1).
+       - casa en-passant incoerente (pedone assente, lato sbagliato,
+         casa/origine occupate): chess.js inventa il pedone da
+         catturare o lancia "illegal en-passant square" a valle.
+       FEN legali (partite, puzzle Lichess, studi) le superano
+       tutte: arrocco implica re/torre in casa, l'en-passant segue
+       sempre una doppia spinta reale. */
+    var turn = fields[1], castle = fields[2], ep = fields[3];
+    if (castle.indexOf('K') >= 0 &&
+        !(board[7][4] === 'K' && board[7][7] === 'R')) return null;
+    if (castle.indexOf('Q') >= 0 &&
+        !(board[7][4] === 'K' && board[7][0] === 'R')) return null;
+    if (castle.indexOf('k') >= 0 &&
+        !(board[0][4] === 'k' && board[0][7] === 'r')) return null;
+    if (castle.indexOf('q') >= 0 &&
+        !(board[0][4] === 'k' && board[0][0] === 'r')) return null;
+    if (ep !== '-') {
+      var epFile = ep.charCodeAt(0) - 97;
+      if (ep.charAt(1) === '6') {
+        if (turn !== 'w' || board[3][epFile] !== 'p' ||
+            board[2][epFile] || board[1][epFile]) return null;
+      } else {
+        if (turn !== 'b' || board[4][epFile] !== 'P' ||
+            board[5][epFile] || board[6][epFile]) return null;
+      }
+    }
+    var kingPos = turn === 'w' ? bkPos : wkPos;
+    var whiteAttacks = turn === 'w';
+    function isAttacker(ch, kinds) {
+      if (!ch) return false;
+      var isWhite = ch >= 'A' && ch <= 'Z';
+      return isWhite === whiteAttacks &&
+        kinds.indexOf(ch.toLowerCase()) >= 0;
+    }
+    var kr = kingPos[0], kc = kingPos[1], dr, dc, r, c;
+    /* Pedoni: il bianco attacca verso riga decrescente. */
+    var pawnRow = whiteAttacks ? kr + 1 : kr - 1;
+    if (pawnRow >= 0 && pawnRow < 8) {
+      if (kc > 0 && isAttacker(board[pawnRow][kc - 1], 'p')) return null;
+      if (kc < 7 && isAttacker(board[pawnRow][kc + 1], 'p')) return null;
+    }
+    var knightJumps = [[-2, -1], [-2, 1], [-1, -2], [-1, 2],
+      [1, -2], [1, 2], [2, -1], [2, 1]];
+    for (var ki = 0; ki < knightJumps.length; ki++) {
+      r = kr + knightJumps[ki][0]; c = kc + knightJumps[ki][1];
+      if (r >= 0 && r < 8 && c >= 0 && c < 8 &&
+          isAttacker(board[r][c], 'n')) return null;
+    }
+    var dirs = [[-1, 0, 'rq'], [1, 0, 'rq'], [0, -1, 'rq'], [0, 1, 'rq'],
+      [-1, -1, 'bq'], [-1, 1, 'bq'], [1, -1, 'bq'], [1, 1, 'bq']];
+    for (var di = 0; di < dirs.length; di++) {
+      dr = dirs[di][0]; dc = dirs[di][1]; r = kr + dr; c = kc + dc;
+      while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+        if (board[r][c]) {
+          if (isAttacker(board[r][c], dirs[di][2])) return null;
+          break;
+        }
+        r += dr; c += dc;
+      }
+    }
     return fen;
   }
 
@@ -885,14 +993,16 @@
   var LEGACY_BOARD_THEMES = { legno: 'marrone', contrasto: 'grigio' };
 
   function cleanBoardTheme(v) {
-    if (typeof v !== 'string') return null;
+    /* Guard lunghezza: trim/toLowerCase su stringa ostile da MB
+       copiava tutto per una whitelist di parole da <=7 char. */
+    if (typeof v !== 'string' || v.length > 32) return null;
     var s = v.trim().toLowerCase();
     if (LEGACY_BOARD_THEMES[s]) s = LEGACY_BOARD_THEMES[s];
     return BOARD_THEMES.indexOf(s) >= 0 ? s : null;
   }
 
   function cleanPieceTheme(v) {
-    if (typeof v !== 'string') return null;
+    if (typeof v !== 'string' || v.length > 32) return null;
     var s = v.trim().toLowerCase();
     return PIECE_THEMES.indexOf(s) >= 0 ? s : null;
   }

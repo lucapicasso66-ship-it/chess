@@ -41,6 +41,17 @@
     return (mate > 0 ? 1 : -1) * (1500 - a * 10);
   }
 
+  /* Eval effettiva (Bianco) da mate+cp: il mate e' autoritativo, il
+     cp grezzo di una linea mate puo' essere un placeholder (0/null
+     da cache o da un caller che non converte). mate===0 ambiguo:
+     vale il cp. Usata ovunque serva un cp da mateBest/mateAfter:
+     prima solo classifyMove/effectiveWpLoss la rispettavano, e
+     ACPL/altGap/explain leggevano il placeholder. */
+  function evalCpWhite(mate, cp) {
+    if (isNum(mate) && mate !== 0) return mateToCp(mate);
+    return isNum(cp) ? cp : null;
+  }
+
   // cp dal punto di vista del Bianco -> cp dal punto di vista di `color`
   function cpFor(color, cpWhite) {
     if (!isNum(cpWhite)) return null;
@@ -122,13 +133,9 @@
     /* wpLoss attesa dai cp/mate della stessa mossa (mate convertito:
        il cp grezzo di una linea mate puo' essere un placeholder).
        Serve anche a smascherare una wpLoss da cache stantia. */
-    var refCp = (isNum(input.mateBest) && input.mateBest !== 0)
-      ? mateToCp(input.mateBest)
-      : (isNum(input.cpBest) ? input.cpBest
-        : (isNum(input.cpBefore) ? input.cpBefore : null));
-    var afterCp = (isNum(input.mateAfter) && input.mateAfter !== 0)
-      ? mateToCp(input.mateAfter)
-      : (isNum(input.cpAfter) ? input.cpAfter : null);
+    var refCp = evalCpWhite(input.mateBest, input.cpBest);
+    if (refCp === null && isNum(input.cpBefore)) refCp = input.cpBefore;
+    var afterCp = evalCpWhite(input.mateAfter, input.cpAfter);
     var cpWpLoss = (refCp === null || afterCp === null) ? null
       : clamp(winPctFor(color, refCp) - winPctFor(color, afterCp), 0, 100);
     if (isNum(input.wpLoss)) {
@@ -160,16 +167,17 @@
       var altCp = isNum(input.secondBestCp) ? input.secondBestCp
         : (isNum(input.cpSecond) ? input.cpSecond
         : (isNum(input.altCp) ? input.altCp : null));
-      var bestCp = isNum(input.cpBest) ? input.cpBest
-        : (isNum(input.cpBefore) ? input.cpBefore : null);
+      var bestCp = evalCpWhite(input.mateBest, input.cpBest);
+      if (bestCp === null && isNum(input.cpBefore)) bestCp = input.cpBefore;
       if (altCp !== null && bestCp !== null) {
         altGap = clamp(winPctFor(color, bestCp) - winPctFor(color, altCp), 0, 100);
       }
     }
 
     // Probabilita' di vittoria della migliore / dell'alternativa (se note)
-    var bestCpKnown = isNum(input.cpBest) ? input.cpBest
-      : (isNum(input.cpBefore) ? input.cpBefore : null);
+    var bestCpKnown = evalCpWhite(input.mateBest, input.cpBest);
+    if (bestCpKnown === null && isNum(input.cpBefore))
+      bestCpKnown = input.cpBefore;
     var wpBest = bestCpKnown !== null ? winPctFor(color, bestCpKnown) : null;
     var wpAlt = (wpBest !== null && altGap !== null) ? wpBest - altGap : null;
     // "Gia' vinta" si giudica dalle ALTERNATIVE, non dalla valutazione
@@ -420,13 +428,9 @@
      clsWp: clsWp e' cappata a 1 per la best giocata, e una wpLoss
      dichiarata alta ma coerente coi cp non e' stantia. */
   function effectiveWpLoss(m, color, clsWp) {
-    var refCp = (isNum(m.mateBest) && m.mateBest !== 0)
-      ? mateToCp(m.mateBest)
-      : (isNum(m.cpBest) ? m.cpBest
-        : (isNum(m.cpBefore) ? m.cpBefore : null));
-    var afterCp = (isNum(m.mateAfter) && m.mateAfter !== 0)
-      ? mateToCp(m.mateAfter)
-      : (isNum(m.cpAfter) ? m.cpAfter : null);
+    var refCp = evalCpWhite(m.mateBest, m.cpBest);
+    if (refCp === null && isNum(m.cpBefore)) refCp = m.cpBefore;
+    var afterCp = evalCpWhite(m.mateAfter, m.cpAfter);
     if (isNum(m.wpLoss)) {
       var declared = clamp(m.wpLoss, 0, 100);
       if (refCp === null || afterCp === null) return declared;
@@ -645,7 +649,9 @@
       if (isForced) { weight = 0; isSig = false; }
       else if (m.book) { weight = 0.1; isSig = false; }
       if (key === 'sconosciuta') { weight = 0; isSig = false; }
-      var wpBefore = winPctFor(color, isNum(m.cpBest) ? m.cpBest : m.cpBefore);
+      var refCpW = evalCpWhite(m.mateBest, m.cpBest);
+      if (refCpW === null && isNum(m.cpBefore)) refCpW = m.cpBefore;
+      var wpBefore = winPctFor(color, refCpW);
       if (wpBefore !== null && (wpBefore > 92 || wpBefore < 8)) weight = Math.min(weight, 0.4);
       if (isSig) {
         significant++;
@@ -655,8 +661,10 @@
       wSum += weight; accSum += acc * weight;
 
       // Centipawn loss (cap +-1000), dal punto di vista di chi muove
-      var ref = cpFor(color, isNum(m.cpBest) ? m.cpBest : m.cpBefore);
-      var aft = cpFor(color, m.cpAfter);
+      /* ACPL dai mate se presenti: col cp placeholder di una linea
+         mate (0) un matto mancato/subito dava ACPL 0. */
+      var ref = cpFor(color, refCpW);
+      var aft = cpFor(color, evalCpWhite(m.mateAfter, m.cpAfter));
       if (!isForced && !isBook && key !== 'sconosciuta' &&
           ref !== null && aft !== null) {
         var cpl = clamp(clamp(ref, -1000, 1000) - clamp(aft, -1000, 1000), 0, 1000);
@@ -1440,12 +1448,16 @@
     var sanPlayed = normalizeSanInput(input.sanPlayed);
     var sanBest = normalizeSanInput(input.sanBest);
 
-    var wpLoss = null;
-    if (isNum(input.cpBest) && isNum(input.cpAfter)) {
-      wpLoss = clamp(winPctFor(color, input.cpBest) - winPctFor(color, input.cpAfter), 0, 100);
-    } else if (isNum(input.cpBefore) && isNum(input.cpAfter)) {
-      wpLoss = clamp(winPctFor(color, input.cpBefore) - winPctFor(color, input.cpAfter), 0, 100);
-    }
+    /* wpLoss dai mate se presenti (cp placeholder di linea mate):
+       senza, un matto in 3 mancato con cpBest 0/cpAfter +300 dava
+       wpLoss 0 e la spiegazione usciva 'Centro'/'Mossa giocabile'
+       invece di 'Matto mancato'. */
+    var refCpE = evalCpWhite(input.mateBest, input.cpBest);
+    if (refCpE === null && isNum(input.cpBefore)) refCpE = input.cpBefore;
+    var afterCpE = evalCpWhite(input.mateAfter, input.cpAfter);
+    var wpLoss = (refCpE !== null && afterCpE !== null)
+      ? clamp(winPctFor(color, refCpE) - winPctFor(color, afterCpE), 0, 100)
+      : null;
 
     var playedRes = playedUci ? applyUci(fen, playedUci) : null;
     var bestRes = bestUci ? applyUci(fen, bestUci) : null;
@@ -1837,8 +1849,8 @@
         ' e\' piccola: entrambe le mosse sono giocabili, il motore preferisce ' +
         (sanBest || 'l\'alternativa') + ' per ragioni posizionali.');
     }
-    var cpDiff = (isNum(input.cpBest) && isNum(input.cpAfter))
-      ? Math.abs(cpFor(color, input.cpBest) - cpFor(color, input.cpAfter)) : null;
+    var cpDiff = (refCpE !== null && afterCpE !== null)
+      ? Math.abs(cpFor(color, refCpE) - cpFor(color, afterCpE)) : null;
     var pvBestSan = pvToSan(fen, input.pvBest, 6).join(' ');
     return result('generico', 'Mossa imprecisa',
       prefix + 'Il motore preferisce ' + (sanBest || 'un\'altra mossa') +
@@ -1908,6 +1920,32 @@
       action: 'Riprova i momenti critici senza guardare la soluzione.' }
   };
 
+  /* Errore da lezione con gli stessi dati effettivi di
+     gradeGame/filterCritical: classificazione/wpLoss da cache
+     grossolanamente incoerenti coi cp (stantie) non creano un tema
+     dominante in una partita pulita (prima lessons leggeva
+     classification/wpLoss grezzi: blunder fantasma -> lezione
+     forchette con counts.blunder=0). Senza cp, wpLoss dichiarata
+     resta l'unico dato e vale. */
+  function lessonErrorInfo(m) {
+    var given = typeof m.classification === 'string' ? m.classification
+      : (m.classification && m.classification.key) || null;
+    if (given === 'sconosciuta') return null;
+    var cls = classifyMove({
+      color: m.color, cpBefore: m.cpBefore, cpBest: m.cpBest,
+      cpAfter: m.cpAfter, wpLoss: m.wpLoss,
+      uci: m.uci || m.playedUci, bestUci: m.bestUci,
+      fenBefore: m.fenBefore, mateBest: m.mateBest,
+      mateAfter: m.mateAfter, forced: m.forced, book: m.book
+    });
+    var wp = effectiveWpLoss(m, m.color === 'b' ? 'b' : 'w', cls.wpLoss);
+    var key = (given && !(staleGivenKey(given, wp) &&
+      cls.key !== 'sconosciuta')) ? given : cls.key;
+    return { key: key, wp: wp,
+      isError: key === 'errore' || key === 'blunder' ||
+        (wp !== null && wp > 10) };
+  }
+
   function lessonsFromGame(graded, moveAnalyses, playerColor) {
     graded = graded || {};
     var list = Array.isArray(moveAnalyses) ? moveAnalyses : [];
@@ -1927,12 +1965,9 @@
       list.forEach(function (m) {
         if (!m || (m.color !== 'w' && m.color !== 'b')) return;
         seenColor[m.color] = true;
-        var k = typeof m.classification === 'string' ? m.classification
-          : (m.classification && m.classification.key);
-        if (!m.forced && !m.book && !m.skipped && !m.skip &&
-            k !== 'sconosciuta' &&
-            (k === 'errore' || k === 'blunder' || (isNum(m.wpLoss) && m.wpLoss > 10))) {
-          errByColor[m.color]++;
+        if (!m.forced && !m.book && !m.skipped && !m.skip) {
+          var info = lessonErrorInfo(m);
+          if (info && info.isError) errByColor[m.color]++;
         }
       });
       if (seenColor.w || seenColor.b) {
@@ -1950,12 +1985,8 @@
          classificazione o wpLoss stantie (coerente con gradeGame). */
       if (!m || m.forced || m.book || m.skipped || m.skip) return;
       if (color && m.color !== color) return;
-      var key = typeof m.classification === 'string' ? m.classification
-        : (m.classification && m.classification.key);
-      if (key === 'sconosciuta') return;
-      var isError = key === 'errore' || key === 'blunder' ||
-        (isNum(m.wpLoss) && m.wpLoss > 10);
-      if (!isError) return;
+      var info = lessonErrorInfo(m);
+      if (!info || !info.isError) return;
       var theme = m.theme || (m.explanation && m.explanation.theme) || null;
       if (theme && THEME_LESSON[theme]) themeCount[theme] = (themeCount[theme] || 0) + 1;
       var ph = m.phase && phaseErrors.hasOwnProperty(m.phase) ? m.phase : null;
