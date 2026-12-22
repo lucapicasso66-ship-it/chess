@@ -3,6 +3,7 @@
   --accent:#7fb069; --accent2:#a3c585; --on-accent:#10200f; --danger:#e07a5f; --warn:#e9c46a; --good:#8fce6e;
   --border:#2e3b33; --shadow:0 10px 30px rgba(0,0,0,.35); --radius:16px;
   --sq-light:#eeeed2; --sq-dark:#769656; --sq-last:rgba(246,246,105,.55); --sq-sel:rgba(20,85,30,.45);
+  --coord-on-light:#576f40; --coord-on-dark:#1c2415;
 }
 html[data-theme="light"]{
   --bg:#f3f1e7; --bg2:#ebe7d8; --card:#fffdf4; --card2:#f6f2e2; --text:#1d2620; --muted:#5d6b60;
@@ -98,10 +99,10 @@ input[type="range"]{width:100%;accent-color:var(--accent);height:44px}
 .board-shell{display:flex;gap:8px;align-items:stretch}
 .board{position:relative;flex:1;min-width:0;aspect-ratio:1/1;border-radius:10px;overflow:hidden;box-shadow:var(--shadow);
   container-type:inline-size;touch-action:none;user-select:none;-webkit-user-select:none;background:var(--sq-dark)}
-.board.theme-verde{--sq-light:#eeeed2;--sq-dark:#769656}
-.board.theme-legno{--sq-light:#f0d9b5;--sq-dark:#b58863}
-.board.theme-blu{--sq-light:#dee3e6;--sq-dark:#6f8fae}
-.board.theme-contrasto{--sq-light:#ffffff;--sq-dark:#3a3a3a}
+.board.theme-verde{--sq-light:#eeeed2;--sq-dark:#769656;--coord-on-light:#576f40;--coord-on-dark:#1c2415}
+.board.theme-legno{--sq-light:#f0d9b5;--sq-dark:#b58863;--coord-on-light:#765840;--coord-on-dark:#31251b}
+.board.theme-blu{--sq-light:#dee3e6;--sq-dark:#6f8fae;--coord-on-light:#4e647a;--coord-on-dark:#1b222a}
+.board.theme-contrasto{--sq-light:#ffffff;--sq-dark:#3a3a3a;--coord-on-light:#3a3a3a;--coord-on-dark:#ffffff}
 .squares{position:absolute;inset:0;display:grid;grid-template-columns:repeat(8,minmax(0,1fr));grid-template-rows:repeat(8,minmax(0,1fr))}
 .sq{position:relative;display:flex;align-items:center;justify-content:center;min-width:0;min-height:0;overflow:hidden;padding:0;border:0}
 .sq.light{background:var(--sq-light)} .sq.dark{background:var(--sq-dark)}
@@ -121,7 +122,10 @@ input[type="range"]{width:100%;accent-color:var(--accent);height:44px}
 .board.theme-contrasto .sq.dark .ring,.board.theme-notte .sq.dark .ring{border-color:rgba(255,255,255,.68)}
 .coord{position:absolute;font-size:3.1cqw;font-weight:700;z-index:4;pointer-events:none;line-height:1}
 .coord.file{right:4%;bottom:3%} .coord.rank{left:4%;top:3%}
-.sq.light .coord{color:var(--sq-dark)} .sq.dark .coord{color:var(--sq-light)}
+/* Coordinate AA (>=4,5:1) in ogni tema: prima erano il colore
+   della casa opposta (2,3-3,5:1 in 6 temi). Case invariate; sulle
+   case scure medie il bianco non basta, serve testo scuro tinto. */
+.sq.light .coord{color:var(--coord-on-light,var(--sq-dark))} .sq.dark .coord{color:var(--coord-on-dark,var(--sq-light))}
 .piece{position:relative;z-index:2;font-size:11.2cqw;line-height:1;pointer-events:none;
   font-family:"Segoe UI Symbol","Noto Sans Symbols 2","DejaVu Sans",sans-serif}
 .piece.w{color:#fafafa;text-shadow:0 1px 2px #000,0 0 3px #000,-1px 0 1px #333,1px 0 1px #333}
@@ -226,10 +230,10 @@ details.card summary{cursor:pointer;font-weight:750;min-height:44px;display:flex
 .seg button.on{background:var(--accent);color:var(--on-accent);font-weight:800}
 .pv-line{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9rem;word-break:break-word}
 /* temi scacchiera e pezzi */
-.board.theme-marrone{--sq-light:#f0d9b5;--sq-dark:#946f51}
-.board.theme-grigio{--sq-light:#e8e8e8;--sq-dark:#8a8f98}
-.board.theme-viola{--sq-light:#e6def2;--sq-dark:#7d6ba8}
-.board.theme-notte{--sq-light:#9db4c8;--sq-dark:#2e4055}
+.board.theme-marrone{--sq-light:#f0d9b5;--sq-dark:#946f51;--coord-on-light:#755840;--coord-on-dark:#ffffff}
+.board.theme-grigio{--sq-light:#e8e8e8;--sq-dark:#8a8f98;--coord-on-light:#62666c;--coord-on-dark:#242528}
+.board.theme-viola{--sq-light:#e6def2;--sq-dark:#7d6ba8;--coord-on-light:#68598b;--coord-on-dark:#ffffff}
+.board.theme-notte{--sq-light:#9db4c8;--sq-dark:#2e4055;--coord-on-light:#2e4055;--coord-on-dark:#9db4c8}
 .board.pieces-contorno .piece.w{color:#fff;text-shadow:0 1px 2px #000,0 0 4px #000}
 .board.pieces-contorno .piece.b{color:#222;text-shadow:0 1px 2px rgba(255,255,255,.8),0 0 4px rgba(255,255,255,.6)}
 .board.pieces-pieno .piece{font-weight:900}

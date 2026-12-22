@@ -28,7 +28,7 @@
  */
 'use strict';
 
-var APP_VERSION = '1.0.0+573c43de2f1f';
+var APP_VERSION = '1.0.0+55a4c2028ebb';
 var CACHE_PREFIX = 'scacchi-coach-';
 var CACHE = CACHE_PREFIX + 'v' + APP_VERSION;
 
@@ -451,6 +451,20 @@ self.addEventListener('install', function (event) {
           }).catch(function () { return null; });
         });
       });
+    }).catch(function (err) {
+      /* Install fallito (asset mandatory invalido/irraggiungibile):
+         la cache parziale di QUESTA versione non deve restare a
+         fare da generazione fantasma se esiste gia' un'altra cache
+         scacchi-coach-* (la vecchia generazione attiva). Al primo
+         install invece si tiene: i put riusciti sono validati e un
+         retry li sovrascrive asset per asset. L'errore originale
+         viene sempre rilanciato: l'install deve fallire davvero. */
+      return caches.keys().then(function (keys) {
+        var hasOther = keys.some(function (key) {
+          return key !== CACHE && key.indexOf(CACHE_PREFIX) === 0;
+        });
+        return hasOther ? caches.delete(CACHE) : null;
+      }).then(function () { throw err; }, function () { throw err; });
     })
   );
 });

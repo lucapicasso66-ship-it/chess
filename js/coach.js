@@ -195,8 +195,11 @@
        dichiara, vale anche senza gap. lines[] top-N accettate. */
     if (altGap === null && Array.isArray(input.lines) && input.lines.length > 1) {
       var l0 = input.lines[0] || {}, l1 = input.lines[1] || {};
-      var c0 = isNum(l0.cp) ? l0.cp : (isNum(l0.mate) ? mateToCp(l0.mate) : null);
-      var c1 = isNum(l1.cp) ? l1.cp : (isNum(l1.mate) ? mateToCp(l1.mate) : null);
+      /* mate autoritativo anche nelle lines: il cp di una linea mate
+         puo' essere un placeholder (0), e usarlo azzerava altGap
+         (matto in 1 vs seconda +300 usciva gap 0, niente onlyMove). */
+      var c0 = evalCpWhite(l0.mate, l0.cp);
+      var c1 = evalCpWhite(l1.mate, l1.cp);
       if (c0 !== null && c1 !== null)
         altGap = clamp(winPctFor(color, c0) - winPctFor(color, c1), 0, 100);
     }
@@ -421,6 +424,53 @@
     return false;
   }
 
+  /* Brillante/ottima incoerenti coi dati della stessa mossa =
+     stantie (cache di un'analisi precedente): la giocata non e' la
+     best dichiarata, oppure (brillante) il sacrificio verificabile
+     e' <200cp, oppure (ottima) la seconda migliore vale quanto la
+     best (secondBestCp === cpBest: nessun gap, niente ottima).
+     Senza evidenza contraria (bestUci/sacrificio/seconda assenti)
+     la classificazione data resta: il chiamante puo' avere dati
+     che qui non arrivano. Sacrificio verificato con la stessa
+     contabilita' di classifyMove: max(dichiarato, da FEN+mossa),
+     ma su matto dato vale solo la scacchiera (dichiarato non
+     basta, v. Dxh7# difeso). */
+  function staleBrillanteOttima(key, m) {
+    if (key !== 'brillante' && key !== 'ottima') return false;
+    var played = m.uci || m.playedUci;
+    if (m.bestUci && played && m.bestUci !== played) return true;
+    if (key === 'ottima') {
+      var bestCpO = evalCpWhite(m.mateBest, m.cpBest);
+      return bestCpO !== null && isNum(m.secondBestCp) &&
+        m.secondBestCp === bestCpO;
+    }
+    var declared = isNum(m.sacrificedValue) ? m.sacrificedValue : null;
+    var boardSac = null, boardMate = false;
+    if (m.fenBefore && played) {
+      var sacRes = applyUci(m.fenBefore, played);
+      if (sacRes) {
+        boardSac = sacrificedValueOf(m.fenBefore, played);
+        boardMate = sacRes.chess.isCheckmate();
+      }
+    }
+    if (boardMate) return boardSac < 200;
+    if (declared === null && boardSac === null) return false;
+    return Math.max(declared || 0, boardSac || 0) < 200;
+  }
+
+  /* Declassamento brillante/ottima stantia: vale la
+     riclassificazione dai dati (cls.key); se anche cls dice la
+     stessa cosa (es. onlyMove dichiarato ma seconda = best, o
+     brillante derivata con best diversa) si scende a migliore
+     (giocata = best) o buona (best diversa/ignota). */
+  function demoteBrillanteOttima(key, m, cls) {
+    if (cls && cls.key && cls.key !== key && cls.key !== 'sconosciuta')
+      return cls.key;
+    var played = m.uci || m.playedUci;
+    return (m.bestUci && played && m.bestUci === played)
+      ? 'migliore' : 'buona';
+  }
+
   /* wpLoss effettiva di una mossa analizzata: quella dichiarata se
      coerente coi cp/mate della stessa mossa (o se i cp mancano),
      altrimenti quella ricalcolata da classifyMove (clsWp, gia'
@@ -489,6 +539,12 @@
       if (key !== 'sconosciuta' && staleGivenKey(key, wp) &&
           ensureCls().key !== 'sconosciuta')
         key = ensureCls().key;
+      /* Brillante/ottima stantie (best diversa dalla giocata,
+         sacrificio verificato <200, seconda = best): fuori dai
+         filtri brillante/ottima/critical, vale la riclassificazione.
+         Coerente con gradeGame. */
+      if (staleBrillanteOttima(key, m))
+        key = demoteBrillanteOttima(key, m, ensureCls());
       var hit = false;
       /* Coerenza con gradeGame: forzata/di libro/saltata/non
          valutata non e' una scelta giudicabile, fuori da critical,
@@ -607,6 +663,12 @@
       var playedUciG = m.uci || m.playedUci;
       var bestDiffG = !!(m.bestUci && playedUciG && m.bestUci !== playedUciG);
       if (key === 'migliore' && bestDiffG) key = 'buona';
+      /* Brillante/ottima da cache incoerenti coi dati (best diversa
+         dalla giocata, sacrificio verificato <200, seconda = best):
+         declassa alla riclassificazione, o i conteggi brillanti/
+         ottime restano fantasma. Coerente con filterCritical. */
+      if (staleBrillanteOttima(key, m))
+        key = demoteBrillanteOttima(key, m, cls);
       if ((isForced || isBook) && (key === 'brillante' || key === 'ottima'))
         key = bestDiffG ? 'buona' : 'migliore';
       if (!isForced && !isBook && counts.hasOwnProperty(key)) {
@@ -792,10 +854,13 @@
   // SAN in input: se e' italiana (D/T/A/C, o R=Re) resta com'e'; se e'
   // inglese (K/Q/B/N, promozioni =Q ecc.) viene convertita. La R da
   // sola e' ambigua (Re italiano / Rook inglese): senza UCI si assume
-  // italiana, con UCI decide la mossa vera (vedi explainMove).
+  // italiana (contesto dell'app), con UCI decide la mossa vera
+  // (vedi explainMove, che ricalcola la SAN dalla scacchiera).
+  // In promozione la R resta inglese (Torre): =R -> =T via sanIt,
+  // percio' /=[DTAC]/ non include R.
   function normalizeSanInput(san) {
     if (typeof san !== 'string' || !san) return '';
-    if (/^[DTAC]/.test(san) || /=DTAC/.test(san)) return san;
+    if (/^[DTACR]/.test(san) || /=[DTAC]/.test(san)) return san;
     return sanIt(san);
   }
 
@@ -1458,6 +1523,20 @@
     var wpLoss = (refCpE !== null && afterCpE !== null)
       ? clamp(winPctFor(color, refCpE) - winPctFor(color, afterCpE), 0, 100)
       : null;
+    /* Gate titoli "mancata"/posizionali sulla best e "Perdita di
+       materiale": se la giocata vale quanto la best (wpLoss nota
+       <5) non si dichiara mancata una forchetta/inchiodatura ne'
+       un'idea posizionale, ne' persa la partita in materiale: e'
+       una mossa giocabile equivalente (es. Txa8+ che vince la donna
+       come Cc7+ forchetta, cp 900/900). La wpLoss del gate e' nota
+       solo da cpBest/mateBest+cpAfter/mateAfter, o dichiarata dal
+       chiamante: il solo cpBefore (fallback di wpLoss sopra) non
+       basta a sopprimere la tattica, puo' essere un placeholder di
+       cache mentre la tattica e' vera. */
+    var gateWpLoss = (evalCpWhite(input.mateBest, input.cpBest) !== null &&
+        afterCpE !== null) ? wpLoss
+      : (isNum(input.wpLoss) ? clamp(input.wpLoss, 0, 100) : null);
+    var missedGate = playedIsBest || gateWpLoss === null || gateWpLoss >= 5;
 
     var playedRes = playedUci ? applyUci(fen, playedUci) : null;
     var bestRes = bestUci ? applyUci(fen, bestUci) : null;
@@ -1539,7 +1618,10 @@
         prefix + (playedIsBest ? 'e\' matto' : 'Matto') +
         ': il re avversario non ha case di fuga ne\' difese.');
     }
-    if (mateBestAgainst && input.mateAfter === null && !playedEndedOk) {
+    /* mateAfter assente (undefined) vale come null: nessun matto
+       forzato riportato dopo la giocata = evitato. Con ===null i
+       caller che omettono il campo perdevano il ramo. */
+    if (mateBestAgainst && input.mateAfter == null && !playedEndedOk) {
       return result('matto', 'Matto evitato',
         prefix + 'La posizione minacciava un matto forzato, ma dopo la tua ' +
         'mossa il matto non e\' piu\' forzato: lo hai evitato' +
@@ -1596,7 +1678,9 @@
       }
     }
 
-    /* 3. Forchetta / inchiodatura create dalla mossa migliore */
+    /* 3. Forchetta / inchiodatura create dalla mossa migliore.
+       Gate wpLoss (missedGate): con giocata equivalente alla best
+       non e' "mancata" niente. */
     // Gate PV: se la variante principale (abbastanza lunga) non guadagna
     // materiale, la tattica non e' vincente qualunque cosa dica il SEE.
     var pvContradicts = deltaBestEarly !== null && Array.isArray(input.pvBest) &&
@@ -1610,7 +1694,7 @@
         fmtPawns(-deltaBestEarly) + ' pedoni di materiale, quindi il compenso ' +
         'deve arrivare da attivita\' e posizione, non dai pezzi.'
       : '';
-    if (bestRes && bestUci) {
+    if (bestRes && bestUci && missedGate) {
       var bestTo = bestUci.slice(2, 4);
       var fork = pvContradicts ? null
         : forkByMovedPiece(fenAfterBest, bestTo, color, deltaBestEarly);
@@ -1691,16 +1775,20 @@
       }
     }
 
-    /* 5. Materiale nella variante principale */
+    /* 5. Materiale nella variante principale. Gate wpLoss: se la
+       giocata vale quanto la best (compensazione/sacrificio) il
+       delta materiale della PV troncata non e' una "Perdita di
+       materiale / resti sotto". */
     var deltaPlayed = deltaPlayedEarly;
-    if (!playedIsBest && deltaPlayed !== null && deltaPlayed <= -200) {
+    if (!playedIsBest && (gateWpLoss === null || gateWpLoss >= 5) &&
+        deltaPlayed !== null && deltaPlayed <= -200) {
       var pvSan = pvToSan(fen, input.pvPlayed, 6).join(' ');
       return result('materiale', 'Perdita di materiale',
         prefix + 'Nella variante principale (' + pvSan + ') resti sotto di circa ' +
         fmtPawns(-deltaPlayed) + ' pedoni.' + bestPart);
     }
     var deltaBest = deltaBestEarly;
-    if (deltaBest !== null && deltaBest >= 200 && (playedIsBest || wpLoss === null || wpLoss >= 5)) {
+    if (deltaBest !== null && deltaBest >= 200 && missedGate) {
       var pvSanB = pvToSan(fen, input.pvBest, 6).join(' ');
       return result('materiale', playedIsBest ? 'Guadagno di materiale' : 'Materiale mancato',
         bestPrefix +
@@ -1726,9 +1814,14 @@
       }
     }
 
+    /* 7-10. Idee posizionali della migliore (pedone passato, colonna,
+       arrocco/sviluppo, centro): stesso gate wpLoss dei titoli
+       "mancata" — con giocata equivalente alla best non si presenta
+       l'idea della best come se fosse stata persa; si cade nel
+       fallback "Mossa giocabile". Con giocata = best restano. */
     /* 7. Pedone passato creato dalla migliore: solo se non cade gratis
        (gate SEE, es. Txd6) e la PV non lo smentisce. */
-    if (bestRes && bestRes.move.piece === 'p' && !pvContradicts) {
+    if (missedGate && bestRes && bestRes.move.piece === 'p' && !pvContradicts) {
       var bestMap = parseFenBoard(fenAfterBest);
       if (bestMap && isPassedPawn(bestMap.map, bestUci.slice(2, 4)) &&
           seeNet(bestMap.map, bestUci.slice(2, 4), opp(color), bestMap.ep) <= 0 &&
@@ -1742,7 +1835,7 @@
 
     /* 8. Torre su colonna aperta / semiaperta con la migliore: solo se la
        colonna davanti alla torre e' davvero libera da pezzi propri. */
-    if (bestRes && bestRes.move.piece === 'r' && bestUci[0] !== bestUci[2]) {
+    if (missedGate && bestRes && bestRes.move.piece === 'r' && bestUci[0] !== bestUci[2]) {
       var bMap2 = parseFenBoard(fenAfterBest);
       if (bMap2) {
         var file = bestUci[2], ownPawns = 0, enemyPawns = 0;
@@ -1792,13 +1885,13 @@
     }
 
     /* 9. Arrocco / sviluppo con la migliore */
-    if (bestRes && bestRes.move.flags &&
+    if (missedGate && bestRes && bestRes.move.flags &&
         (bestRes.move.flags.indexOf('k') !== -1 || bestRes.move.flags.indexOf('q') !== -1)) {
       return result('sviluppo', 'Arrocco',
           bestPrefix +
         'il re va al sicuro e la torre entra in gioco.' + pvCostNote);
     }
-    if (bestRes && (bestRes.move.piece === 'n' || bestRes.move.piece === 'b')) {
+    if (missedGate && bestRes && (bestRes.move.piece === 'n' || bestRes.move.piece === 'b')) {
       var fromRank = bestUci[1];
       if ((color === 'w' && fromRank === '1') || (color === 'b' && fromRank === '8')) {
         // "Prepara l'arrocco" solo se resta il diritto del lato del
@@ -1827,7 +1920,7 @@
     }
 
     /* 10. Controllo del centro con la migliore */
-    if (bestRes && bestRes.move.piece === 'p') {
+    if (missedGate && bestRes && bestRes.move.piece === 'p') {
       var toSq = bestUci.slice(2, 4);
       if (['d4', 'e4', 'd5', 'e5'].indexOf(toSq) !== -1) {
         return result('centro', 'Centro',

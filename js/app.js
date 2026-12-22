@@ -2288,7 +2288,7 @@ function onCleanup(fn) { cleanups.push(fn); }
 function runCleanups() { cleanups.forEach(function (f) { try { f(); } catch (e) {} }); cleanups = []; if (CC.engine && CC.engine.stop) { try { CC.engine.stop(); } catch (e) {} } }
 var currentScreen = 'oggi';
 function syncAriaPressed(root) {
-  $$('.seg button', root || document).forEach(function (b) {
+  $$('.seg button:not([role="tab"])', root || document).forEach(function (b) {
     b.setAttribute('aria-pressed', b.classList.contains('on') ? 'true' : 'false');
   });
   $$('.theme-swatch', root || document).forEach(function (b) {
@@ -2978,13 +2978,28 @@ function renderStrategy(container, item, opts) {
     '<button class="btn primary block" id="st-next" disabled>Avanti</button>';
   if (chess) { var b = new Board($('#st-board', container), { chess: chess, orientation: chess.turn(), interactive: false }); onCleanup(function () { b.destroy(); }); }
   var answered = false;
+  var optionBtns = [];
   var optsEl = $('#st-opts', container);
   shuffledQuizOptions('strategy:' + item.id, item.options || []).forEach(function (entry, i) {
     var o = entry.opt;
     var btn = document.createElement('button'); btn.className = 'list-item'; btn.type = 'button';
     btn.innerHTML = '<span><span class="li-title">' + String.fromCharCode(65 + i) + '.</span> ' + esc(o.text) + (o.uci && chess ? ' <span class="muted">(' + esc(sanOfUci(item.fen, o.uci)) + ')</span>' : '') + '</span>';
+    var optLabel = String.fromCharCode(65 + i) + '. ' + o.text +
+      (o.uci && chess ? ' (' + sanOfUci(item.fen, o.uci) + ')' : '');
+    optionBtns.push({ btn: btn, opt: o, label: optLabel });
     btn.onclick = function () {
       if (answered) return; answered = true;
+      /* Dopo la risposta le opzioni si chiudono davvero (disabled,
+         non solo guard JS) e l'esito e' nell'aria-label: il solo
+         colore del bordo non lo dice a uno screen reader. Il
+         pulsante focalizzato disabilitato perde il focus:
+         focusCtaIfLost(next) sotto lo recupera. */
+      optionBtns.forEach(function (entry) {
+        entry.btn.disabled = true;
+        entry.btn.setAttribute('aria-label', entry.label +
+          (entry.opt.correct ? ' — risposta corretta'
+            : entry.btn === btn ? ' — risposta sbagliata' : ''));
+      });
       btn.classList.add('selected');
       btn.style.borderColor = o.correct ? 'var(--accent)' : 'var(--danger)';
       $('#st-msg', container).innerHTML = '<div class="feedback ' + (o.correct ? 'good' : 'bad') + '"><div class="fb-title">' + (o.correct ? 'Piano giusto ✓' : 'Non è il piano migliore') + '</div>' + esc(o.why || '') + '</div>';
@@ -5030,7 +5045,14 @@ function fetchTextLimited(url, opts, maxChars) {
     if (!r.ok) throw new Error('Il sito ha risposto con errore ' + r.status + '. Riprova tra poco.');
     var len = Number(r.headers && r.headers.get ? r.headers.get('content-length') : 0);
     if (len && len > maxChars) throw new Error('Risposta del sito troppo grande: import rifiutato.');
-    if (!r.body || !r.body.getReader) return r.text();
+    if (!r.body || !r.body.getReader) {
+      /* Senza reader non c'e' tetto incrementale: r.text() leggerebbe
+         un body arbitrariamente grande in memoria. Accetta solo una
+         dimensione dichiarata entro il tetto (gia' verificata sopra);
+         content-length assente/non valido = rifiuto. */
+      if (!len) throw new Error('Risposta del sito troppo grande o senza dimensione dichiarata: import rifiutato.');
+      return r.text();
+    }
     var reader = r.body.getReader(), chunks = [], total = 0, decoder = new TextDecoder();
     return (function pump() {
       return reader.read().then(function (step) {
@@ -5509,7 +5531,7 @@ function screenImporta(view) {
     '<div class="field"><span>Quante partite recenti</span></div><div class="seg" id="imp-n" role="group" aria-label="Quante partite recenti importare">' +
     [10, 25, 50].map(function (n) { return '<button type="button" data-v="' + n + '"' + (n === 25 ? ' class="on"' : '') + '>' + n + '</button>'; }).join('') +
     '</div><button class="btn primary block" id="imp-go">⬇ Scarica partite</button>' +
-    '<div id="imp-status" style="margin-top:10px" aria-live="polite"></div></div>' +
+    '<div id="imp-status" style="margin-top:10px" aria-live="polite" tabindex="-1"></div></div>' +
     '<div id="imp-actions"></div><div id="imp-summary"></div>';
   bindBack(view);
   var maxN = 25;
@@ -5596,7 +5618,8 @@ function screenImporta(view) {
     var depthMs = validAnalysisMs(frozenDepthMs != null ? frozenDepthMs : settings().analysisMs);
     if (!engineReady()) {
       batchRunning = false;
-      status('Motore non disponibile per l’analisi batch.', 'bad'); return;
+      status('Motore non disponibile per l’analisi batch.', 'bad');
+      focusCtaIfLost($('#imp-analyze', view)); return;
     }
     batchRunning = true;
     cancelled = false;
@@ -5621,6 +5644,9 @@ function screenImporta(view) {
       '<p class="muted" id="imp-prog-txt"></p><button class="btn danger block" id="imp-cancel">Annulla analisi</button>';
     var cancelBtn = $('#imp-cancel', view);
     if (cancelBtn) cancelBtn.onclick = function () { cancelled = true; if (CC.engine.stop) CC.engine.stop(); };
+    /* I controlli appena disabilitati avevano il focus: spostalo su
+       Annulla invece di lasciarlo cadere su body per tutto il batch. */
+    focusCtaIfLost(cancelBtn);
     function nextGame() {
       if (cancelled || idx >= todo.length) {
         batchRunning = false;
@@ -5670,6 +5696,9 @@ function screenImporta(view) {
     var ab0 = $('#imp-analyze', view); if (ab0) ab0.disabled = true;
     $$('#imp-depth button', view).forEach(function (b) { b.disabled = true; });
     status('<span class="spin"></span> Scarico le partite…');
+    /* #imp-go appena disabilitato aveva il focus: sullo status
+       (live region focalizzabile), non su body. */
+    focusCtaIfLost($('#imp-status', view));
     var jobs = [];
     if (cc) jobs.push(importChessCom(cc, maxN).then(function (g) { return { src: 'Chess.com', key: 'chesscom', user: cc, games: g }; }));
     if (li) jobs.push(importLichess(li, maxN).then(function (g) { return { src: 'Lichess', key: 'lichess', user: li, games: g }; }));
@@ -5692,6 +5721,7 @@ function screenImporta(view) {
       if (!all.length) {
         status(esc(errors.join(' ') || 'Nessuna partita scaricata.'), 'bad');
         if (!batchRunning) renderActions(); /* riabilita Analizza */
+        focusCtaIfLost(btn);
         return;
       }
       var res = addImportedGames(all);
@@ -5700,6 +5730,7 @@ function screenImporta(view) {
         (errors.length ? '<br>' + esc(errors.join(' ')) : '') +
         '<br>Ora analizzale per vedere i tuoi pattern.', 'good');
       if (!batchRunning) renderActions();
+      focusCtaIfLost(btn);
     });
   };
   ['imp-cc', 'imp-li'].forEach(function (id) {
@@ -6380,6 +6411,14 @@ function screenLive(view, arg) {
         if (m.srcId !== oppGuestId) return;
       } else if (!((m.t === 'hello' || m.t === 'voice-invite' ||
                     m.t === 'room-full') &&
+                   /* room-full/voice-invite pre-hello SOLO se mirati a
+                      me: senza destId chiunque conosca il codice
+                      stanza poteva buttarmi fuori o farmi squillare.
+                      L'invito legittimo e' sempre mirato: stampMsg
+                      mette destId=oppGuestId e requestVoice richiede
+                      oppGuestId noto. L'hello host puo' invece non
+                      avere destId (host che non mi conosce ancora). */
+                   (m.t === 'hello' || m.destId === myGuestId) &&
                    typeof m.srcId === 'string' &&
                    /^[A-Za-z0-9-]{8,64}$/.test(m.srcId))) {
         /* Prima dell'hello host: solo presentazione/invito vocale
@@ -6394,7 +6433,11 @@ function screenLive(view, arg) {
   }
   function acceptRelayHello(m) {
     if (!rateOk('crit')) return; /* hello relay: stesso tetto anti-flood */
-    var guestId = m.guestId ? String(m.guestId).slice(0, 64) : '';
+    /* Stesso formato guestId del resto del protocollo (guestIdForRoom,
+       srcId pre-hello): niente id con caratteri arbitrari che poi
+       finiscono in destId/mid. */
+    var guestId = (typeof m.guestId === 'string' &&
+      /^[A-Za-z0-9-]{8,64}$/.test(m.guestId)) ? m.guestId : '';
     if (!guestId) return;
     var sameGuest = oppGuestId && guestId === oppGuestId;
     var oppLive = connAlive() && lastSeenAt && now() - lastSeenAt < 20000;
@@ -7982,7 +8025,7 @@ function maiaCardHtml(sel) {
     '<p class="muted small">Download al primo uso: modello da <strong>Hugging Face</strong> ' +
     'e runtime ONNX da <strong>jsDelivr</strong> (entrambi vedono indirizzo IP e tipo di browser, ' +
     'come ogni sito). Dopo il download Maia gira su questo dispositivo, anche offline.</p>' +
-    '<p class="muted small" id="g-maia-status">Controllo il modello Maia…</p>' +
+    '<p class="muted small" id="g-maia-status" aria-live="polite" tabindex="-1">Controllo il modello Maia…</p>' +
     '<div class="progress maia-progress" id="g-maia-progress" role="progressbar" aria-label="Download modello Maia" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><i style="width:0%"></i></div>' +
     '<button class="btn primary block" id="g-maia-start" style="margin-top:12px">🧠 Gioca contro Maia ' + sel.maiaElo + '</button></div>';
 }
@@ -8056,6 +8099,9 @@ function bindMaiaCard(view, sel) {
     confirmOverwriteCurrentGame().then(function (ok) {
       if (!ok) { busy = false; startBtn.disabled = false; startBtn.focus(); return; }
       startBtn.disabled = true;
+      /* Pulsante disabilitato col focus sopra: sullo status live,
+         cosi' download/errore si sentono senza focus su body. */
+      focusCtaIfLost(statusEl);
       var color = sel.maiaColor === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : sel.maiaColor;
       var elo = validMaiaElo(sel.maiaElo);
       settings().maiaElo = elo; save(true);
@@ -8064,10 +8110,16 @@ function bindMaiaCard(view, sel) {
         if (progEl) progEl.hidden = false;
         startBtn.textContent = '⬇ Download Maia…';
       }
+      var lastMaiaPct = -1;
       ensureMaiaReady(function (pct) {
         if (!stillHere()) return;
         if (progBar) setBarPct(progBar, pct);
-        setStatus('Scarico il modello Maia… ' + pct + '%');
+        /* Status e' aria-live: aggiornalo a scaglioni del 10%, non a
+           ogni percento (la barra ha gia' il suo progressbar). */
+        if (pct >= 100 || pct - lastMaiaPct >= 10) {
+          lastMaiaPct = pct;
+          setStatus('Scarico il modello Maia… ' + pct + '%');
+        }
         startBtn.textContent = '⬇ Download Maia… ' + pct + '%';
       }).then(function () {
         cached = true;
@@ -8096,6 +8148,7 @@ function bindMaiaCard(view, sel) {
           '. Controlla la connessione e riprova: la partita non è partita.');
         toast('Maia non scaricata: riprova con connessione attiva.');
         refreshStartLabel();
+        focusCtaIfLost(startBtn);
       });
     });
   };
@@ -8315,7 +8368,7 @@ function renderGame(view, game) {
   view.innerHTML =
     '<div class="player-row"><span class="player-name" id="opp-name"></span><span class="clock" id="clock-opp">∞</span></div>' +
     '<div class="board-wrap"><div class="board-shell">' +
-    (training ? '<div class="evalbar' + (orientation === 'b' ? ' flipped' : '') + '" id="evalbar" title="Valutazione"><div class="white-part" style="height:50%"></div><span class="eval-label" id="eval-label">…</span></div>' : '') +
+    (training ? '<div class="evalbar' + (orientation === 'b' ? ' flipped' : '') + '" id="evalbar" title="Valutazione" role="img" aria-label="Valutazione: in calcolo"><div class="white-part" style="height:50%"></div><span class="eval-label" id="eval-label" aria-hidden="true">…</span></div>' : '') +
     '<div id="game-board" style="flex:1"></div></div></div>' +
     '<div class="player-row"><span class="player-name" id="my-name"></span><span class="clock" id="clock-me">∞</span></div>' +
     '<div id="game-msg" class="feedback" aria-live="polite" role="status"></div>' +
@@ -8492,6 +8545,18 @@ function renderGame(view, game) {
         : line.mate != null ? ((line.mate > 0 ? '+M' : '\u2212M') + Math.abs(line.mate))
         : line.cp == null ? '…'
         : ((line.cp >= 0 ? '+' : '−') + Math.abs(line.cp / 100).toFixed(1).replace('.', ','));
+      /* Evalbar leggibile da screen reader (role=img): etichetta
+         riscritta solo quando il valore cambia davvero. */
+      var evalLabel = line.mate === 0 ? 'Valutazione: matto'
+        : line.mate != null ? 'Valutazione: matto in ' + Math.abs(line.mate) +
+            ' per il ' + (line.mate > 0 ? 'Bianco' : 'Nero')
+        : line.cp == null ? 'Valutazione: in calcolo'
+        : 'Valutazione: ' + (line.cp >= 0 ? '+' : '−') +
+            Math.abs(line.cp / 100).toFixed(1).replace('.', ',') + ' (' +
+            (Math.abs(line.cp) < 50 ? 'pari'
+              : line.cp > 0 ? 'Bianco meglio' : 'Nero meglio') + ')';
+      if (bar.getAttribute('aria-label') !== evalLabel)
+        bar.setAttribute('aria-label', evalLabel);
       var box = $('#eval-line', view);
       if (box) {
         if (evalMax && chess.turn() === game.playerColor) {
@@ -9420,8 +9485,14 @@ function screenAnalisi(view, arg) {
       ' a posizione, stima totale ≈ ' + fmtDuration(analysisEstimateSec(positions.length, depthMs)) +
       '): il voto sarà onesto.') +
       '<div class="card"><div class="progress" role="progressbar" aria-label="Avanzamento analisi" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="an-bar" style="width:0%"></i></div>' +
-      '<p class="muted" id="an-status">Posizione 0 di ' + positions.length + '</p>' +
+      '<p class="muted" id="an-status" aria-live="polite" tabindex="-1">Posizione 0 di ' + positions.length + '</p>' +
+      '<p class="muted small" id="an-detail"></p>' +
       '<button class="btn danger block" id="an-cancel">Annulla analisi</button></div>';
+    /* #an-start disabilitato/rimosso col focus: su Annulla, non body.
+       Lo status live annuncia solo il cambio posizione (next());
+       tempo trascorso/rimasto sta in #an-detail non-live, altrimenti
+       il timer da 500 ms parlerebbe in continuazione. */
+    focusCtaIfLost($('#an-cancel', view));
     $('#an-cancel', view).onclick = function () {
       cancelled = true; stopAnalysisTimer();
       if (CC.engine.stop) CC.engine.stop(); go('progressi');
@@ -9433,7 +9504,7 @@ function screenAnalisi(view, arg) {
     stopAnalysisTimer();
     analysisTimer = setInterval(function () {
       if (cancelled) { stopAnalysisTimer(); return; }
-      var bar = $('#an-bar', view), st = $('#an-status', view);
+      var bar = $('#an-bar', view), st = $('#an-detail', view);
       if (!bar || !st) { stopAnalysisTimer(); return; }
       var elapsed = (now() - analysisStartedAt) / 1000;
       var inPos = Math.min(1, (now() - posStartedAt) / Math.max(1, depthMs));
@@ -9441,8 +9512,7 @@ function screenAnalisi(view, arg) {
       setBarPct(bar, frac * 100);
       var remain = Math.max(0, (positions.length - i) * depthMs / 1000 -
         (now() - posStartedAt) / 1000);
-      st.textContent = 'Posizione ' + Math.min(i + 1, positions.length) + ' di ' +
-        positions.length + ' · trascorso ' + fmtDuration(elapsed) +
+      st.textContent = 'Trascorso ' + fmtDuration(elapsed) +
         ' · circa ' + fmtDuration(remain) + ' rimasti' +
         (degradedCount ? ' · ' + degradedCount + ' posizioni degradate/di riserva' : '') +
         (skippedPositions ? ' · ' + skippedPositions + ' saltate (motore muto)' : '');
@@ -10187,7 +10257,13 @@ function mountReview(rootEl, ctx) {
     RT.goOriginalPly(reviewPly + (showBefore ? 0 : 1));
     renderAll();
     requestEval(currentFen(), {});
-    if (opts.scrollBoard) $('.rv-board', rootEl).scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (opts.scrollBoard) {
+      var reducedMotion = false;
+      try { reducedMotion = !!(window.matchMedia &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches); } catch (e) {}
+      $('.rv-board', rootEl).scrollIntoView({
+        behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' });
+    }
   }
   function stopAutoplayIfUser(opts) { if (!opts.keepAuto) stopAutoplay(); }
   function enterExplore(nodeId) {
@@ -10712,7 +10788,11 @@ function mountReview(rootEl, ctx) {
         return '<button type="button" class="mv-btn rv-mv' +
           (cls ? ' cls-' + esc(cls.key || '') : '') +
           (eco && eco.outPly === ply ? ' out-theory' : '') +
-          '" data-ply="' + ply + '" title="' + esc(cls ? cls.label : 'Rivedi questa mossa') + '">' +
+          '" data-ply="' + ply + '" title="' + esc(cls ? cls.label : 'Rivedi questa mossa') +
+          '" aria-label="Mossa ' + (Math.floor(ply / 2) + 1) +
+          (ply % 2 ? ' del Nero' : ' del Bianco') + ': ' + esc(sanIt(m.san)) +
+          (cls && cls.label ? ', classificazione: ' + esc(cls.label) : '') +
+          (notes[nodeId] ? ', con nota' : '') + '">' +
           esc(sanIt(m.san)) + (cls ? ' ' + esc(cls.symbol || CLS_ICON[cls.key] || '') : '') +
           (notes[nodeId] ? ' 📝' : '') + '</button>';
       }).join('');
@@ -10756,7 +10836,10 @@ function mountReview(rootEl, ctx) {
       b.classList.toggle('cur', on && !branchPoint);
       b.tabIndex = on ? 0 : -1; /* roving: solo la corrente è tabbabile */
       b.classList.toggle('branch-point', branchPoint);
-      b.setAttribute('aria-current', on && !branchPoint ? 'true' : 'false');
+      /* aria-current solo quando e' vero: 'false' su ogni altra
+         mossa e' rumore per lo screen reader. */
+      if (on && !branchPoint) b.setAttribute('aria-current', 'true');
+      else b.removeAttribute('aria-current');
       if (branchPoint) b.title = 'Punto di diramazione: sei in variante da qui';
       else {
         var aCls = analyses && analyses[Number(b.dataset.ply)];
@@ -12112,6 +12195,7 @@ function screenPosizione(view, arg) {
   view.innerHTML = backBtn('progressi', 'Progressi') + header('Studio posizione', 'Tocca a ' + (chess.turn() === 'w' ? 'Bianco' : 'Nero') + '. Puoi muovere entrambi i colori o chiedere al motore.') +
     '<div class="board-wrap"><div id="pos-board"></div></div>' +
     '<div id="pos-msg" class="feedback" aria-live="polite" tabindex="-1"></div>' +
+    '<p class="muted small" id="pos-fen"></p>' +
     '<div class="controls"><button class="btn primary" id="pos-analyze">Analizza</button><button class="btn" id="pos-undo" disabled>↩ Indietro</button>' +
     '<button class="btn" id="pos-flip">⇅ Capovolgi</button><button class="btn" id="pos-play">Gioca da qui</button></div>';
   bindBack(view);
@@ -12132,9 +12216,13 @@ function screenPosizione(view, arg) {
   onCleanup(function () { board.destroy(); });
   function renderPosMsg(prefix) {
     var msgEl = $('#pos-msg', view); if (!msgEl) return;
+    /* Live region: solo ultima mossa e chi tocca. La FEN intera
+       letta a ogni mossa e' inutilizzabile: sta in #pos-fen,
+       elemento separato non-live. */
     msgEl.innerHTML = (prefix ? prefix + ' · ' : '') +
-      'Tocca a <strong>' + (chess.turn() === 'w' ? 'Bianco' : 'Nero') + '</strong>' +
-      ' · FEN: <span class="small">' + esc(chess.fen()) + '</span>';
+      'Tocca a <strong>' + (chess.turn() === 'w' ? 'Bianco' : 'Nero') + '</strong>';
+    var fenEl = $('#pos-fen', view);
+    if (fenEl) fenEl.textContent = 'FEN: ' + chess.fen();
     var undoB = $('#pos-undo', view);
     if (undoB) {
       undoB.disabled = !chess.history().length;
@@ -12406,7 +12494,16 @@ function init() {
         toast('Attenzione: la cronologia risulta vuota ma era attese ' +
           info.expectedCounts.games + ' partite. Esporta un backup e non azzerare i dati.', 9000);
       }
+      /* Hydrate finito dopo il timeout di 4 s: la schermata dati
+         gia' a schermo mostra ancora lo stato localStorage (zero
+         partite). Ridisegnala con i dati veri, ma mai sopra una
+         modale o una partita/live in corso. */
+      var wasStarted = started;
       startOnce();
+      if (wasStarted && !modalOpen() && !hasActiveGameForSwUpdate() &&
+          (currentScreen === 'oggi' || currentScreen === 'progressi' ||
+           currentScreen === 'allenati'))
+        go(currentScreen);
     }).catch(function () { hydratePending = false; startOnce(); });
   } else {
     firstScreen();
