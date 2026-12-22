@@ -367,9 +367,10 @@
         (maia && maiaElo ? 'Maia ' + maiaElo : null) ||
         (engineMax ? 'Stockfish 19 Max' : null);
       var openingName = typeof g.opening === 'string'
-        ? cleanStr(g.opening, 120, '').replace(/[<>]/g, '')
+        ? stripTextControls(cleanStr(g.opening, 120, '').replace(/[<>]/g, ''))
         : (isPlainObject(g.opening)
-          ? cleanStr(g.opening.name, 120, '').replace(/[<>]/g, '') : '');
+          ? stripTextControls(cleanStr(g.opening.name, 120, '')
+              .replace(/[<>]/g, '')) : '');
       parts.push('g' + cleanId(g.id) + ':' + moves.length +
         ':' + listSig(moves) +
         ':' + pgnSig(g) +
@@ -392,8 +393,8 @@
         ':' + gradeSig(g.grade) +
         ':' + gradeSig(g.gradeW) +
         ':' + gradeSig(g.gradeB) +
-        ':' + strSig((cleanStr(g.white, 60, '') || '').replace(/[<>\"]/g, '')) +
-        ':' + strSig((cleanStr(g.black, 60, '') || '').replace(/[<>\"]/g, '')) +
+        ':' + strSig(stripTextControls((cleanStr(g.white, 60, '') || '').replace(/[<>\"]/g, ''))) +
+        ':' + strSig(stripTextControls((cleanStr(g.black, 60, '') || '').replace(/[<>\"]/g, ''))) +
         ':' + (typeof g.date === 'number' && isFinite(g.date) ? g.date : 0) +
         ':' + cleanColor(g.playerColor) +
         ':' + cleanMode(g.mode) +
@@ -442,7 +443,8 @@
       if (!g) return;
       var names = isPlainObject(g.names) ? g.names : {};
       function friendName(v, fallback) {
-        var n = (cleanStr(v, 24, '') || '').replace(/[<>"']/g, '').trim();
+        var n = stripTextControls((cleanStr(v, 24, '') || '')
+          .replace(/[<>"']/g, '')).trim();
         return n || fallback;
       }
       parts.push('f' + cleanId(g.id) + ':' +
@@ -474,8 +476,8 @@
           .replace(/[^a-zA-Z0-9+#=x-]/g, '')) +
         ':' + strSig((cleanStr(m.theme, 60) || '')
           .replace(/[^a-zA-Z0-9_-]/g, '')) +
-        ':' + strSig((cleanStr(m.explanation, 2000) || '')
-          .replace(/[<>]/g, '')) +
+        ':' + strSig(stripTextControls((cleanStr(m.explanation, 2000) || '')
+          .replace(/[<>]/g, ''), true)) +
         ':' + clampNum(m.intervalDays, 0, 365, INTERVALS[0]) +
         ':' + (m.createdAt || 0));
     });
@@ -675,6 +677,22 @@
     return v.length > maxLen ? v.slice(0, maxLen) : v;
   }
 
+  /* Controllo C0/C1 + override/isolati bidi + BOM (audit
+   * 2026-12-22 sera): titoli/nomi da backup o link amico con
+   * U+202E rovesciavano visivamente il testo UI (spoofing) e
+   * newline/NUL rompevano layout ed export PGN. Rimossi dai campi
+   * testo; keepNewline per spiegazioni/commenti (multilinea veri).
+   * Lettere RTL, accenti ed emoji ZWJ non sono toccati. */
+  function stripTextControls(s, keepNewline) {
+    if (typeof s !== 'string') return s;
+    var out = s.replace(/[\u202A-\u202E\u2066-\u2069\uFEFF]/g, '');
+    out = keepNewline
+      ? out.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
+      : out.replace(/[\t\n\r]/g, ' ')
+          .replace(/[\u0000-\u001F\u007F-\u009F]/g, '');
+    return out;
+  }
+
   /* Hash sincrono deterministico (due FNV-1a con semi diversi):
    * niente crypto async, stabile tra save/load/import. */
   function hashSuffix(str) {
@@ -868,7 +886,20 @@
         r += dr; c += dc;
       }
     }
-    return fen;
+    /* Forma canonica (audit 2026-12-22 sera): fullmove 0 (emesso
+       da alcuni tool di composizione) passava ma chess.js load()
+       lancia "move number must be a positive integer" e a valle
+       puzzle/errori con quella FEN venivano scartati in silenzio:
+       normalizzato a 1, record conservato. Arrocco dedup/ordine
+       KQkq come chess.fen(): confronti stringa e dedup vedono la
+       stessa posizione. FEN gia' canoniche bit-identiche. */
+    var castleCanon = 'KQkq'.split('').filter(function (ch) {
+      return castle.indexOf(ch) >= 0;
+    }).join('') || '-';
+    var fullmove = parseInt(fields[5], 10);
+    if (!(fullmove >= 1)) fullmove = 1;
+    return [fields[0], turn, castleCanon, ep,
+      String(parseInt(fields[4], 10) || 0), String(fullmove)].join(' ');
   }
 
   function cleanColor(v) {
@@ -886,7 +917,8 @@
    * (badge, nomi analisi) usa dopo il reload. Vanno persistiti con
    * whitelist strette, non ricostruiti da id codificati o header PGN. */
   function cleanBotName(v) {
-    var n = (cleanStr(v, 60, '') || '').replace(/[<>"']/g, '').trim();
+    var n = stripTextControls((cleanStr(v, 60, '') || '')
+      .replace(/[<>"']/g, '')).trim();
     return n || null;
   }
   function cleanBotId(v) {
@@ -897,7 +929,8 @@
     return (typeof v === 'string' && /^[a-z0-9_-]{1,30}$/.test(v)) ? v : null;
   }
   function cleanSourceId(v) {
-    var id = (cleanStr(v, 300, '') || '').replace(/[<>"'\s]/g, '').trim();
+    var id = stripTextControls(cleanStr(v, 300, '') || '')
+      .replace(/[<>"'\s]/g, '').trim();
     return id || null;
   }
   function cleanTimeClass(v) {
@@ -1237,7 +1270,8 @@
     if (isPlainObject(c.eco)) {
       eco = {
         code: cleanEcoCode(c.eco.code),
-        name: (cleanStr(c.eco.name, 120, '') || '').replace(/[<>]/g, ''),
+        name: stripTextControls((cleanStr(c.eco.name, 120, '') || '')
+          .replace(/[<>]/g, '')),
         plies: clampInt(c.eco.plies, 0, 600, 0),
         outPly: clampInt(c.eco.outPly, 0, 600, null)
       };
@@ -1315,7 +1349,8 @@
       if (id === null || parent === null) return;
       if (parent !== -1 && !uci) return;
       raw.push([id, parent, parent === -1 ? null : uci,
-        (cleanStr(comment, 500, '') || '').replace(/[<>]/g, '')]);
+        stripTextControls((cleanStr(comment, 500, '') || '')
+          .replace(/[<>]/g, ''), true)]);
     });
     if (!raw.length) return null;
     var byId = Object.create(null);
@@ -1421,10 +1456,10 @@
     var pgn = cleanStr(g.pgn, MAX_PGN_CHARS, '');
     if (!movesUci.length && !(pgn && pgn.trim())) return null;
     var opening = null;
-    if (typeof g.opening === 'string') opening = cleanStr(g.opening, 120).replace(/[<>]/g, '');
+    if (typeof g.opening === 'string') opening = stripTextControls(cleanStr(g.opening, 120).replace(/[<>]/g, ''));
     else if (isPlainObject(g.opening)) {
       opening = {
-        name: cleanStr(g.opening.name, 120, '').replace(/[<>]/g, ''),
+        name: stripTextControls(cleanStr(g.opening.name, 120, '').replace(/[<>]/g, '')),
         eco: cleanEcoCode(g.opening.eco)
       };
     }
@@ -1454,8 +1489,8 @@
       analysisCache: sanitizeAnalysisCache(g.analysisCache,
         movesUci.length ? movesUci.length : MAX_CACHE_PLIES_PGN_ONLY),
       exploration: sanitizeExploration(g.exploration),
-      white: (cleanStr(g.white, 60, '') || '').replace(/[<>"]/g, '') || null,
-      black: (cleanStr(g.black, 60, '') || '').replace(/[<>"]/g, '') || null,
+      white: stripTextControls((cleanStr(g.white, 60, '') || '').replace(/[<>"]/g, '')) || null,
+      black: stripTextControls((cleanStr(g.black, 60, '') || '').replace(/[<>"]/g, '')) || null,
       opening: opening,
       startFen: cleanFen(g.startFen),
       fromFenStart: cleanFen(g.fromFenStart),
@@ -1550,7 +1585,8 @@
       sanPlayed: (cleanStr(m.sanPlayed, 20) || '').replace(/[^a-zA-Z0-9+#=x-]/g, '') || null,
       sanBest: (cleanStr(m.sanBest, 20) || '').replace(/[^a-zA-Z0-9+#=x-]/g, '') || null,
       theme: (cleanStr(m.theme, 60) || '').replace(/[^a-zA-Z0-9_-]/g, '') || null,
-      explanation: (cleanStr(m.explanation, 2000) || '').replace(/[<>]/g, '') || null,
+      explanation: stripTextControls((cleanStr(m.explanation, 2000) || '')
+        .replace(/[<>]/g, ''), true) || null,
       due: clampNum(m.due, 0, Date.now() + 365 * DAY, now + INTERVALS[0] * DAY),
       intervalDays: clampNum(m.intervalDays, 0, 365, INTERVALS[0]),
       reps: clampInt(m.reps, 0, 10000, 0),
@@ -1569,7 +1605,8 @@
   var MAX_PUZZLE_MOVES = 60;
 
   function cleanTitle(v, maxLen) {
-    return (cleanStr(v, maxLen || 200, '') || '').replace(/[<>]/g, '').trim();
+    return stripTextControls((cleanStr(v, maxLen || 200, '') || '')
+      .replace(/[<>]/g, '')).trim();
   }
 
   function sanitizeStudyProgress(sp) {
@@ -1648,7 +1685,8 @@
     if (!id) return null;
     var names = isPlainObject(g.names) ? g.names : {};
     function cleanName(v, fallback) {
-      var n = (cleanStr(v, 24, '') || '').replace(/[<>"']/g, '').trim();
+      var n = stripTextControls((cleanStr(v, 24, '') || '')
+        .replace(/[<>"']/g, '')).trim();
       return n || fallback;
     }
     return {

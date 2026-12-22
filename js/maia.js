@@ -838,7 +838,9 @@
   }
 
   function predictRun(fen, self, oppo, encoded, opts, onProgress) {
+    var sessUsed = null;
     return ensureSession(onProgress).then(function (sess) {
+      sessUsed = sess;
       var feeds = {
         tokens: new ortRef.Tensor('float32', encoded.tokens, [1, 64, 12]),
         elo_self: new ortRef.Tensor('float32', Float32Array.of(self), [1]),
@@ -874,6 +876,30 @@
         selfElo: self,
         oppoElo: oppo
       };
+    }).catch(function (err) {
+      /* sess.run() (o output malformati) che LANCIA, non appeso:
+         la sessione e' rotta (abort/OOM del runtime WASM) e
+         riusarla faceva fallire ogni predict successivo con
+         stato ready/loaded ed error null, senza recupero fino
+         al reload. Rilascia e azzera SOLO la sessione usata da
+         questo predict (serializzato dalla predictChain, nessun
+         retry concorrente la sta usando): il prossimo predict
+         la ricrea dagli asset gia' in memoria, senza riscaricare.
+         Errori di ensureSession (download/create, sessUsed null)
+         hanno gia' il loro stato error in ensureSession. Se il
+         predict era scaduto in timeout, il reset differito in
+         predict() vede session gia' azzerata e resta coerente. */
+      if (sessUsed && session === sessUsed) {
+        if (session.release) {
+          try { session.release(); } catch (e) { /* gia' morta */ }
+        }
+        session = null;
+        state.loaded = false;
+        state.phase = 'error';
+        state.error = String(err && err.message || err);
+        state.provider = null;
+      }
+      throw err;
     });
   }
 

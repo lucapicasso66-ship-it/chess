@@ -1841,6 +1841,18 @@ function maiaProgressPct(p) {
   if (v > 1) v = v / 100;
   return clamp(Math.round(v * 100), 0, 100);
 }
+/* Gate progresso a scaglioni: il download Maia riporta ogni percento;
+   toast (assertive) e say() aria-live a ogni % sono spam per screen
+   reader e schermo. Lascia passare 0, poi ogni `step` punti, e 100. */
+function progressGate(step) {
+  var last = -step;
+  return function (pct) {
+    if (pct - last >= step || (pct >= 100 && last < 100)) {
+      last = pct; return true;
+    }
+    return false;
+  };
+}
 function maiaCached(api) {
   /* isCached/status possono essere sincroni o Promise: normalizza. */
   var checks = [];
@@ -2939,6 +2951,8 @@ function renderMistake(container, mistake, opts) {
       (mistake.explanation ? '<p>' + esc(mistake.explanation) + '</p>' : '') +
       '<p class="small muted">Questa posizione tornerà tra ' + mistake.intervalDays + (mistake.intervalDays === 1 ? ' giorno' : ' giorni') + '.</p>';
     feedback(ok ? 'good' : 'bad');
+    $('#mk-hint', container).disabled = true;
+    $('#mk-show', container).disabled = true;
     var next = $('#mk-next', container); next.disabled = false;
     var mkNextClicked = false;
     next.onclick = function () {
@@ -3130,16 +3144,21 @@ function renderOpeningTrainer(container, arg, mode, opts) {
     if (!ct.alive()) return;
     var mvEl = $('#op-moves', container); if (!mvEl) return;
     var prevB = $('#op-prev', container), nextB = $('#op-next', container);
+    /* Focus catturato PRIMA di disabilitare: disabilitare l'elemento
+       focalizzato sposta il focus su body e il controllo dopo
+       non vedrebbe piu' chi lo aveva. */
+    var focusedNav = document.activeElement;
     if (prevB) prevB.disabled = ply <= 0;
     if (nextB) nextB.disabled = ply >= moves.length;
     /* Pulsante appena disabilitato col focus sopra: passalo all'altro. */
-    if (prevB && nextB && document.activeElement &&
-        ((prevB.disabled && document.activeElement === prevB && !nextB.disabled) ||
-         (nextB.disabled && document.activeElement === nextB && !prevB.disabled)))
-      (document.activeElement === prevB ? nextB : prevB).focus();
+    if (prevB && nextB &&
+        ((prevB.disabled && focusedNav === prevB && !nextB.disabled) ||
+         (nextB.disabled && focusedNav === nextB && !prevB.disabled)))
+      (focusedNav === prevB ? nextB : prevB).focus();
     mvEl.innerHTML = moveListHtml();
     if (ply >= moves.length) {
       finished = true;
+      var hintB = $('#op-hint', container); if (hintB) hintB.disabled = true;
       var key = op.id + ':' + line.name;
       if (mode === 'ricorda' && errors === 0 && !progressCounted) {
         /* Solo ricordo pulito (niente errori/indizi), una volta sola:
@@ -3192,6 +3211,7 @@ function renderOpeningTrainer(container, arg, mode, opts) {
        handler muore, altrimenti si salta l'esercizio senza finirlo. */
     var doneBtn = $('#op-done', container);
     if (doneBtn) { doneBtn.disabled = true; doneBtn.onclick = null; }
+    var hintB2 = $('#op-hint', container); if (hintB2) hintB2.disabled = false;
     board.setPosition(chess, last); board.chess = chess; update();
   }
   var prev = $('#op-prev', container), next = $('#op-next', container);
@@ -3279,6 +3299,8 @@ function renderEndgame(container, eg, opts) {
     msg.className = 'feedback ' + (ok ? 'good' : 'bad');
     msg.innerHTML = '<div class="fb-title">' + (ok ? 'Obiettivo raggiunto ✓' : 'Obiettivo mancato') + '</div>' + esc(text || eg.idea || '');
     feedback(ok ? 'good' : 'bad');
+    $('#eg-hint', container).disabled = true;
+    $('#eg-check', container).disabled = true;
     var next = $('#eg-next', container); next.disabled = false;
     var egNextClicked = false;
     next.onclick = function () {
@@ -4037,6 +4059,7 @@ function screenStudioLezione(view, arg) {
   boards.push(new Board($('#sl-ex-board', exEl),
     { chess: exChess, orientation: exChess.turn(), interactive: false }));
   var solved = false;
+  var optionBtns = [];
   var optsEl = $('#sl-ex-opts', exEl), msgEl = $('#sl-ex-msg', exEl);
   shuffledQuizOptions('lesson:' + lesson.id + ':' + (ex.correctUci || ''), ex.options)
   .forEach(function (entry) {
@@ -4053,6 +4076,14 @@ function screenStudioLezione(view, arg) {
       feedback(correct ? 'good' : 'bad');
       if (correct) {
         solved = true;
+        /* Opzioni chiuse davvero (come Strategia): niente tappe morte
+           da tastiera, esito anche in aria-label, non solo a colori. */
+        optionBtns.forEach(function (entry) {
+          entry.btn.disabled = true;
+          entry.btn.setAttribute('aria-label', entry.label +
+            (entry.opt.uci === ex.correctUci
+              ? ' — risposta corretta' : ' — risposta sbagliata'));
+        });
         markDone();
         msgEl.innerHTML = '<div class="feedback good"><div class="fb-title">Esatto ✓ Lezione completata</div>' +
           esc(o.why || ex.why || '') +
@@ -4063,6 +4094,7 @@ function screenStudioLezione(view, arg) {
           esc(o.why || 'Riprova: guarda cosa minaccia l’avversario e qual è il tuo pezzo peggiore.') + '</div>';
       }
     };
+    optionBtns.push({ btn: btn, opt: o, label: label });
     optsEl.appendChild(btn);
   });
 }
@@ -4151,6 +4183,8 @@ function renderPersonalPuzzle(container, puzzle) {
       (note || (solved ? 'Combinazione trovata. ' : 'Guardarla va bene: l’importante è capire il motivo. ')) +
       'Linea: ' + solutionSan(), solved ? 'good' : 'warn');
     feedback(solved ? 'good' : 'bad');
+    $('#pp-hint', container).disabled = true;
+    $('#pp-solution', container).disabled = true;
     var back = $('#pp-back', container);
     back.disabled = false;
     back.onclick = function () { go('studio'); };
@@ -4432,7 +4466,7 @@ function copyText(text, okMsg) {
       var settled = false;
       var m = modal('<h2 style="margin-top:0">Copia il link</h2>' +
         '<p class="muted">La copia automatica non è riuscita. Copia tutto il testo qui sotto, mandalo all’amico, poi conferma.</p>' +
-        '<textarea id="copy-fallback" readonly>' + esc(text) + '</textarea>' +
+        '<textarea id="copy-fallback" readonly aria-label="Testo da copiare e inviare all’amico">' + esc(text) + '</textarea>' +
         '<button class="btn primary block" id="copy-fallback-ok" style="margin-top:12px">Ho copiato e inviato</button>' +
         '<button class="btn block" id="copy-fallback-no" style="margin-top:8px">Non ancora</button>',
         function () { if (!settled) { settled = true; resolve(false); } });
@@ -4547,7 +4581,7 @@ function screenAmico(view, arg) {
     };
   });
   $('#amico-name', view).onkeydown = function (e) {
-    if (e.key === 'Enter') { e.preventDefault(); $('#amico-create', view).click(); }
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $('#amico-create', view).click(); }
   };
   $('#amico-create', view).onclick = function () {
     var createBtn = $('#amico-create', view);
@@ -4777,7 +4811,7 @@ function renderFriendGame(view, fg) {
     if (myNameIn) myNameIn.onkeydown = function (e) {
       /* Enter: nome confermato, focus alla scelta colore (l'azione
          principale qui e' scegliere chi sei, non un colore a caso). */
-      if (e.key === 'Enter') { e.preventDefault(); if (iamW) iamW.focus(); }
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (iamW) iamW.focus(); }
     };
 
     var sendBtn = $('#amico-send', view);
@@ -5736,7 +5770,7 @@ function screenImporta(view) {
   ['imp-cc', 'imp-li'].forEach(function (id) {
     var inp = $('#' + id, view);
     if (inp) inp.onkeydown = function (e) {
-      if (e.key === 'Enter') { e.preventDefault(); $('#imp-go', view).click(); }
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $('#imp-go', view).click(); }
     };
   });
   renderActions();
@@ -6959,17 +6993,17 @@ function screenLive(view, arg) {
           '<button class="btn primary block" id="live-join">' +
           (joinCode ? 'Entra nella stanza ' + esc(joinCode) : 'Entra nella stanza') + '</button>' +
           (joinCode ? '<p class="muted small">Invito rilevato dal link: mi collego da solo tra un attimo, oppure premi il pulsante.</p>' : '') +
-          '<p class="muted small">Serve connessione per entrambi. Privacy: il broker gratuito PeerJS vede codice stanza e dati di connessione, e con WebRTC i due dispositivi si scambiano gli indirizzi IP (i server STUN/TURN gratuiti di Google, Cloudflare, Mozilla e PeerJS vedono IP e metadati di connessione). L’identificativo guest è generato per questa stanza e non ti segue nelle altre. Le mosse passano anche da un relay pubblico gratuito (ntfy.sh) su topic derivati dal codice stanza: chi conosce il codice può leggerle e anche scrivere sul topic, fingendosi un giocatore (impersonare mosse/chat: l’app filtra per ID, ma il codice è l’unica chiave, tienilo segreto). ntfy conserva inoltre i messaggi in cache sul suo server per un po’ (non è un canale effimero né cifrato end-to-end). La voce live è solo audio WebRTC tra i due dispositivi, parte solo dopo invito e accettazione e non viene registrata dall’app. Se la connessione cade, si ricollega da sola e la posizione si risincronizza.</p></div>');
+          '<p class="muted small">Serve connessione per entrambi. Privacy: il broker gratuito PeerJS vede codice stanza e dati di connessione, e con WebRTC i due dispositivi si scambiano gli indirizzi IP (i server STUN/TURN gratuiti di Google, Cloudflare, Mozilla e PeerJS vedono IP e metadati di connessione). L’identificativo guest è generato per questa stanza e non ti segue nelle altre. Le mosse passano anche da un relay pubblico gratuito (ntfy.sh) su topic derivati dal codice stanza: chi conosce il codice può leggerle e anche scrivere sul topic, fingendosi un giocatore (impersonare mosse/chat: il filtro per ID ferma solo chi scrive alla cieca, perché gli ID viaggiano in chiaro sul topic e chi lo legge può copiarli; il codice è l’unica chiave, tienilo segreto). ntfy conserva inoltre i messaggi in cache sul suo server per un po’ (non è un canale effimero né cifrato end-to-end). La voce live è solo audio WebRTC tra i due dispositivi, parte solo dopo invito e accettazione e non viene registrata dall’app. Se la connessione cade, si ricollega da sola e la posizione si risincronizza.</p></div>');
     if (!peerAvailable() && !relayAvailable()) return;
     var hostColor = lobbyHostColor;
     $$('#live-color button', root).forEach(function (b) {
       b.onclick = function () { hostColor = b.dataset.v; lobbyHostColor = hostColor; $$('#live-color button', root).forEach(function (x) { x.classList.toggle('on', x === b); }); };
     });
     $('#live-join-code', root).onkeydown = function (e) {
-      if (e.key === 'Enter') { e.preventDefault(); $('#live-join', root).click(); }
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $('#live-join', root).click(); }
     };
     $('#live-name', root).onkeydown = function (e) {
-      if (e.key === 'Enter') { e.preventDefault(); $('#live-create', root).click(); }
+      if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $('#live-create', root).click(); }
     };
     /* Auto-join #live=: se tocchi nome/codice, decidi tu quando entrare. */
     ['live-name', 'live-join-code'].forEach(function (id) {
@@ -7359,7 +7393,7 @@ function screenLive(view, arg) {
       pushChat({ who: myName, text: text, localId: localId });
     }
     $('#live-chat-send', root).onclick = sendChat;
-    $('#live-chat-in', root).onkeydown = function (e) { if (e.key === 'Enter') sendChat(); };
+    $('#live-chat-in', root).onkeydown = function (e) { if (e.key === 'Enter' && !e.isComposing) sendChat(); };
     if (prevFocusId || prevFocusSq) {
       var focusEl = null;
       try {
@@ -8710,9 +8744,10 @@ function renderGame(view, game) {
     var drawB2 = $('#btn-draw', view); if (drawB2) drawB2.disabled = false;
     busy = true; syncUndo(); statusText(note); board.render();
     var started = now(), fenAtStart = chess.fen();
+    var maiaGate = progressGate(10);
     var movePromise = game.maia
       ? maiaPredictMove(fenAtStart, game.maiaElo, settings().level, function (pct) {
-          if (ct.alive() && !over) say('<div class="fb-title"><span class="spin"></span> Scarico il modello Maia… ' + pct + '%</div>');
+          if (ct.alive() && !over && maiaGate(pct)) say('<div class="fb-title"><span class="spin"></span> Scarico il modello Maia… ' + pct + '%</div>');
         }).then(function (r) { r.maia = true; return r; })
       : game.engineMax
       ? bestMoveFull(fenAtStart, game.engineMaxMs)
@@ -10320,9 +10355,10 @@ function mountReview(rootEl, ctx) {
     renderStatus();
     var nodeIdAtStart = afterNode.id;
     var genAtStart = opponentGen, kindAtStart = opponent.kind;
+    var maiaGate = progressGate(25);
     var work = opponent.kind === 'maia'
       ? maiaPredictMove(fen, opponent.level, opponent.level, function (pct) {
-          if (!destroyed) toast('Scarico Maia… ' + pct + '%');
+          if (!destroyed && maiaGate(pct)) toast('Scarico Maia… ' + pct + '%');
         }).then(function (r) { return r && r.uci; })
       : bestMove(fen, opponent.level);
     Promise.resolve(work).then(function (uci) {
@@ -10544,7 +10580,7 @@ function mountReview(rootEl, ctx) {
   function restoreRvFocus(sel) {
     if (!sel) return;
     var a = document.activeElement;
-    var lost = !a || a === document.body || !a.isConnected ||
+    var lost = !a || a === document.body || !a.isConnected || !!a.disabled ||
       (a.closest && a.closest('[hidden]'));
     if (!lost) return; /* focus sopravvissuto: niente furto */
     var el = null;
@@ -12225,8 +12261,9 @@ function screenPosizione(view, arg) {
     if (fenEl) fenEl.textContent = 'FEN: ' + chess.fen();
     var undoB = $('#pos-undo', view);
     if (undoB) {
+      var undoWasFocused = document.activeElement === undoB;
       undoB.disabled = !chess.history().length;
-      if (undoB.disabled && document.activeElement === undoB) msgEl.focus();
+      if (undoB.disabled && undoWasFocused) msgEl.focus();
     }
   }
   renderPosMsg('');

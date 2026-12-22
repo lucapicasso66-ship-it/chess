@@ -696,8 +696,12 @@
 
   function fallbackAnalyzeSync(fen, opts) {
     opts = opts || {};
-    /* cap 64: la selezione debole del fallback valuta TUTTE le mosse */
-    var multipv = clamp(Math.round(opts.multipv || 1), 1, 64);
+    /* cap 256: la selezione debole del fallback valuta TUTTE le
+       mosse legali (max teorico 218). Col cap 64 le mosse peggiori
+       in posizioni con >64 mosse legali restavano fuori dal pool:
+       proprio la fascia blunder che un bot debole deve poter
+       scegliere spariva in silenzio. */
+    var multipv = clamp(Math.round(opts.multipv || 1), 1, 256);
     var st = parseFen(fen);
     var info = materialInfo(st);
     st.kingEg = info.queens === 0 || info.nonPawn <= 2600;
@@ -936,6 +940,11 @@
      con un handshake muto. */
   var SF_JS_MIN_BYTES = 12000, SF_JS_MAX_BYTES = 250000;
   var SF_WASM_MIN_BYTES = 900000, SF_WASM_MAX_BYTES = 4000000;
+  /* Tetto byte del .b64.txt: base64 del WASM massimo + margine
+     per gli a-capo. Usato come cap di lettura in fetchEngineAsset,
+     prima ancora della validazione di contenuto. */
+  var SF_WASM_B64_MAX_BYTES =
+    Math.ceil(SF_WASM_MAX_BYTES / 3) * 4 + 65536;
 
   function b64ToBytes(b64) {
     var clean = String(b64 || '').replace(/\s+/g, '');
@@ -1023,7 +1032,15 @@
   var SF_WASM_URL = 'vendor/stockfish-19-lite-single.wasm';
   var SF_WASM_B64_URL = 'vendor/stockfish-19-lite-single.wasm.b64.txt';
 
-  async function fetchEngineAsset(url, asText, bypassCache) {
+  /* Lettura con tetto dimensione (stesso schema di maia.js
+     fetchAsset): le dimensioni massime attese sono note, una
+     copia corrotta in cache o una risposta anomala non deve
+     essere scaricata/decodificata intera prima che la
+     validazione la scarti. content-length dichiarato oltre il
+     tetto: rifiuto senza leggere il body. Body a stream:
+     interrotto appena supera il tetto. Senza reader (browser
+     vecchi) resta il controllo dichiarato + post-lettura. */
+  async function fetchEngineAsset(url, asText, bypassCache, maxBytes) {
     var target = url;
     var opts = {};
     if (bypassCache) {
@@ -1032,6 +1049,8 @@
         Math.floor(Math.random() * 1000000000);
       opts.cache = 'no-store';
     }
+    var cap = isNum(maxBytes) && maxBytes > 0
+      ? maxBytes : SF_WASM_B64_MAX_BYTES;
     var timer = null;
     if (typeof AbortController !== 'undefined') {
       var ctrl = new AbortController();
@@ -1045,7 +1064,55 @@
           'asset Stockfish non disponibile: ' + url +
           (resp ? ' (HTTP ' + resp.status + ')' : ''));
       }
-      return asText ? await resp.text() : await resp.arrayBuffer();
+      var declared = resp.headers && resp.headers.get
+        ? Number(resp.headers.get('content-length')) : NaN;
+      if (isFinite(declared) && declared > cap) {
+        throw engineError('fetch-wasm',
+          'asset Stockfish oltre dimensione attesa: ' + url +
+          ' (' + declared + ' byte, max ' + cap + ')');
+      }
+      if (resp.body && resp.body.getReader) {
+        var reader = resp.body.getReader();
+        var chunks = [], received = 0;
+        while (true) {
+          var step = await reader.read();
+          if (step.done) break;
+          received += step.value.byteLength;
+          if (received > cap) {
+            try {
+              var cancelling = reader.cancel();
+              if (cancelling && cancelling.catch)
+                cancelling.catch(function () {});
+            } catch (e) { /* reader gia' chiuso */ }
+            throw engineError('fetch-wasm',
+              'asset Stockfish oltre dimensione attesa: ' + url +
+              ' (oltre ' + cap + ' byte)');
+          }
+          chunks.push(step.value);
+        }
+        var bytes = new Uint8Array(received), offset = 0;
+        chunks.forEach(function (chunk) {
+          bytes.set(chunk, offset);
+          offset += chunk.byteLength;
+        });
+        return asText ? new TextDecoder().decode(bytes) : bytes.buffer;
+      }
+      if (asText) {
+        var text = await resp.text();
+        if (text.length > cap) {
+          throw engineError('fetch-wasm',
+            'asset Stockfish oltre dimensione attesa: ' + url +
+            ' (' + text.length + ' byte, max ' + cap + ')');
+        }
+        return text;
+      }
+      var buffer = await resp.arrayBuffer();
+      if (buffer.byteLength > cap) {
+        throw engineError('fetch-wasm',
+          'asset Stockfish oltre dimensione attesa: ' + url +
+          ' (' + buffer.byteLength + ' byte, max ' + cap + ')');
+      }
+      return buffer;
     } catch (e) {
       if (e && e.engineKind) throw e;
       if (e && e.name === 'AbortError') {
@@ -1061,7 +1128,7 @@
   async function createGitHubPagesWorker() {
     if (cachedEngineAssets && !cachedEngineAssets.embeddedB64)
       return workerFromCachedAssets(cachedEngineAssets);
-    var b64 = await fetchEngineAsset(SF_WASM_B64_URL, true, false);
+    var b64 = await fetchEngineAsset(SF_WASM_B64_URL, true, false, SF_WASM_B64_MAX_BYTES);
     /* b64ToBlob valida magic \0asm, decodifica e dimensione: una
        copia troncata in cache fallisce qui, non in handshake muto.
        Il Blob validato resta in memoria per le ricreazioni. */
@@ -1202,16 +1269,16 @@
   async function createBypassWorker() {
     if (root.__SF_WASM_B64 && root.__SF_JS_SRC) return createEmbeddedWorker();
     await purgeEngineCacheEntries().catch(function () { /* best effort */ });
-    var jsPromise = fetchEngineAsset(SF_JS_URL, true, true)
+    var jsPromise = fetchEngineAsset(SF_JS_URL, true, true, SF_JS_MAX_BYTES)
       .then(validateWorkerJs);
     var wasmPromise = (async function () {
       var firstErr = null;
       try {
-        var b64 = await fetchEngineAsset(SF_WASM_B64_URL, true, true);
+        var b64 = await fetchEngineAsset(SF_WASM_B64_URL, true, true, SF_WASM_B64_MAX_BYTES);
         return validateWasmBytes(b64ToBytes(b64));
       } catch (e) { firstErr = e; }
       try {
-        var buf = await fetchEngineAsset(SF_WASM_URL, false, true);
+        var buf = await fetchEngineAsset(SF_WASM_URL, false, true, SF_WASM_MAX_BYTES);
         return validateWasmBytes(new Uint8Array(buf));
       } catch (e2) {
         throw engineError('fetch-wasm',
@@ -1552,11 +1619,15 @@
     for (var i = 1; i < t.length; i++) {
       var tok = t[i];
       if (tok === 'depth') depth = parseInt(t[++i], 10) || 0;
-      else if (tok === 'multipv') multipv = parseInt(t[++i], 10) || 1;
+      else if (tok === 'multipv') multipv = parseInt(t[++i], 10);
       else if (tok === 'score') {
         var kind = t[++i], val = parseInt(t[++i], 10);
-        if (kind === 'cp' && isFinite(val)) cp = val;
-        else if (kind === 'mate' && isFinite(val)) mate = val;
+        /* Ultimo score vince e azzera l'altro: una linea con cp
+           E mate insieme (worker confuso) rompeva il contratto
+           delle linee fallback (mate => cp null) e i consumatori
+           dovevano indovinare quale fosse autoritativo. */
+        if (kind === 'cp' && isFinite(val)) { cp = val; mate = null; }
+        else if (kind === 'mate' && isFinite(val)) { mate = val; cp = null; }
         if (t[i + 1] === 'lowerbound' || t[i + 1] === 'upperbound') {
           bound = true;
           boundType = t[i + 1] === 'lowerbound' ? 'lower' : 'upper';
@@ -1564,12 +1635,22 @@
       } else if (tok === 'pv') {
         pv = t.slice(i + 1).filter(function (x) {
           return /^[a-h][1-8][a-h][1-8][nbrq]?$/.test(x);
-        });
+        }).slice(0, 256); /* PV assurda: cap, la valida collectLines */
         break;
       }
     }
     if (!pv || !pv.length) return null;
     if (cp === null && mate === null) return null;
+    /* Sanitizzazione valori malformati (worker corrotto/stale):
+       multipv fuori 1..20 (il massimo richiesto da analyze) e'
+       una linea non nostra, si rifiuta invece di farla entrare
+       nelle mappe per multipv; depth negativa/assurda e cp/mate
+       oltre i massimi UCI plausibili si cappano, cosi' un cp
+       999999 non supera un mate vero in collectLines/coach. */
+    if (!isFinite(multipv) || multipv < 1 || multipv > 20) return null;
+    depth = clamp(depth, 0, 250);
+    if (cp !== null) cp = clamp(cp, -10000, 10000);
+    if (mate !== null) mate = clamp(mate, -250, 250);
     var sign = turn === 'w' ? 1 : -1;
     /* Le linee lowerbound/upperbound NON si buttano: quando il tempo
        scade (o arriva uno stop) a meta' iterazione, l'unica linea
@@ -1851,7 +1932,12 @@
           (reason.engineKind === 'search-timeout' ||
            reason.kind === 'search-timeout'));
         try {
-          var fb = fallbackAnalyzeSync(fen, { multipv: opts.multipv, movetime: Math.min(opts.movetime||1000,1000), full:false }); /* audit sera: mai freeze UI dopo timeout Max */
+          /* onInfo passato: il fallback emette lo snapshot
+             final:true come il percorso Stockfish riuscito e
+             quello fallback diretto; senza, chi consuma lo
+             streaming restava senza finale proprio nei casi
+             incomplete/timeout/errore worker. */
+          var fb = fallbackAnalyzeSync(fen, { multipv: opts.multipv, movetime: Math.min(opts.movetime||1000,1000), full:false, onInfo: opts.onInfo }); /* audit sera: mai freeze UI dopo timeout Max */
           if (opts.full) fb.degraded = true;
           if (isSearchTimeout) fb.timeout = true;
           return fb;
@@ -1861,6 +1947,7 @@
                    error: String(e && e.message || e) };
           if (opts.full) fbErr.degraded = true;
           if (isSearchTimeout) fbErr.timeout = true;
+          emitInfo(opts, fen, fbErr, true);
           return fbErr;
         }
       }

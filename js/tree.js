@@ -31,14 +31,16 @@
   }
   function cleanEval(e) {
     if (!e || typeof e !== 'object') return null;
+    /* Solo numeri veri: Number(true)===1 e Number('150')===150
+       trasformavano dati malformati in eval inventate, fino a
+       [%eval #1] nel PGN esportato. Serialize produce numeri. */
+    function num(x) { return typeof x === 'number' && isFinite(x); }
     var out = {};
-    if (isFinite(Number(e.cp)) && e.cp !== null && e.cp !== undefined && e.cp !== '')
-      out.cp = clampInt(e.cp, -100000, 100000, 0);
-    if (isFinite(Number(e.mate)) && e.mate !== null && e.mate !== undefined && e.mate !== '' && Number(e.mate) !== 0)
+    if (num(e.cp)) out.cp = clampInt(e.cp, -100000, 100000, 0);
+    if (num(e.mate) && e.mate !== 0)
       out.mate = clampInt(e.mate, -1000, 1000, 0);
     if (out.cp === undefined && out.mate === undefined) return null;
-    if (isFinite(Number(e.depth)) && e.depth !== null && e.depth !== undefined)
-      out.depth = clampInt(e.depth, 0, 100, 0);
+    if (num(e.depth)) out.depth = clampInt(e.depth, 0, 100, 0);
     return out;
   }
   function hashOf(startFen, mainlineUci) {
@@ -93,19 +95,25 @@
     if (moves.length > LIMITS.depth) throw new Error('linea originale troppo lunga');
     var tree = {
       v: 1, startFen: fen, rootId: 0, nextId: 1,
-      hash: hashOf(fen, moves), originalLength: moves.length, nodes: {}
+      hash: null, originalLength: moves.length, nodes: {}
     };
     tree.nodes[0] = makeNode(0, null, null, null, fen, 0, true, 'game');
-    var cur = tree.nodes[0];
+    var cur = tree.nodes[0], normMoves = [];
     for (var i = 0; i < moves.length; i++) {
       var r = applyUci(cur.fen, moves[i]);
       if (!r) throw new Error('mossa originale illegale: ' + moves[i]);
+      normMoves.push(r.uci);
       var n = makeNode(tree.nextId++, cur.id, r.uci, r.san, r.fen, i + 1, true, 'game');
       tree.nodes[n.id] = n;
       cur.children.push(n.id);
       cur.lastChild = n.id;
       cur = n;
     }
+    /* Hash sulle UCI normalizzate (promozione a7a8 -> a7a8q): prima
+       serialize->deserialize falliva se il chiamante ricostruiva la
+       mainline dai nodi (normalizzata) invece che dall'input grezzo.
+       Mainline gia' normalizzate: hash invariato. */
+    tree.hash = hashOf(fen, normMoves);
     return tree;
   }
 
@@ -326,9 +334,12 @@
       if (data.nodes.length > LIMITS.nodes) return null;
       var fen = (typeof startFen === 'string' && startFen.trim()) ? startFen.trim() : START_FEN;
       var moves = Array.isArray(mainlineUci) ? mainlineUci : [];
-      if (data.hash !== hashOf(fen, moves)) return null;
       if (data.startFen !== undefined && data.startFen !== fen) return null;
+      /* createTree normalizza le UCI prima dell'hash: mainline grezza
+         (a7a8) e normalizzata (a7a8q) danno lo stesso hash. Mosse
+         illegali: throw -> catch -> null, come prima. */
       var tree = createTree(fen, moves);
+      if (data.hash !== tree.hash) return null;
       var origIds = originalIds(tree);
       var byId = {};
       for (var i = 0; i < data.nodes.length; i++) {

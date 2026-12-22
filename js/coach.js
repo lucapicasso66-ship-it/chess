@@ -161,8 +161,12 @@
 
     // Gap rispetto alla migliore alternativa (per brillante/ottima severi)
     var altGap = null;
-    if (isNum(input.altWpLoss)) altGap = input.altWpLoss;
-    else if (isNum(input.secondBestWpLoss)) altGap = input.secondBestWpLoss;
+    /* Clamp 0..100 come i rami cp/lines: un altWpLoss negativo
+       inquinava alreadyWon (wpAlt > 100) e bloccava brillante/
+       ottima, uno >100 usciva grezzo in altGap. */
+    if (isNum(input.altWpLoss)) altGap = clamp(input.altWpLoss, 0, 100);
+    else if (isNum(input.secondBestWpLoss))
+      altGap = clamp(input.secondBestWpLoss, 0, 100);
     else {
       var altCp = isNum(input.secondBestCp) ? input.secondBestCp
         : (isNum(input.cpSecond) ? input.cpSecond
@@ -274,8 +278,11 @@
       // matta/vince uguale, niente brillante inventato.
       var mateSacBrilliant = mateForMover && Math.abs(input.mateBest) === 1 &&
         altGap !== null && altGap >= 2;
+      /* onlyMove non blocca: il derivato da altGap (stessa posizione,
+         flag non dichiarato) non bloccava, il dichiarato si' —
+         sacrificio + unica mossa e' la brillante classica. */
       if (sacrificed >= 200 && (isBestMove || wpLoss <= 1) &&
-          !input.forced && !input.onlyMove && !input.book &&
+          !input.forced && !input.book &&
           ((altGap !== null && altGap >= 10 && !alreadyWon) || mateSacBrilliant)) {
         key = 'brillante';
       } else if (!input.forced && !input.book && !positionLost &&
@@ -687,7 +694,11 @@
       var isDegradedMove = !!(m.degraded || m.bound || m.boundAfter ||
         m.degradedBefore || m.degradedAfter ||
         m.engine === 'fallback' || m.engineAfter === 'fallback');
-      if (isNum(m.depth) && m.depth > 0) { depthSum += m.depth; depthN++; }
+      /* avgDepth solo mosse valutate: una saltata/non valutata con
+         depth dichiarata (motore muto) gonfiava la media. */
+      if (key !== 'sconosciuta' && isNum(m.depth) && m.depth > 0) {
+        depthSum += m.depth; depthN++;
+      }
       if (!isForced && !isBook && key !== 'sconosciuta') {
         if (wpLoss > maxWpLoss) maxWpLoss = wpLoss;
         // Solo cls.wasMateMissed: autoritativo (matto dato non-best
@@ -875,7 +886,9 @@
     var chess = newChess(fen);
     if (!chess) return [];
     var out = [];
-    var limit = maxPlies || 6;
+    /* maxPlies 0 = zero mosse, non il default: || lo confondeva
+       con assente. */
+    var limit = isNum(maxPlies) ? Math.max(0, Math.floor(maxPlies)) : 6;
     for (var i = 0; i < pv.length && i < limit; i++) {
       var parts = uciParts(pv[i]);
       if (!parts) break;
@@ -1621,7 +1634,10 @@
     /* mateAfter assente (undefined) vale come null: nessun matto
        forzato riportato dopo la giocata = evitato. Con ===null i
        caller che omettono il campo perdevano il ramo. */
-    if (mateBestAgainst && input.mateAfter == null && !playedEndedOk) {
+    /* Giocata = best: non ha evitato nulla, mateAfter omesso e'
+       solo un dato incompleto (la best stessa subiva il matto). */
+    if (mateBestAgainst && input.mateAfter == null && !playedEndedOk &&
+        !playedIsBest) {
       return result('matto', 'Matto evitato',
         prefix + 'La posizione minacciava un matto forzato, ma dopo la tua ' +
         'mossa il matto non e\' piu\' forzato: lo hai evitato' +
